@@ -18,22 +18,24 @@ Required query parameters:
 - `kind`: optional `gauge` or `counter`; defaults to `gauge`.
 
 New samples carry an internal `homemonitor_kind` label. Gauge queries use
-precomputed five-minute minima, maxima, sums, and counts when present; averages
-are weighted by sample count. If those aggregates are not available, the API
-falls back to bounded query-time rollups over raw samples. Counter queries
-require at least five minutes of history and use five-minute graph intervals.
-They return reset-aware increases from precomputed buckets when available and
-raw `increase_prometheus()` as a fallback.
+precomputed 5-minute, 1-hour, or 1-day minima, maxima, sums, and counts when
+present; the API selects a level from the requested graph step and weights
+averages by sample count. If those aggregates are not available, it falls back
+to bounded query-time rollups over raw samples. Counter queries require at
+least five minutes of history and use reset-aware increases from precomputed
+buckets when available; raw `increase_prometheus()` is the fallback.
 The counter chart is a single delta line; a min/max range is not meaningful for
 a cumulative counter. Empty intervals remain absent, so the browser renders
 gaps. The API limits the
 serialized response to 8 MiB and allows one in-flight graph query per service
 process. Storage errors return a generic message without backend details.
 
-The development aggregation config emits one five-minute level; it does not
-provide the proposed multi-retention history tiers. Metric units are not
-currently attached to the API response, so the chart axis is labeled
-generically.
+The development aggregation config emits three downsampling levels, but all
+raw and aggregate series share VictoriaMetrics' single global retention. This
+does not provide independent raw/5m/hour/day retention periods. Streaming
+aggregation state is held in memory and restarts may leave an incomplete
+bucket. Metric units are not currently attached to the API response, so the
+chart axis is labeled generically.
 
 ## Health and static files
 

@@ -31,22 +31,22 @@ argument file. Its sample retention is one day for DEV only; set a deliberate
 retention period after capacity planning. It binds to loopback, uses its own
 state directory, and has independent 512 MiB/50% CPU caps.
 
-`deploy/aggregation.yaml.example` configures one five-minute gauge level
-(`min`, `max`, `sum_samples`, `count_samples`) and reset-aware counter
+`deploy/aggregation.yaml.example` configures 5-minute, 1-hour, and 1-day gauge
+levels (`min`, `max`, `sum_samples`, `count_samples`) and reset-aware counter
 increases. `-streamAggr.keepInput` retains raw samples as well. The Go writer
-adds a bounded `homemonitor_kind` label, and the graph API can use the derived
-metrics or fall back to raw samples. Aggregation state is held in memory and
-is lost on VictoriaMetrics restart; a restart may leave an incomplete bucket
-or a counter delta gap. The raw series remain available. This Community setup
-does not implement separate raw/5m/hour/day retention periods, and the extra
-aggregate writes need a longer resource benchmark before accepting their
+adds a bounded `homemonitor_kind` label, and the graph API selects a level from
+the requested range and can fall back to raw samples. Aggregation state is
+held in memory and is lost on VictoriaMetrics restart; a restart may leave an
+incomplete bucket or a counter delta gap. The raw series remain available.
+All raw and derived series share the same Community retention setting, and the
+extra aggregate writes need a longer resource benchmark before accepting their
 storage cost.
 
-This uses Community single-node streaming aggregation, not Enterprise
-multi-retention/downsampling. Upstream documents that Community has one global
-retention, while stream aggregation state lives in process memory and is lost
-on restart: [single-node retention](https://docs.victoriametrics.com/single-server-victoriametrics/#multiple-retentions),
-[stream aggregation](https://docs.victoriametrics.com/victoriametrics/stream-aggregation/#features).
+This uses Community single-node streaming aggregation for downsampling, not
+independent retention tiers. Upstream documents that one stream aggregation
+config may contain multiple rules and that Community has one global retention;
+stream state is held in process memory and lost on restart: [aggregation configuration](https://docs.victoriametrics.com/victoriametrics/stream-aggregation/configuration/),
+[single-node retention](https://docs.victoriametrics.com/single-server-victoriametrics/#multiple-retentions).
 
 For a disposable local VictoriaMetrics instance configured with the matching
 aggregation interval, the synthetic integration check can verify bucket

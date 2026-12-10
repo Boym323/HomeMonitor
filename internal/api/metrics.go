@@ -109,16 +109,27 @@ func rawGraphQueries(selector, kind string, step time.Duration) map[string]strin
 	}
 }
 
-func aggregatedGraphQueries(selector func(string) string, metric, kind string, step time.Duration) map[string]string {
+func rollupInterval(step time.Duration) string {
+	switch {
+	case step >= 24*time.Hour:
+		return "1d"
+	case step >= time.Hour:
+		return "1h"
+	default:
+		return "5m"
+	}
+}
+
+func aggregatedGraphQueries(selector func(string) string, metric, kind, interval string, step time.Duration) map[string]string {
 	window := step.String()
 	if kind == "counter" {
-		counterDelta := selector(metric + ":5m_increase_prometheus")
+		counterDelta := selector(metric + ":" + interval + "_increase_prometheus")
 		return map[string]string{"avg": "sum_over_time(" + counterDelta + "[" + window + "])"}
 	}
-	minimum := selector(metric + ":5m_min")
-	maximum := selector(metric + ":5m_max")
-	sum := selector(metric + ":5m_sum_samples")
-	count := selector(metric + ":5m_count_samples")
+	minimum := selector(metric + ":" + interval + "_min")
+	maximum := selector(metric + ":" + interval + "_max")
+	sum := selector(metric + ":" + interval + "_sum_samples")
+	count := selector(metric + ":" + interval + "_count_samples")
 	return map[string]string{
 		"min": "min_over_time(" + minimum + "[" + window + "])",
 		"avg": "sum_over_time(" + sum + "[" + window + "]) / sum_over_time(" + count + "[" + window + "])",
@@ -222,7 +233,7 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 			step = 5 * time.Minute
 		}
 		queryFrom = alignQueryStart(from, to, step)
-		queries = aggregatedGraphQueries(selector, metric, kind, step)
+		queries = aggregatedGraphQueries(selector, metric, kind, rollupInterval(step), step)
 	}
 	fetch := func(requests map[string]string) (map[string]*graphSeries, error) {
 		type result struct {

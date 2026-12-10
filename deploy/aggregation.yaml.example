@@ -1,10 +1,27 @@
-# Community vmsingle creates one precomputed bucket per five-minute window.
-# Raw inputs are retained separately with -streamAggr.keepInput.
+# Community vmsingle creates precomputed buckets at three resolutions.
+# Raw inputs are retained separately with -streamAggr.keepInput. All series use
+# the same global retention period; this is downsampling, not tiered retention.
 - match: '{homemonitor_kind="gauge"}'
   interval: 5m
   enable_windows: true
   outputs: [min, max, sum_samples, count_samples]
+- match: '{homemonitor_kind="gauge"}'
+  interval: 1h
+  enable_windows: true
+  outputs: [min, max, sum_samples, count_samples]
+- match: '{homemonitor_kind="gauge"}'
+  interval: 1d
+  enable_windows: true
+  outputs: [min, max, sum_samples, count_samples]
 - match: '{homemonitor_kind="counter"}'
   interval: 5m
+  enable_windows: true
+  outputs: [increase_prometheus]
+- match: '{homemonitor_kind="counter"}'
+  interval: 1h
+  enable_windows: true
+  outputs: [increase_prometheus]
+- match: '{homemonitor_kind="counter"}'
+  interval: 1d
   enable_windows: true
   outputs: [increase_prometheus]
