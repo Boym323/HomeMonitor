@@ -128,9 +128,11 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		}
 		seen[t.ID] = struct{}{}
 	}
+	s.mu.Lock()
 	if s.status == nil {
 		s.status = make(map[string]Status)
 	}
+	s.mu.Unlock()
 	clock := s.Clock
 	if clock == nil {
 		clock = realClock{}

@@ -71,6 +71,19 @@ func TestSchedulerWritesAndStopsCleanly(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- scheduler.Run(ctx) }()
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+				scheduler.Status()
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
 	deadline := time.After(2 * time.Second)
 	for sink.calls.Load() == 0 {
 		select {
@@ -80,6 +93,7 @@ func TestSchedulerWritesAndStopsCleanly(t *testing.T) {
 		}
 	}
 	cancel()
+	<-readerDone
 	select {
 	case err := <-done:
 		if err != nil {
