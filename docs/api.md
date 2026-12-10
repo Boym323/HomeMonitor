@@ -47,6 +47,10 @@ generically.
   have failed or the last usable sample is stale. Freshness uses the larger of
   five minutes or twice each collector's configured interval. Storage write
   failures are exposed separately and do not by themselves mark a device down.
+- Collector outages are appended to incident history after two consecutive
+  collection/validation failures and resolved after two consecutive successful
+  collections. A storage write failure is tracked separately and does not open
+  a collector outage incident.
 - Static client files are served from `web/dist` or `HOMEMONITOR_WEB_DIR`.
 
 The default listen address is `127.0.0.1:8080`. `HOMEMONITOR_LISTEN_ADDR`

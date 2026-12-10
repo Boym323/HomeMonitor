@@ -75,6 +75,41 @@ func TestFlappingDoesNotOpenOrDuplicateIncidents(t *testing.T) {
 	}
 }
 
+func TestCollectorOutageIncidentDeduplicatesRecoversAndReplays(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	j, err := NewFileJournal(filepath.Join(t.TempDir(), "incidents.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := New(nil, j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.CollectorResult("router", "snmp", true, now); err != nil || len(p.Active()) != 0 {
+		t.Fatalf("collector incident opened before failure threshold: %+v %v", p.Active(), err)
+	}
+	if err := p.CollectorResult("router", "snmp", true, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.CollectorResult("router", "snmp", true, now.Add(2*time.Second)); err != nil || len(p.Active()) != 1 {
+		t.Fatalf("collector incident did not deduplicate: %+v %v", p.Active(), err)
+	}
+	p, err = New(nil, j)
+	if err != nil || len(p.Active()) != 1 {
+		t.Fatalf("collector incident did not replay: %+v %v", p.Active(), err)
+	}
+	if err := p.CollectorResult("router", "snmp", false, now.Add(3*time.Second)); err != nil || len(p.Active()) != 1 {
+		t.Fatalf("collector incident resolved before recovery threshold: %+v %v", p.Active(), err)
+	}
+	if err := p.CollectorResult("router", "snmp", false, now.Add(4*time.Second)); err != nil || len(p.Active()) != 0 {
+		t.Fatalf("collector incident did not resolve: %+v %v", p.Active(), err)
+	}
+	events, err := j.Read()
+	if err != nil || len(events) != 2 || events[0].Action != "opened" || events[1].Action != "resolved" || events[0].Incident.Collector != "snmp" {
+		t.Fatalf("unexpected collector history: %+v %v", events, err)
+	}
+}
+
 func TestMissingStaleCollectorFailureAndWindows(t *testing.T) {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	r := Rule{ID: "hot", Metric: "temperature_celsius", Unit: "C", Direction: Above, Threshold: 70, Severity: Warning, Consecutive: 1, RecoveryConsecutive: 1, Windows: []ServiceWindow{{Weekdays: []time.Weekday{time.Thursday}, StartMinute: 11 * 60, EndMinute: 13 * 60}}}

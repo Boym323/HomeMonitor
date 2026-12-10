@@ -64,6 +64,12 @@ type testSink struct{ calls atomic.Int32 }
 
 func (s *testSink) Write(context.Context, []series.Sample) error { s.calls.Add(1); return nil }
 
+type errorSink struct{}
+
+func (errorSink) Write(context.Context, []series.Sample) error {
+	return errors.New("synthetic storage error")
+}
+
 func TestSchedulerWritesAndStopsCleanly(t *testing.T) {
 	c := &testCollector{}
 	sink := &testSink{}
@@ -104,6 +110,42 @@ func TestSchedulerWritesAndStopsCleanly(t *testing.T) {
 	}
 	if got := scheduler.Status()["test"]; got.LastSuccess.IsZero() || got.Failures != 0 {
 		t.Fatalf("unexpected status: %+v", got)
+	}
+}
+
+func TestSchedulerObserverDistinguishesCollectorFromStorageFailure(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		collector    *testCollector
+		sink         Sink
+		collectionOK bool
+	}{
+		{name: "collector", collector: &testCollector{fail: true}, sink: &testSink{}, collectionOK: false},
+		{name: "storage", collector: &testCollector{}, sink: errorSink{}, collectionOK: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			results := make(chan bool, 1)
+			s := &Scheduler{Tasks: []Task{{ID: "test", Target: "synthetic", Interval: time.Second, Timeout: 200 * time.Millisecond, Collector: test.collector}}, Sink: test.sink, Workers: 1, OnResult: func(_ Task, _ time.Time, ok bool) { results <- ok }}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- s.Run(ctx) }()
+			select {
+			case got := <-results:
+				if got != test.collectionOK {
+					t.Fatalf("collection result=%t, want %t", got, test.collectionOK)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("scheduler did not report outcome")
+			}
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			status := s.Status()["test"]
+			if status.CollectorError != !test.collectionOK || status.StorageError != (test.name == "storage") {
+				t.Fatalf("collector/storage state conflated: %+v", status)
+			}
+		})
 	}
 }
 

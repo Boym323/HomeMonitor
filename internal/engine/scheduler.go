@@ -68,13 +68,14 @@ func (t realTicker) C() <-chan time.Time           { return t.ticker.C }
 func (t realTicker) Stop()                         { t.ticker.Stop() }
 
 type Scheduler struct {
-	Tasks   []Task
-	Sink    Sink
-	Workers int
-	Jitter  time.Duration
-	Clock   Clock
-	mu      sync.RWMutex
-	status  map[string]Status
+	Tasks    []Task
+	Sink     Sink
+	Workers  int
+	Jitter   time.Duration
+	Clock    Clock
+	OnResult func(Task, time.Time, bool)
+	mu       sync.RWMutex
+	status   map[string]Status
 }
 
 type result struct {
@@ -280,6 +281,9 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			}
 			s.status[t.ID] = state
 			s.mu.Unlock()
+			if s.OnResult != nil {
+				s.OnResult(t, r.at, r.collectionOK)
+			}
 		case <-ticker.C():
 			now = clock.Now()
 			for n := range s.Tasks {

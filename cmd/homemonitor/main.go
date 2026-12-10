@@ -40,16 +40,20 @@ func main() {
 		log.Fatal(err)
 	}
 	var alertProcessor *alerts.Processor
-	if len(inventory.AlertRules) > 0 {
-		dataDir := os.Getenv("HOMEMONITOR_DATA_DIR")
-		if dataDir == "" {
-			log.Fatal("HOMEMONITOR_DATA_DIR is required when alert rules are configured")
-		}
+	dataDir := os.Getenv("HOMEMONITOR_DATA_DIR")
+	if len(inventory.AlertRules) > 0 && dataDir == "" {
+		log.Fatal("HOMEMONITOR_DATA_DIR is required when alert rules are configured")
+	}
+	var incidentJournal alerts.Journal
+	if dataDir != "" {
 		journal, err := alerts.NewFileJournal(filepath.Join(dataDir, "incidents.jsonl"))
 		if err != nil {
 			log.Fatal(err)
 		}
-		alertProcessor, err = alerts.New(inventory.AlertRules, journal)
+		incidentJournal = journal
+	}
+	if len(inventory.AlertRules) > 0 || incidentJournal != nil {
+		alertProcessor, err = alerts.New(inventory.AlertRules, incidentJournal)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -83,7 +87,16 @@ func main() {
 		}
 		metricSink = alerts.Sink{Next: metricSink, Processor: alertProcessor, StaleAfter: staleAfter}
 	}
-	scheduler := &engine.Scheduler{Tasks: tasks, Sink: metricSink, Workers: 4, Jitter: 2 * time.Second}
+	scheduler := &engine.Scheduler{
+		Tasks: tasks, Sink: metricSink, Workers: 4, Jitter: 2 * time.Second,
+		OnResult: func(task engine.Task, at time.Time, collectionOK bool) {
+			if alertProcessor != nil {
+				if err := alertProcessor.CollectorResult(task.Target, task.ID, !collectionOK, at); err != nil {
+					log.Print("collector incident journal write failed")
+				}
+			}
+		},
+	}
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	defer cancelRun()
 	go func() {

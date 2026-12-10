@@ -61,6 +61,7 @@ type Rule struct {
 type Incident struct {
 	ID         string     `json:"id"`
 	RuleID     string     `json:"rule_id"`
+	Collector  string     `json:"collector,omitempty"`
 	Device     string     `json:"device"`
 	Metric     string     `json:"metric"`
 	Unit       string     `json:"unit"`

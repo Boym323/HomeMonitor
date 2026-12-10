@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"sync"
 	"time"
 
@@ -14,13 +15,15 @@ import (
 
 // Processor serializes evaluations and replays its journal before accepting data.
 type Processor struct {
-	mu         sync.Mutex
-	rules      []Rule
-	journal    Journal
-	active     map[string]Incident
-	pending    map[string]int
-	recovering map[string]int
-	last       map[string]time.Time
+	mu                  sync.Mutex
+	rules               []Rule
+	journal             Journal
+	active              map[string]Incident
+	pending             map[string]int
+	recovering          map[string]int
+	last                map[string]time.Time
+	collectorFailures   map[string]int
+	collectorRecoveries map[string]int
 }
 
 func New(rules []Rule, journal Journal) (*Processor, error) {
@@ -37,7 +40,7 @@ func New(rules []Rule, journal Journal) (*Processor, error) {
 		}
 		seen[r.ID] = true
 	}
-	p := &Processor{rules: append([]Rule(nil), rules...), journal: journal, active: map[string]Incident{}, pending: map[string]int{}, recovering: map[string]int{}, last: map[string]time.Time{}}
+	p := &Processor{rules: append([]Rule(nil), rules...), journal: journal, active: map[string]Incident{}, pending: map[string]int{}, recovering: map[string]int{}, last: map[string]time.Time{}, collectorFailures: map[string]int{}, collectorRecoveries: map[string]int{}}
 	if journal != nil {
 		events, err := journal.Read()
 		if err != nil {
@@ -59,7 +62,7 @@ func (p *Processor) replay(e Event) error {
 	if e.Action != "opened" && e.Action != "resolved" {
 		return errors.New("invalid journal action")
 	}
-	key := e.Incident.Device + "\x00" + e.Incident.RuleID
+	key := incidentKey(e.Incident)
 	if e.Action == "opened" {
 		if _, ok := p.active[key]; ok {
 			return errors.New("duplicate active incident in journal")
@@ -72,6 +75,67 @@ func (p *Processor) replay(e Event) error {
 		delete(p.active, key)
 	}
 	return nil
+}
+
+var collectorIDPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
+
+// CollectorResult records a collector outage after two consecutive failures
+// and resolves it after two consecutive successful collections.
+func (p *Processor) CollectorResult(device, collector string, failed bool, now time.Time) error {
+	if !collectorIDPattern.MatchString(device) || !collectorIDPattern.MatchString(collector) {
+		return errors.New("invalid collector health identity")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := device + "\x00collector\x00" + collector
+	if failed {
+		p.collectorFailures[key]++
+		p.collectorRecoveries[key] = 0
+		if p.collectorFailures[key] < 2 {
+			return nil
+		}
+		if _, active := p.active[key]; active {
+			return nil
+		}
+		incident := makeCollectorIncident(device, collector, now)
+		if err := p.append(Event{Action: "opened", At: now.UTC(), Incident: incident}); err != nil {
+			return err
+		}
+		p.active[key] = incident
+		return nil
+	}
+	p.collectorFailures[key] = 0
+	incident, active := p.active[key]
+	if !active {
+		p.collectorRecoveries[key] = 0
+		return nil
+	}
+	p.collectorRecoveries[key]++
+	if p.collectorRecoveries[key] < 2 {
+		return nil
+	}
+	resolved := now.UTC()
+	incident.State = "resolved"
+	incident.ResolvedAt = &resolved
+	incident.Value = 1
+	if err := p.append(Event{Action: "resolved", At: resolved, Incident: incident}); err != nil {
+		return err
+	}
+	delete(p.active, key)
+	delete(p.collectorRecoveries, key)
+	return nil
+}
+
+func incidentKey(incident Incident) string {
+	if incident.Collector != "" {
+		return incident.Device + "\x00collector\x00" + incident.Collector
+	}
+	return incident.Device + "\x00" + incident.RuleID
+}
+
+func makeCollectorIncident(device, collector string, now time.Time) Incident {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00collector\x00%s\x00%s", device, collector, now.UTC().Format(time.RFC3339Nano))))
+	return Incident{ID: hex.EncodeToString(sum[:12]), RuleID: "collector-down", Collector: collector, Device: device, Metric: "homemonitor_collector_up", Unit: "state", Severity: Warning, State: "open", StartedAt: now.UTC(), Value: 0}
 }
 
 // Evaluate processes one fresh observation. A nil sample means data is absent.
