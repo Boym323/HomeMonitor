@@ -1,0 +1,32 @@
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+config/local.*
+
+# Go
+/bin/
+*.test
+coverage.out
+
+# Node / Vite
+node_modules/
+web/dist/
+web/.vite/
+npm-debug.log*
+
+# Editors and OS files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local runtime data
+/data/
+/logs/
