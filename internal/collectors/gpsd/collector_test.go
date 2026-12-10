@@ -3,7 +3,6 @@ package gpsd
 import (
 	"bufio"
 	"context"
-	"errors"
 	"net"
 	"strconv"
 	"testing"
@@ -114,10 +113,8 @@ func TestCollectGPSDRespectsContextDeadline(t *testing.T) {
 	if _, err := c.Collect(ctx, "receiver"); err == nil {
 		t.Fatal("expected context deadline to stop GPSD read")
 	}
-	if time.Since(started) > 500*time.Millisecond {
-		t.Fatal("GPSD read exceeded its context deadline")
-	}
-	if !errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(ctx.Err(), context.Canceled) {
-		t.Fatalf("unexpected context state: %v", ctx.Err())
+	elapsed := time.Since(started)
+	if elapsed < 10*time.Millisecond || elapsed > 500*time.Millisecond {
+		t.Fatalf("GPSD read did not stop within the context deadline window: %s", elapsed)
 	}
 }
