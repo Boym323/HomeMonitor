@@ -49,6 +49,32 @@ func TestThresholdDedupRecoveryAndRestart(t *testing.T) {
 	}
 }
 
+func TestFlappingDoesNotOpenOrDuplicateIncidents(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	j, err := NewFileJournal(filepath.Join(t.TempDir(), "incidents.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Rule{ID: "hot", Metric: "temperature_celsius", Unit: "C", Direction: Above, Threshold: 70, Hysteresis: 5, Severity: Warning, Consecutive: 2, RecoveryConsecutive: 2}
+	p, err := New([]Rule{r}, j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := []float64{72, 69, 73, 72, 67, 68, 75, 76, 72, 71}
+	for i, value := range values {
+		if _, err := p.Evaluate("boiler", sample(now.Add(time.Duration(i)*time.Second), value), nil, now.Add(time.Duration(i)*time.Second), time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events, err := j.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Action != "opened" || len(p.Active()) != 1 {
+		t.Fatalf("flapping created duplicate or resolved incident: events=%+v active=%+v", events, p.Active())
+	}
+}
+
 func TestMissingStaleCollectorFailureAndWindows(t *testing.T) {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	r := Rule{ID: "hot", Metric: "temperature_celsius", Unit: "C", Direction: Above, Threshold: 70, Severity: Warning, Consecutive: 1, RecoveryConsecutive: 1, Windows: []ServiceWindow{{Weekdays: []time.Weekday{time.Thursday}, StartMinute: 11 * 60, EndMinute: 13 * 60}}}

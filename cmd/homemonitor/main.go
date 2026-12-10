@@ -75,7 +75,13 @@ func main() {
 	}
 	metricSink := engine.Sink(victoria.Client{BaseURL: vmURL})
 	if alertProcessor != nil {
-		metricSink = alerts.Sink{Next: metricSink, Processor: alertProcessor, StaleAfter: 5 * time.Minute}
+		staleAfter := 5 * time.Minute
+		for _, task := range tasks {
+			if interval := 2 * task.Interval; interval > staleAfter {
+				staleAfter = interval
+			}
+		}
+		metricSink = alerts.Sink{Next: metricSink, Processor: alertProcessor, StaleAfter: staleAfter}
 	}
 	scheduler := &engine.Scheduler{Tasks: tasks, Sink: metricSink, Workers: 4, Jitter: 2 * time.Second}
 	runCtx, cancelRun := context.WithCancel(context.Background())
