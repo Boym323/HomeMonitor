@@ -1,0 +1,229 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Boym323/HomeMonitor/internal/series"
+)
+
+type fakeClock struct {
+	mu      sync.Mutex
+	now     time.Time
+	tickers []*fakeTicker
+}
+type fakeTicker struct{ ch chan time.Time }
+
+func (c *fakeClock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
+func (c *fakeClock) NewTicker(time.Duration) Ticker {
+	t := &fakeTicker{ch: make(chan time.Time, 1)}
+	c.mu.Lock()
+	c.tickers = append(c.tickers, t)
+	c.mu.Unlock()
+	return t
+}
+func (t *fakeTicker) C() <-chan time.Time { return t.ch }
+func (t *fakeTicker) Stop()               {}
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	now := c.now
+	tickers := append([]*fakeTicker(nil), c.tickers...)
+	c.mu.Unlock()
+	for _, t := range tickers {
+		select {
+		case t.ch <- now:
+		default:
+		}
+	}
+}
+
+type testCollector struct {
+	calls atomic.Int32
+	fail  bool
+	wait  bool
+}
+
+func (c *testCollector) Collect(ctx context.Context, _ string) ([]series.Sample, error) {
+	c.calls.Add(1)
+	if c.wait {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if c.fail {
+		return nil, errors.New("synthetic failure")
+	}
+	return []series.Sample{{Metric: "synthetic_value", Unit: "count", Kind: series.Gauge, Labels: map[string]string{"source": "test"}, Time: time.Now(), Value: 1}}, nil
+}
+
+type testSink struct{ calls atomic.Int32 }
+
+func (s *testSink) Write(context.Context, []series.Sample) error { s.calls.Add(1); return nil }
+
+func TestSchedulerWritesAndStopsCleanly(t *testing.T) {
+	c := &testCollector{}
+	sink := &testSink{}
+	scheduler := &Scheduler{Tasks: []Task{{ID: "test", Target: "synthetic", Interval: time.Second, Timeout: 200 * time.Millisecond, Collector: c}}, Sink: sink, Workers: 1}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- scheduler.Run(ctx) }()
+	deadline := time.After(2 * time.Second)
+	for sink.calls.Load() == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("collector result not written")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("scheduler did not stop")
+	}
+	if got := scheduler.Status()["test"]; got.LastSuccess.IsZero() || got.Failures != 0 {
+		t.Fatalf("unexpected status: %+v", got)
+	}
+}
+
+type parallelCollector struct {
+	active atomic.Int32
+	peak   atomic.Int32
+	calls  atomic.Int32
+}
+
+func (c *parallelCollector) Collect(ctx context.Context, _ string) ([]series.Sample, error) {
+	active := c.active.Add(1)
+	for {
+		peak := c.peak.Load()
+		if active <= peak || c.peak.CompareAndSwap(peak, active) {
+			break
+		}
+	}
+	defer c.active.Add(-1)
+	c.calls.Add(1)
+	select {
+	case <-time.After(30 * time.Millisecond):
+		return []series.Sample{{Metric: "synthetic_value", Unit: "count", Kind: series.Gauge, Time: time.Now(), Value: 1}}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestSchedulerTimeoutAndBoundedWorkers(t *testing.T) {
+	c := &testCollector{wait: true}
+	scheduler := &Scheduler{Tasks: []Task{{ID: "slow", Target: "synthetic", Interval: time.Second, Timeout: 50 * time.Millisecond, Collector: c}}, Sink: &testSink{}, Workers: 1}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- scheduler.Run(ctx) }()
+	deadline := time.After(2 * time.Second)
+	for scheduler.Status()["slow"].Failures == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("timeout failure not recorded")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("scheduler did not stop")
+	}
+	if c.calls.Load() != 1 {
+		t.Fatalf("expected one non-overlapping call, got %d", c.calls.Load())
+	}
+}
+
+func TestRegistryRejectsReplacement(t *testing.T) {
+	r := &Registry{}
+	c := &testCollector{}
+	if err := r.Register("synthetic", c); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := r.Lookup("synthetic"); !ok || got != c {
+		t.Fatal("registered collector not found")
+	}
+	if err := r.Register("synthetic", c); err == nil {
+		t.Fatal("expected duplicate registration error")
+	}
+}
+
+func TestSchedulerCapsConcurrentCollectors(t *testing.T) {
+	c := &parallelCollector{}
+	tasks := make([]Task, 4)
+	for n := range tasks {
+		tasks[n] = Task{ID: string(rune('a' + n)), Target: "synthetic", Interval: time.Second, Timeout: 200 * time.Millisecond, Collector: c}
+	}
+	s := &Scheduler{Tasks: tasks, Sink: &testSink{}, Workers: 2}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	deadline := time.After(3 * time.Second)
+	for c.calls.Load() < 4 {
+		select {
+		case <-deadline:
+			t.Fatal("all scheduled collectors did not run")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	cancel()
+	<-done
+	if c.peak.Load() > 2 {
+		t.Fatalf("worker cap exceeded: %d", c.peak.Load())
+	}
+}
+
+func TestSchedulerUsesFakeClockForIntervals(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	collector := &testCollector{}
+	sink := &testSink{}
+	s := &Scheduler{Tasks: []Task{{ID: "clocked", Target: "synthetic", Interval: time.Second, Timeout: 500 * time.Millisecond, Collector: collector}}, Sink: sink, Workers: 1, Clock: clock}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	deadline := time.After(time.Second)
+	for {
+		clock.mu.Lock()
+		ready := len(clock.tickers) > 0
+		clock.mu.Unlock()
+		if ready {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("scheduler ticker not initialized")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	clock.Advance(0)
+	waitFor(t, func() bool { return sink.calls.Load() == 1 })
+	clock.Advance(500 * time.Millisecond)
+	time.Sleep(10 * time.Millisecond)
+	if got := collector.calls.Load(); got != 1 {
+		t.Fatalf("task ran before interval: %d", got)
+	}
+	clock.Advance(600 * time.Millisecond)
+	waitFor(t, func() bool { return sink.calls.Load() == 2 })
+	cancel()
+	<-done
+}
+
+func waitFor(t *testing.T, condition func() bool) {
+	t.Helper()
+	deadline := time.After(time.Second)
+	for !condition() {
+		select {
+		case <-deadline:
+			t.Fatal("condition not reached")
+		case <-time.After(time.Millisecond):
+		}
+	}
+}

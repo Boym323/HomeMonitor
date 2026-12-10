@@ -4,6 +4,7 @@ package series
 import (
 	"errors"
 	"math"
+	"regexp"
 	"sort"
 	"time"
 )
@@ -11,8 +12,60 @@ import (
 // Sample is a valid observation. Absence of a Sample represents missing data;
 // callers must never synthesize zero-valued samples for collection failures.
 type Sample struct {
-	Time  time.Time
-	Value float64
+	Metric string            `json:"metric"`
+	Unit   string            `json:"unit"`
+	Kind   Kind              `json:"kind"`
+	Labels map[string]string `json:"labels,omitempty"`
+	Time   time.Time         `json:"time"`
+	Value  float64           `json:"value"`
+}
+
+type Kind string
+
+const (
+	Gauge   Kind = "gauge"
+	Counter Kind = "counter"
+	State   Kind = "state"
+)
+
+var metricPattern = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]*$`)
+var labelPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+var unitPattern = regexp.MustCompile(`^[a-zA-Z0-9._/%-]{1,32}$`)
+
+// ValidateSamples enforces finite values, explicit metric metadata and bounded labels.
+func ValidateSamples(samples []Sample) error {
+	if len(samples) > 10000 {
+		return errors.New("sample limit exceeded")
+	}
+	for _, s := range samples {
+		if !metricPattern.MatchString(s.Metric) || !unitPattern.MatchString(s.Unit) {
+			return errors.New("invalid metric identity or unit")
+		}
+		if s.Kind != Gauge && s.Kind != Counter && s.Kind != State {
+			return errors.New("invalid metric kind")
+		}
+		if s.Time.IsZero() || math.IsNaN(s.Value) || math.IsInf(s.Value, 0) {
+			return errors.New("invalid sample timestamp or value")
+		}
+		if len(s.Labels) > 16 {
+			return errors.New("too many sample labels")
+		}
+		for k, v := range s.Labels {
+			if !labelPattern.MatchString(k) || len(v) > 256 || hasControl(v) {
+				return errors.New("invalid or oversized sample label")
+			}
+		}
+	}
+	return nil
+}
+
+func hasControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // Bucket summarizes samples in the half-open interval [Start, End).
@@ -41,6 +94,13 @@ func Aggregate(samples []Sample, width time.Duration) ([]Bucket, error) {
 	}
 	ordered := append([]Sample(nil), samples...)
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Time.Before(ordered[j].Time) })
+	if len(ordered) > 1 {
+		for _, s := range ordered[1:] {
+			if s.Metric != ordered[0].Metric || s.Unit != ordered[0].Unit || s.Kind != ordered[0].Kind || !equalLabels(s.Labels, ordered[0].Labels) {
+				return nil, errors.New("aggregate input contains multiple series")
+			}
+		}
+	}
 	buckets := make([]Bucket, 0, len(ordered))
 	for _, sample := range ordered {
 		if math.IsNaN(sample.Value) || math.IsInf(sample.Value, 0) {
@@ -60,9 +120,24 @@ func Aggregate(samples []Sample, width time.Duration) ([]Bucket, error) {
 			b.Max = sample.Value
 		}
 		b.Sum += sample.Value
+		if math.IsInf(b.Sum, 0) {
+			return nil, errors.New("bucket sum overflow")
+		}
 		b.Count++
 	}
 	return buckets, nil
+}
+
+func equalLabels(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
 }
 
 // Rollup combines smaller non-overlapping summaries into UTC-aligned wider
@@ -76,7 +151,7 @@ func Rollup(input []Bucket, width time.Duration) ([]Bucket, error) {
 	out := make([]Bucket, 0, len(ordered))
 	var previousEnd time.Time
 	for _, b := range ordered {
-		if b.Count == 0 || !b.End.After(b.Start) || math.IsNaN(b.Min) || math.IsNaN(b.Max) || math.IsInf(b.Sum, 0) || b.End.Sub(b.Start) > width {
+		if b.Count == 0 || !b.End.After(b.Start) || math.IsNaN(b.Min) || math.IsNaN(b.Max) || b.Min > b.Max || math.IsNaN(b.Sum) || math.IsInf(b.Sum, 0) || b.End.Sub(b.Start) > width {
 			return nil, errors.New("invalid bucket")
 		}
 		if !previousEnd.IsZero() && b.Start.Before(previousEnd) {
@@ -99,6 +174,9 @@ func Rollup(input []Bucket, width time.Duration) ([]Bucket, error) {
 			dst.Max = b.Max
 		}
 		dst.Sum += b.Sum
+		if math.IsInf(dst.Sum, 0) {
+			return nil, errors.New("rollup sum overflow")
+		}
 		dst.Count += b.Count
 	}
 	return out, nil

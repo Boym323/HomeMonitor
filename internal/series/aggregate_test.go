@@ -8,7 +8,7 @@ import (
 
 func TestAggregatePreservesGapsAndExtrema(t *testing.T) {
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	b, err := Aggregate([]Sample{{base.Add(2 * time.Minute), 9}, {base, 1}, {base.Add(time.Minute), 3}, {base.Add(5 * time.Minute), 7}}, 5*time.Minute)
+	b, err := Aggregate([]Sample{{Time: base.Add(2 * time.Minute), Value: 9}, {Time: base, Value: 1}, {Time: base.Add(time.Minute), Value: 3}, {Time: base.Add(5 * time.Minute), Value: 7}}, 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,5 +39,22 @@ func TestAggregateRejectsInvalidInput(t *testing.T) {
 	}
 	if _, err := Aggregate([]Sample{{Time: time.Now(), Value: math.NaN()}}, time.Minute); err == nil {
 		t.Fatal("expected non-finite value error")
+	}
+}
+
+func TestMetricContractRejectsInvalidSeriesAndMixedAggregation(t *testing.T) {
+	valid := Sample{Metric: "temperature_celsius", Unit: "celsius", Kind: Gauge, Labels: map[string]string{"device": "synthetic"}, Time: time.Now(), Value: 20}
+	if err := ValidateSamples([]Sample{valid}); err != nil {
+		t.Fatal(err)
+	}
+	invalid := valid
+	invalid.Kind = "unknown"
+	if err := ValidateSamples([]Sample{invalid}); err == nil {
+		t.Fatal("expected kind validation error")
+	}
+	other := valid
+	other.Metric = "humidity_percent"
+	if _, err := Aggregate([]Sample{valid, other}, time.Minute); err == nil {
+		t.Fatal("expected mixed-series aggregation error")
 	}
 }

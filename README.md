@@ -4,10 +4,11 @@ HomeMonitor is a planned, lightweight monitoring platform for infrastructure and
 
 ## Status
 
-Development pilot work is in progress on `dev/goal-pilot`. Stage 02 adds the
-VictoriaMetrics Community HTTP adapter and storage-independent historical
-rollups. This does not claim production deployment, long-term retention, or
-live device integrations.
+Development pilot work is in progress on `dev/goal-pilot`. Stages 02–03 add the
+VictoriaMetrics Community HTTP adapter, storage-independent metric contract
+and rollups, strict YAML inventory validation, and a bounded collector
+scheduler. These libraries are not yet wired into the service and do not claim
+production deployment, long-term retention, or live device integrations.
 
 ## Planned architecture
 
