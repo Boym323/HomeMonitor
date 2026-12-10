@@ -165,15 +165,15 @@ func TestAdaptiveRollupIntervalSelection(t *testing.T) {
 		{step: 5 * time.Minute, want: "5m"},
 		{step: time.Hour, want: "1h"},
 		{step: 23 * time.Hour, want: "1h"},
-		{step: 24 * time.Hour, want: "1d"},
+		{step: 24 * time.Hour, want: "24h"},
 	} {
 		if got := rollupInterval(test.step); got != test.want {
 			t.Errorf("rollupInterval(%s)=%q, want %q", test.step, got, test.want)
 		}
 	}
-	queries := aggregatedGraphQueries(func(name string) string { return `{__name__="` + name + `"}` }, "network_bytes_total", "counter", "1d", 24*time.Hour)
-	if got := queries["avg"]; !strings.Contains(got, `network_bytes_total:1d_increase_prometheus`) {
-		t.Fatalf("daily counter query does not use the daily aggregate: %s", got)
+	queries := aggregatedGraphQueries(func(name string) string { return `{__name__="` + name + `"}` }, "network_bytes_total", "counter", "24h", 24*time.Hour)
+	if got := queries["avg"]; !strings.Contains(got, `network_bytes_total:24h_increase_prometheus`) {
+		t.Fatalf("24-hour counter query does not use the daily aggregate: %s", got)
 	}
 }
 

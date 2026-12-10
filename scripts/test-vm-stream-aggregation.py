@@ -53,7 +53,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default=os.environ.get("HOMEMONITOR_VICTORIA_URL", "http://127.0.0.1:8428"))
     parser.add_argument("--interval", default="5m", help="interval used by the loaded stream aggregation config")
-    parser.add_argument("--wait-seconds", type=int, default=330)
+    parser.add_argument("--wait-seconds", type=int, default=600)
     args = parser.parse_args()
     if not re.fullmatch(r"[1-9][0-9]*(ms|s|m|h)", args.interval) or not 1 <= args.wait_seconds <= 600:
         parser.error("interval or wait-seconds is outside the allowed range")

@@ -112,7 +112,7 @@ func rawGraphQueries(selector, kind string, step time.Duration) map[string]strin
 func rollupInterval(step time.Duration) string {
 	switch {
 	case step >= 24*time.Hour:
-		return "1d"
+		return "24h"
 	case step >= time.Hour:
 		return "1h"
 	default:

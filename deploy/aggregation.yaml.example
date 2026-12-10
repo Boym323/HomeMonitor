@@ -10,7 +10,7 @@
   enable_windows: true
   outputs: [min, max, sum_samples, count_samples]
 - match: '{homemonitor_kind="gauge"}'
-  interval: 1d
+  interval: 24h
   enable_windows: true
   outputs: [min, max, sum_samples, count_samples]
 - match: '{homemonitor_kind="counter"}'
@@ -22,6 +22,6 @@
   enable_windows: true
   outputs: [increase_prometheus]
 - match: '{homemonitor_kind="counter"}'
-  interval: 1d
+  interval: 24h
   enable_windows: true
   outputs: [increase_prometheus]

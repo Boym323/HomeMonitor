@@ -54,7 +54,7 @@ statistics, counter resets, and raw-input retention:
 
 ```sh
 python3 scripts/test-vm-stream-aggregation.py \
-  --url http://127.0.0.1:8428 --interval 5m --wait-seconds 330
+  --url http://127.0.0.1:8428 --interval 5m --wait-seconds 600
 ```
 
 Run this only against an isolated test instance; it writes synthetic series.
