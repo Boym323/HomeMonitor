@@ -52,11 +52,9 @@ func main() {
 		}
 		incidentJournal = journal
 	}
-	if len(inventory.AlertRules) > 0 || incidentJournal != nil {
-		alertProcessor, err = alerts.New(inventory.AlertRules, incidentJournal)
-		if err != nil {
-			log.Fatal(err)
-		}
+	alertProcessor, err = alerts.New(inventory.AlertRules, incidentJournal)
+	if err != nil {
+		log.Fatal(err)
 	}
 	registry := &engine.Registry{}
 	if err := registry.Register("self", self.New()); err != nil {
@@ -78,7 +76,7 @@ func main() {
 		tasks = append(tasks, engine.Task{ID: definition.ID, Target: definition.Target, Interval: time.Duration(definition.Interval), Timeout: time.Duration(definition.Timeout), Collector: collector})
 	}
 	metricSink := engine.Sink(victoria.Client{BaseURL: vmURL})
-	if alertProcessor != nil {
+	if len(inventory.AlertRules) > 0 {
 		staleAfter := 5 * time.Minute
 		for _, task := range tasks {
 			if interval := 2 * task.Interval; interval > staleAfter {

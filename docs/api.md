@@ -50,7 +50,8 @@ generically.
 - Collector outages are appended to incident history after two consecutive
   collection/validation failures and resolved after two consecutive successful
   collections. A storage write failure is tracked separately and does not open
-  a collector outage incident.
+  a collector outage incident. The active state is in memory; history survives
+  restart only when `HOMEMONITOR_DATA_DIR` is configured for the incident journal.
 - Static client files are served from `web/dist` or `HOMEMONITOR_WEB_DIR`.
 
 The default listen address is `127.0.0.1:8080`. `HOMEMONITOR_LISTEN_ADDR`
