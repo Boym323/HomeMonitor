@@ -15,7 +15,7 @@ Required query parameters:
 - `from` and `to`: RFC3339 timestamps; at least 5 seconds and at most 366 days
   apart. Future end times are limited to five minutes.
 - `width`: optional desired graph width from 2 to 1500; defaults to 1000.
-- `kind`: optional `gauge` or `counter`; defaults to `gauge`.
+- `kind`: optional `gauge`, `counter`, or `state`; defaults to `gauge`.
 
 New samples carry an internal `homemonitor_kind` label. Gauge queries use
 precomputed 5-minute, 1-hour, or 1-day minima, maxima, sums, and counts when
@@ -29,6 +29,10 @@ a cumulative counter. Empty intervals remain absent, so the browser renders
 gaps. The API limits the
 serialized response to 8 MiB and allows one in-flight graph query per service
 process. Storage errors return a generic message without backend details.
+
+State queries use `last_over_time` on raw samples and return one line containing
+the last observed state in each displayed interval. They do not average state
+values or use gauge rollups.
 
 The development aggregation config emits three downsampling levels, but all
 raw and aggregate series share VictoriaMetrics' single global retention. This

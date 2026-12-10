@@ -102,6 +102,9 @@ func rawGraphQueries(selector, kind string, step time.Duration) map[string]strin
 	if kind == "counter" {
 		return map[string]string{"avg": "increase_prometheus(" + selector + "[" + step.String() + "])"}
 	}
+	if kind == "state" {
+		return map[string]string{"avg": "last_over_time(" + selector + "[" + step.String() + "])"}
+	}
 	return map[string]string{
 		"min": "min_over_time(" + selector + "[" + step.String() + "])",
 		"avg": "avg_over_time(" + selector + "[" + step.String() + "])",
@@ -163,8 +166,8 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 	if kind == "" {
 		kind = "gauge"
 	}
-	if kind != "gauge" && kind != "counter" {
-		http.Error(w, "kind must be gauge or counter", http.StatusBadRequest)
+	if kind != "gauge" && kind != "counter" && kind != "state" {
+		http.Error(w, "kind must be gauge, counter, or state", http.StatusBadRequest)
 		return
 	}
 	if !metricName.MatchString(metric) || !deviceName.MatchString(device) {
@@ -228,7 +231,7 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	queries := rawGraphQueries(selector(metric), kind, step)
-	if to.Sub(from) >= 10*time.Minute {
+	if kind != "state" && to.Sub(from) >= 10*time.Minute {
 		if step < 5*time.Minute {
 			step = 5 * time.Minute
 		}

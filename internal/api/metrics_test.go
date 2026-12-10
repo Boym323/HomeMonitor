@@ -108,7 +108,7 @@ func TestMetricsRejectsInvalidAndAmbiguousParameters(t *testing.T) {
 	now := time.Now().UTC()
 	h := Handler{Store: store, Now: func() time.Time { return now }}
 	base := "metric=up&device=node1&from=" + now.Add(-time.Hour).Format(time.RFC3339) + "&to=" + now.Format(time.RFC3339)
-	for _, suffix := range []string{"&query=up", "&metric=other", "&device=x%22%7D", "&width=1501", "&width=2&width=3", "&kind=state", "&to=" + now.Add(24*time.Hour).Format(time.RFC3339)} {
+	for _, suffix := range []string{"&query=up", "&metric=other", "&device=x%22%7D", "&width=1501", "&width=2&width=3", "&kind=invalid", "&to=" + now.Add(24*time.Hour).Format(time.RFC3339)} {
 		r := httptest.NewRequest("GET", "/api/v1/metrics?"+base+suffix, nil)
 		w := httptest.NewRecorder()
 		h.Routes().ServeHTTP(w, r)
@@ -124,6 +124,31 @@ func TestMetricsRejectsInvalidAndAmbiguousParameters(t *testing.T) {
 	}
 	if store.CallCount() != 0 {
 		t.Fatalf("invalid queries reached storage: %d", store.CallCount())
+	}
+}
+
+func TestStateGraphUsesLastSampleWithoutGaugeRollups(t *testing.T) {
+	store := &fakeQuery{}
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	h := Handler{Store: store, Now: func() time.Time { return now }}
+	r := httptest.NewRequest("GET", "/api/v1/metrics?metric=gpsd_fix_mode&device=receiver&kind=state&from="+now.Add(-24*time.Hour).Format(time.RFC3339)+"&to="+now.Format(time.RFC3339), nil)
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("unexpected response %d: %s", w.Code, w.Body.String())
+	}
+	store.mu.Lock()
+	queries := append([]string(nil), store.queries...)
+	store.mu.Unlock()
+	if len(queries) != 1 || !strings.HasPrefix(queries[0], "last_over_time({__name__=\"gpsd_fix_mode\",device=\"receiver\",homemonitor_kind=\"state\"}[") {
+		t.Fatalf("state graph must use a single last-value query: %v", queries)
+	}
+	var response graphResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Data.Result) != 1 || len(response.Data.Result[0].Avg) == 0 || len(response.Data.Result[0].Min) != 0 || len(response.Data.Result[0].Max) != 0 {
+		t.Fatalf("state graph should contain last values without averages or extrema: %+v", response)
 	}
 }
 

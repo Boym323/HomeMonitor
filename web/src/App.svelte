@@ -11,7 +11,7 @@
 
   let metric = 'homemonitor_go_goroutines';
   let device = 'home-monitor';
-  let kind: 'gauge' | 'counter' = 'gauge';
+  let kind: 'gauge' | 'counter' | 'state' = 'gauge';
   let period = '24h';
   let chartHost: HTMLDivElement;
   let chart: uPlot | undefined;
@@ -85,13 +85,15 @@
       const gridStroke = dark ? '#354654' : '#dfe6ec';
       const chartSeries = kind === 'counter'
         ? [{}, { label: 'Přírůstek / interval', stroke: '#1677c8', width: 2, points: { show: false } }]
-        : [
+        : kind === 'state'
+          ? [{}, { label: 'Stav / poslední hodnota', stroke: '#1677c8', width: 2, points: { show: false }, paths: uPlot.paths.stepped?.({ align: 1 }) }]
+          : [
           {},
           { label: 'Průměr', stroke: '#1677c8', width: 2, points: { show: false } },
           { label: 'Minimum', stroke: '#29936a', width: 1, points: { show: false } },
           { label: 'Maximum', stroke: '#d97706', width: 1, points: { show: false } },
         ];
-      const chartData: uPlot.AlignedData = kind === 'counter'
+      const chartData: uPlot.AlignedData = kind === 'counter' || kind === 'state'
         ? [x, align(avgValues)]
         : [x, align(avgValues), align(minValues), align(maxValues)];
       chart = new uPlot({
@@ -161,6 +163,7 @@
         <select bind:value={kind} aria-label="Typ hodnoty">
           <option value="gauge">Průběžná hodnota</option>
           <option value="counter">Čítač – přírůstek</option>
+          <option value="state">Stav – poslední hodnota</option>
         </select>
       </label>
       <button type="submit" disabled={loading}>{loading ? 'Načítám…' : 'Zobrazit'}</button>
@@ -169,10 +172,10 @@
       <div><h2 id="chart-title">{metric}</h2><p>{seriesLabel || 'Časový průběh hodnoty'}</p><p class="device-state">Stav zařízení {device}: {deviceStateLabel(deviceState)}</p></div>
       <span class="range">{period === '24h' ? 'Posledních 24 hodin' : period === '7d' ? 'Posledních 7 dní' : period === '30d' ? 'Posledních 30 dní' : 'Poslední rok'}</span>
     </div>
-    <div class="chart" bind:this={chartHost} role="img" aria-label={kind === 'counter' ? 'Přírůstek čítače v každém intervalu' : 'Časový graf průměru, minima a maxima'}></div>
+    <div class="chart" bind:this={chartHost} role="img" aria-label={kind === 'counter' ? 'Přírůstek čítače v každém intervalu' : kind === 'state' ? 'Poslední stavová hodnota v každém intervalu' : 'Časový graf průměru, minima a maxima'}></div>
     {#if error}<p class="message" role="status">{error}</p>{/if}
   </section>
-  <footer>{kind === 'counter' ? 'Čítač zobrazuje reset-aware přírůstek v každém intervalu.' : 'Graf zobrazuje průměr, minimum a maximum.'} Chybějící vzorky zůstávají mezerou. Data se načítají z lokální instance VictoriaMetrics.</footer>
+  <footer>{kind === 'counter' ? 'Čítač zobrazuje reset-aware přírůstek v každém intervalu.' : kind === 'state' ? 'Stav zobrazuje poslední hodnotu v intervalu.' : 'Graf zobrazuje průměr, minimum a maximum.'} Chybějící vzorky zůstávají mezerou. Data se načítají z lokální instance VictoriaMetrics.</footer>
 </main>
 
 <style>
