@@ -64,6 +64,45 @@ Use a shorter interval and wait only with a separate throwaway instance whose
 config is adjusted to that interval. This check does not alter a production
 instance or prove long-term resource sizing.
 
+## Short six-rule rollup benchmark
+
+Use only a disposable loopback VictoriaMetrics instance with
+`deploy/aggregation.yaml.example` and `-streamAggr.keepInput` loaded. The
+benchmark waits for a new 5-minute boundary, writes five minute-spaced points
+for 24 synthetic devices × 200 gauge and 200 counter series, then waits up to
+60 seconds for stream outputs to flush before validating one completed
+5-minute bucket. It reports import latency, sampled process RSS,
+process CPU time, Linux process `write_bytes`, and optional data-directory
+size. `write_bytes` is a process counter, not host physical I/O.
+
+Set `VICTORIA_METRICS_BIN` to the absolute path of the VictoriaMetrics binary
+before running the first command. Set `VM_PID` in the second terminal to the
+PID shown for that instance.
+
+```sh
+"$VICTORIA_METRICS_BIN" \
+  -storageDataPath=/tmp/hm-rollup-bench-data \
+  -httpListenAddr=127.0.0.1:18428 \
+  -retentionPeriod=1d \
+  -memory.allowedPercent=5 \
+  -streamAggr.config=deploy/aggregation.yaml.example \
+  -streamAggr.keepInput
+```
+
+In a second terminal, set `VM_PID` to that process's PID and run:
+
+```sh
+python3 scripts/benchmark-vm-rollups.py \
+  --url http://127.0.0.1:18428 \
+  --pid "$VM_PID" \
+  --data-dir /tmp/hm-rollup-bench-data
+```
+
+The endpoint is restricted to loopback. The short run closes a 5-minute
+bucket; it does not measure 1-hour or 24-hour outputs, long retention, or
+physical host I/O. Leave the isolated data directory in place for inspection;
+do not point the command at a production instance or its data.
+
 ## Offline DEV backup and restore
 
 For a consistent archive, stop both HomeMonitor and VictoriaMetrics first.

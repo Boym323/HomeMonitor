@@ -10,7 +10,7 @@ check-web:
 	cd web && npm ci --ignore-scripts && npm run check && npm run build
 
 check-python:
-	python3 -m unittest discover -s scripts -p 'test_backup_dev.py'
+	python3 -m unittest discover -s scripts -p 'test_*.py'
 
 run:
 	go run ./cmd/homemonitor
