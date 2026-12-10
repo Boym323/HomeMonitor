@@ -4,13 +4,19 @@ HomeMonitor is a planned, lightweight monitoring platform for infrastructure and
 
 ## Status
 
-Development pilot work is in progress on `dev/goal-pilot`. Stage 02 adds the
-VictoriaMetrics Community adapter and rollups; stage 03 adds strict YAML
-inventory validation and a bounded scheduler; stage 04 adds a loopback-only
-range API and uPlot Canvas graph; stage 05 adds self metrics and an HTTP/JSON
-collector. The running service polls its own process by default and can load
-sanitized YAML definitions from an external path. No production deployment,
-long-term retention, or live device integration is claimed.
+Development pilot work is in progress on `dev/goal-pilot`. Stage 02 has the
+VictoriaMetrics Community adapter and 5-minute, 1-hour, and 1-day stream
+rollups; independent retention tiers remain unresolved. Stage 03 adds strict
+YAML inventory validation and a bounded scheduler. Stage 04 has a loopback-only
+range API and uPlot Canvas graphs for gauges, reset-aware counters, and the last
+value of state metrics, with metric units. Stage 05 includes self and HTTP/JSON
+collectors plus a bounded GPSD collector tested against a synthetic loopback
+service; GPSD and other device integrations have not been tested live. Stage 06
+records incidents in an optional local journal. Stage 07 provides static
+release and backup/restore procedures; systemd templates have not been
+installed as services. The service polls its own process by default and can
+load sanitized YAML definitions from an external path. No production
+deployment or long-term retention is claimed.
 
 ## Planned architecture
 
