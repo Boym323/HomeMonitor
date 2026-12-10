@@ -103,7 +103,7 @@ func rawGraphQueries(selector, kind string, step time.Duration) map[string]strin
 		return map[string]string{"avg": "increase_prometheus(" + selector + "[" + step.String() + "])"}
 	}
 	if kind == "state" {
-		return map[string]string{"avg": "last_over_time(" + selector + "[" + step.String() + "])"}
+		return map[string]string{"avg": "default_rollup(" + selector + ")"}
 	}
 	return map[string]string{
 		"min": "min_over_time(" + selector + "[" + step.String() + "])",

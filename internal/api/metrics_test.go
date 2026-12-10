@@ -140,7 +140,7 @@ func TestStateGraphUsesLastSampleWithoutGaugeRollups(t *testing.T) {
 	store.mu.Lock()
 	queries := append([]string(nil), store.queries...)
 	store.mu.Unlock()
-	if len(queries) != 1 || !strings.HasPrefix(queries[0], "last_over_time({__name__=\"gpsd_fix_mode\",device=\"receiver\",homemonitor_kind=\"state\"}[") {
+	if len(queries) != 1 || !strings.HasPrefix(queries[0], "default_rollup({__name__=\"gpsd_fix_mode\",device=\"receiver\",homemonitor_kind=\"state\"})") {
 		t.Fatalf("state graph must use a single last-value query: %v", queries)
 	}
 	var response graphResponse

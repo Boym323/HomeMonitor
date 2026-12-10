@@ -30,9 +30,10 @@ gaps. The API limits the
 serialized response to 8 MiB and allows one in-flight graph query per service
 process. Storage errors return a generic message without backend details.
 
-State queries use `last_over_time` on raw samples and return one line containing
-the last observed state in each displayed interval. They do not average state
-values or use gauge rollups.
+State queries use VictoriaMetrics `default_rollup` on raw samples, so lookback
+follows the observed sample interval and gaps do not appear between normal
+polls. They return the last observed state at each displayed point without
+averaging state values or using gauge rollups.
 
 The development aggregation config emits three downsampling levels, but all
 raw and aggregate series share VictoriaMetrics' single global retention. This
