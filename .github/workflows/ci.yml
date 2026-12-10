@@ -37,6 +37,14 @@ jobs:
       - run: npm run check
       - run: npm run build
 
+  deployment:
+    name: Deployment checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - run: python3 --version
+      - run: python3 -m unittest discover -s scripts -p 'test_backup_dev.py'
+
   secrets:
     name: Secret scan
     runs-on: ubuntu-latest

@@ -4,11 +4,15 @@
 import argparse
 import os
 from pathlib import Path, PurePosixPath
+import sys
 import tarfile
 
 MAX_ARCHIVE_BYTES = 1 * 1024**3
 MIN_FREE_BYTES = 2 * 1024**3
 MAX_MEMBERS = 100_000
+
+if sys.version_info < (3, 12):
+    raise SystemExit("backup tooling requires Python 3.12 or newer")
 
 
 def reject_symlinks(root: Path) -> None:

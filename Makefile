@@ -1,6 +1,6 @@
-.PHONY: check check-go check-web run
+.PHONY: check check-go check-web check-python run
 
-check: check-go check-web
+check: check-go check-web check-python
 
 check-go:
 	go test ./...
@@ -8,6 +8,9 @@ check-go:
 
 check-web:
 	cd web && npm ci --ignore-scripts && npm run check && npm run build
+
+check-python:
+	python3 -m unittest discover -s scripts -p 'test_backup_dev.py'
 
 run:
 	go run ./cmd/homemonitor

@@ -28,7 +28,7 @@ state directory, and has independent 512 MiB/50% CPU caps.
 ## Offline DEV backup and restore
 
 For a consistent archive, stop both HomeMonitor and VictoriaMetrics first.
-Run:
+Use Python 3.12 or newer, then run:
 
 ```sh
 python3 scripts/backup-dev.py create --data /var/lib/homemonitor \
