@@ -1,7 +1,13 @@
 # Sanitized template only. Copy to a machine-specific file outside the repo.
 collectors:
-  - id: local-health
-    module: http
-    target: loopback
+  - id: occupancy-public
+    module: http_json
+    target: synthetic-source
+    endpoint: https://example.invalid/metrics.json
+    metrics:
+      - name: example_occupancy
+        unit: persons
+        kind: gauge
+        path: data.occupancy
     interval: 30s
     timeout: 5s

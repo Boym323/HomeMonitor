@@ -20,9 +20,10 @@ type Querier interface {
 	QueryRange(ctx context.Context, query string, start, end time.Time, step time.Duration) ([]byte, error)
 }
 type Handler struct {
-	Store    Querier
-	Now      func() time.Time
-	querySem chan struct{}
+	Store           Querier
+	Now             func() time.Time
+	CollectorStatus func() any
+	querySem        chan struct{}
 }
 
 var metricName = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]{0,127}$`)
@@ -36,8 +37,27 @@ func (h Handler) Routes() http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
+	mux.HandleFunc("GET /api/v1/status", func(w http.ResponseWriter, _ *http.Request) {
+		status := any(map[string]string{})
+		if h.CollectorStatus != nil {
+			status = h.CollectorStatus()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"collectors": status})
+	})
 	mux.HandleFunc("GET /api/v1/metrics", h.metrics)
 	return securityHeaders(mux)
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		http.Error(w, "status unavailable", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
 }
 
 func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {

@@ -31,6 +31,8 @@ attached to the API response, so the chart axis is labeled generically.
 - `GET /healthz`: process liveness only; it does not prove that storage is
   available.
 - `GET /api/v1/healthz`: API process liveness only.
+- `GET /api/v1/status`: in-memory last-run, success, failure-count, and running
+  state for configured collectors; it resets on restart.
 - Static client files are served from `web/dist` or `HOMEMONITOR_WEB_DIR`.
 
 The default listen address is `127.0.0.1:8080`. `HOMEMONITOR_LISTEN_ADDR`

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -11,6 +12,10 @@ import (
 	"time"
 
 	"github.com/Boym323/HomeMonitor/internal/api"
+	"github.com/Boym323/HomeMonitor/internal/collectors/httpjson"
+	"github.com/Boym323/HomeMonitor/internal/collectors/self"
+	"github.com/Boym323/HomeMonitor/internal/config"
+	"github.com/Boym323/HomeMonitor/internal/engine"
 	"github.com/Boym323/HomeMonitor/internal/victoria"
 )
 
@@ -29,6 +34,37 @@ func main() {
 	if err := api.ValidateStorageURL(vmURL); err != nil {
 		log.Fatal(err)
 	}
+	inventory, err := loadInventory(os.Getenv("HOMEMONITOR_CONFIG"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	registry := &engine.Registry{}
+	if err := registry.Register("self", self.New()); err != nil {
+		log.Fatal(err)
+	}
+	httpCollector, err := httpjson.FromInventory(inventory.Collectors)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := registry.Register("http_json", httpCollector); err != nil {
+		log.Fatal(err)
+	}
+	tasks := make([]engine.Task, 0, len(inventory.Collectors))
+	for _, definition := range inventory.Collectors {
+		collector, ok := registry.Lookup(definition.Module)
+		if !ok {
+			log.Fatal(fmt.Errorf("collector module %q is unavailable", definition.Module))
+		}
+		tasks = append(tasks, engine.Task{ID: definition.ID, Target: definition.Target, Interval: time.Duration(definition.Interval), Timeout: time.Duration(definition.Timeout), Collector: collector})
+	}
+	scheduler := &engine.Scheduler{Tasks: tasks, Sink: victoria.Client{BaseURL: vmURL}, Workers: 4, Jitter: 2 * time.Second}
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+	go func() {
+		if err := scheduler.Run(runCtx); err != nil {
+			log.Printf("collector scheduler stopped: %v", err)
+		}
+	}()
 	webDir := os.Getenv("HOMEMONITOR_WEB_DIR")
 	if webDir == "" {
 		webDir = filepath.Join("web", "dist")
@@ -40,7 +76,7 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	apiHandler := api.Handler{Store: victoria.Client{BaseURL: vmURL}}
+	apiHandler := api.Handler{Store: victoria.Client{BaseURL: vmURL}, CollectorStatus: func() any { return scheduler.Status() }}
 	mux.Handle("/api/v1/", apiHandler.Routes())
 	mux.Handle("/", http.FileServer(http.Dir(webDir)))
 
@@ -61,9 +97,40 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
+	cancelRun()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := server.Shutdown(ctx); err != nil {
 		log.Printf("graceful shutdown failed: %v", err)
 	}
+}
+
+func loadInventory(path string) (config.Inventory, error) {
+	var inventory config.Inventory
+	if path != "" {
+		file, err := os.Open(path)
+		if err != nil {
+			return inventory, fmt.Errorf("open collector inventory: %w", err)
+		}
+		defer file.Close()
+		inventory, err = config.Load(file)
+		if err != nil {
+			return inventory, err
+		}
+	} else {
+		inventory = config.Inventory{Collectors: []config.Collector{{ID: "self-process", Module: "self", Target: "home-monitor", Interval: config.Duration(30 * time.Second), Timeout: config.Duration(5 * time.Second)}}}
+	}
+	hasSelf := false
+	for _, definition := range inventory.Collectors {
+		if definition.Module == "self" {
+			hasSelf = true
+		}
+	}
+	if !hasSelf {
+		inventory.Collectors = append(inventory.Collectors, config.Collector{ID: "self-process", Module: "self", Target: "home-monitor", Interval: config.Duration(30 * time.Second), Timeout: config.Duration(5 * time.Second)})
+	}
+	if err := inventory.Validate(); err != nil {
+		return inventory, err
+	}
+	return inventory, nil
 }

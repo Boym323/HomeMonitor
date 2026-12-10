@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Boym323/HomeMonitor/internal/series"
 )
 
 func TestWriteUsesImportEndpointAndEscapesLabels(t *testing.T) {
@@ -18,14 +20,14 @@ func TestWriteUsesImportEndpointAndEscapesLabels(t *testing.T) {
 		}
 		body, _ := io.ReadAll(r.Body)
 		got := string(body)
-		if !strings.Contains(got, `test_metric{device="a\"b\n",site="synthetic"} 3.5 `) {
+		if !strings.Contains(got, `test_metric{device="a\"b",site="synthetic"} 3.5 `) {
 			t.Errorf("unexpected exposition %q", got)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer server.Close()
 	client := Client{BaseURL: server.URL}
-	if err := client.Write(context.Background(), []Sample{{Metric: "test_metric", Labels: map[string]string{"site": "synthetic", "device": "a\"b\n"}, Value: 3.5, Time: time.Unix(1, 0)}}); err != nil {
+	if err := client.Write(context.Background(), []Sample{{Metric: "test_metric", Unit: "count", Kind: series.Gauge, Labels: map[string]string{"site": "synthetic", "device": "a\"b"}, Value: 3.5, Time: time.Unix(1, 0)}}); err != nil {
 		t.Fatal(err)
 	}
 }

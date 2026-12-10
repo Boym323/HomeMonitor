@@ -13,7 +13,14 @@ pressure skips dispatch until a worker is available. Failures back off up to
 cancels active work and waits for workers; collector implementations must
 honor context cancellation.
 
-The current scheduler is a library, not yet wired to the HTTP service or a
-persistent configuration loader. Its statuses are in-memory and reset on
-process restart. Push collection, durable queues, alert delivery, and actual
-device integrations are outside this stage.
+The Go service loads `HOMEMONITOR_CONFIG` when set. Without it, it starts a
+default self collector. It always adds the self collector if a configured
+inventory does not include one. Only the `self` and `http_json` modules are
+currently registered. HTTP JSON sources are restricted to static HTTP(S)
+origins without URL credentials or query values, redirects are rejected,
+responses are capped at 1 MiB, and field paths traverse object keys only.
+
+Scheduler statuses are in memory and reset on process restart. The generic
+HTTP/JSON module is fixture-tested; STEZA, HTML, GPSD/Chrony, SNMP, and Proxmox
+live integrations remain unimplemented or unverified. Push collection,
+durable queues, and alert delivery are outside this stage.

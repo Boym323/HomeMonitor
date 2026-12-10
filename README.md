@@ -7,9 +7,10 @@ HomeMonitor is a planned, lightweight monitoring platform for infrastructure and
 Development pilot work is in progress on `dev/goal-pilot`. Stage 02 adds the
 VictoriaMetrics Community adapter and rollups; stage 03 adds strict YAML
 inventory validation and a bounded scheduler; stage 04 adds a loopback-only
-range API and uPlot Canvas graph. The scheduler and collector inventory are
-not yet wired into the running service. Production deployment, long-term
-retention, and live device integrations are not claimed.
+range API and uPlot Canvas graph; stage 05 adds self metrics and an HTTP/JSON
+collector. The running service polls its own process by default and can load
+sanitized YAML definitions from an external path. No production deployment,
+long-term retention, or live device integration is claimed.
 
 ## Planned architecture
 
@@ -39,6 +40,11 @@ Build the static web client, then run `make run`. The Go service defaults to
 VictoriaMetrics from `http://127.0.0.1:8428`. The range API requires a metric,
 one device identifier, and an RFC3339 time range. See
 [`docs/api.md`](docs/api.md) for the bounded request contract.
+
+The service writes five low-cost Go process metrics by default. To load
+machine-specific HTTP/JSON collector definitions, set `HOMEMONITOR_CONFIG` to
+an external YAML file based on `configs/collectors.example.yaml`. Keep actual
+endpoints outside the public repository.
 
 For web client work:
 

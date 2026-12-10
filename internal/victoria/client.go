@@ -5,25 +5,17 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Boym323/HomeMonitor/internal/series"
 )
 
-var metricName = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]*$`)
-var labelName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
-
-type Sample struct {
-	Metric string
-	Labels map[string]string
-	Value  float64
-	Time   time.Time
-}
+type Sample = series.Sample
 
 type Client struct {
 	BaseURL string
@@ -39,26 +31,14 @@ func (c Client) client() *http.Client {
 
 // Write sends at most 1 MiB of bounded Prometheus text exposition per request.
 func (c Client) Write(ctx context.Context, samples []Sample) error {
+	if err := series.ValidateSamples(samples); err != nil {
+		return err
+	}
 	var body strings.Builder
 	for _, s := range samples {
-		if !metricName.MatchString(s.Metric) {
-			return fmt.Errorf("invalid metric name")
-		}
-		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) {
-			return fmt.Errorf("sample value must be finite")
-		}
 		keys := make([]string, 0, len(s.Labels))
 		for k := range s.Labels {
-			if !labelName.MatchString(k) {
-				return fmt.Errorf("invalid label name")
-			}
-			if len(s.Labels[k]) > 256 {
-				return fmt.Errorf("label value exceeds 256 bytes")
-			}
 			keys = append(keys, k)
-		}
-		if len(keys) > 16 {
-			return fmt.Errorf("too many labels")
 		}
 		sort.Strings(keys)
 		body.WriteString(s.Metric)
