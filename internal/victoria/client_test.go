@@ -20,7 +20,7 @@ func TestWriteUsesImportEndpointAndEscapesLabels(t *testing.T) {
 		}
 		body, _ := io.ReadAll(r.Body)
 		got := string(body)
-		if !strings.Contains(got, `test_metric{device="a\"b",homemonitor_kind="gauge",site="synthetic"} 3.5 `) {
+		if !strings.Contains(got, `test_metric{device="a\"b",homemonitor_kind="gauge",homemonitor_unit="count",site="synthetic"} 3.5 `) {
 			t.Errorf("unexpected exposition %q", got)
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -41,9 +41,11 @@ func TestWriteRejectsInvalidMetricAndValue(t *testing.T) {
 }
 
 func TestWriteRejectsReservedKindLabel(t *testing.T) {
-	s := Sample{Metric: "valid_metric", Unit: "count", Kind: series.Gauge, Labels: map[string]string{"homemonitor_kind": "counter"}, Value: 1, Time: time.Now()}
-	if err := (Client{BaseURL: "http://127.0.0.1"}).Write(context.Background(), []Sample{s}); err == nil {
-		t.Fatal("expected reserved label rejection")
+	for _, reserved := range []string{"homemonitor_kind", "homemonitor_unit"} {
+		s := Sample{Metric: "valid_metric", Unit: "count", Kind: series.Gauge, Labels: map[string]string{reserved: "counter"}, Value: 1, Time: time.Now()}
+		if err := (Client{BaseURL: "http://127.0.0.1"}).Write(context.Background(), []Sample{s}); err == nil {
+			t.Errorf("expected reserved label rejection for %s", reserved)
+		}
 	}
 }
 

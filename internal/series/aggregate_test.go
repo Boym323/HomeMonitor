@@ -1,6 +1,7 @@
 package series
 
 import (
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -56,5 +57,20 @@ func TestMetricContractRejectsInvalidSeriesAndMixedAggregation(t *testing.T) {
 	other.Metric = "humidity_percent"
 	if _, err := Aggregate([]Sample{valid, other}, time.Minute); err == nil {
 		t.Fatal("expected mixed-series aggregation error")
+	}
+}
+
+func TestMetricContractReservesStorageLabelSlots(t *testing.T) {
+	sample := Sample{Metric: "temperature_celsius", Unit: "celsius", Kind: Gauge, Time: time.Now(), Value: 20}
+	sample.Labels = make(map[string]string, 14)
+	for i := 0; i < 14; i++ {
+		sample.Labels[fmt.Sprintf("label_%d", i)] = "synthetic"
+	}
+	if err := ValidateSamples([]Sample{sample}); err != nil {
+		t.Fatalf("14 user labels should leave room for storage metadata: %v", err)
+	}
+	sample.Labels["label_14"] = "synthetic"
+	if err := ValidateSamples([]Sample{sample}); err == nil {
+		t.Fatal("expected rejection when storage metadata would exceed the label limit")
 	}
 }

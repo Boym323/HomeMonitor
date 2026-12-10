@@ -34,10 +34,11 @@ state directory, and has independent 512 MiB/50% CPU caps.
 `deploy/aggregation.yaml.example` configures 5-minute, 1-hour, and 1-day gauge
 levels (`min`, `max`, `sum_samples`, `count_samples`) and reset-aware counter
 increases. `-streamAggr.keepInput` retains raw samples as well. The Go writer
-adds a bounded `homemonitor_kind` label, and the graph API selects a level from
-the requested range and can fall back to raw samples. Aggregation state is
-held in memory and is lost on VictoriaMetrics restart; a restart may leave an
-incomplete bucket or a counter delta gap. The raw series remain available.
+adds bounded `homemonitor_kind` and `homemonitor_unit` labels. The graph API
+selects a level from the requested range and can fall back to raw samples.
+Aggregation state is held in memory and is lost on VictoriaMetrics restart; a
+restart may leave an incomplete bucket or a counter delta gap. The raw series
+remain available.
 All raw and derived series share the same Community retention setting, and the
 extra aggregate writes need a longer resource benchmark before accepting their
 storage cost.

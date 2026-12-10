@@ -38,12 +38,13 @@ func (c Client) Write(ctx context.Context, samples []Sample) error {
 	for _, s := range samples {
 		keys := make([]string, 0, len(s.Labels))
 		for k := range s.Labels {
-			if k == "homemonitor_kind" {
-				return fmt.Errorf("label homemonitor_kind is reserved")
+			if k == "homemonitor_kind" || k == "homemonitor_unit" {
+				return fmt.Errorf("label %s is reserved", k)
 			}
 			keys = append(keys, k)
 		}
 		keys = append(keys, "homemonitor_kind")
+		keys = append(keys, "homemonitor_unit")
 		sort.Strings(keys)
 		body.WriteString(s.Metric)
 		if len(keys) > 0 {
@@ -57,6 +58,8 @@ func (c Client) Write(ctx context.Context, samples []Sample) error {
 				value := s.Labels[k]
 				if k == "homemonitor_kind" {
 					value = string(s.Kind)
+				} else if k == "homemonitor_unit" {
+					value = s.Unit
 				}
 				body.WriteString(escape(value))
 				body.WriteByte('"')

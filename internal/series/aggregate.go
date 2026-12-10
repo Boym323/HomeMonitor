@@ -47,7 +47,8 @@ func ValidateSamples(samples []Sample) error {
 		if s.Time.IsZero() || math.IsNaN(s.Value) || math.IsInf(s.Value, 0) {
 			return errors.New("invalid sample timestamp or value")
 		}
-		if len(s.Labels) > 16 {
+		// Leave two slots for the storage adapter's kind and unit labels.
+		if len(s.Labels) > 14 {
 			return errors.New("too many sample labels")
 		}
 		for k, v := range s.Labels {

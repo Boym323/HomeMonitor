@@ -9,8 +9,10 @@ the VictoriaMetrics Community adapter.
   metric kind (`gauge`, `counter`, or `state`), and bounded labels. The Go
   contract validates these fields before a scheduler forwards observations.
 - Device identity is a stable opaque `device` label. Collector identity is a
-  bounded `collector` label. Do not put URLs, error strings, timestamps, or
-  unbounded user input in labels.
+  bounded `collector` label. The VictoriaMetrics adapter adds reserved
+  `homemonitor_kind` and `homemonitor_unit` labels; samples may supply at most
+  14 labels so stored series stay within the 16-label limit. Do not put URLs,
+  error strings, timestamps, or unbounded user input in labels.
 - A missing sample means unknown or unavailable. It is not zero. Collection
   failures are recorded as collector health separately from device health.
 - Counters are stored as observed cumulative values. A decrease is a reset;

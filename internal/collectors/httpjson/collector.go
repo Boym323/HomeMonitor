@@ -80,7 +80,7 @@ func New(sources map[string]Source) (*Collector, error) {
 		if _, reserved := source.Labels["collector"]; reserved {
 			return nil, errors.New("source labels cannot override collector identity")
 		}
-		if len(source.Labels) > 14 {
+		if len(source.Labels) > 12 {
 			return nil, errors.New("too many source labels")
 		}
 		baseLabels := map[string]string{"device": target, "collector": "http_json"}

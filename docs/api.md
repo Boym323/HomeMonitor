@@ -39,8 +39,8 @@ The development aggregation config emits three downsampling levels, but all
 raw and aggregate series share VictoriaMetrics' single global retention. This
 does not provide independent raw/5m/hour/day retention periods. Streaming
 aggregation state is held in memory and restarts may leave an incomplete
-bucket. Metric units are not currently attached to the API response, so the
-chart axis is labeled generically.
+bucket. New writes carry a bounded `homemonitor_unit` label, which the API
+returns for axis labeling; older series may not have unit metadata.
 
 ## Health and static files
 

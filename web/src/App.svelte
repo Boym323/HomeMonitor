@@ -78,7 +78,8 @@
       const avgValues = values(first.avg);
       const maxValues = values(first.max);
       const align = (source: Map<number, number>) => x.map((timestamp) => source.get(timestamp) ?? Number.NaN);
-      seriesLabel = Object.entries(first.metric).filter(([key]) => key !== '__name__').map(([key, value]) => `${key}=${value}`).join(', ');
+      const unit = first.metric.homemonitor_unit;
+      seriesLabel = Object.entries(first.metric).filter(([key]) => !['__name__', 'device', 'collector', 'homemonitor_kind', 'homemonitor_unit'].includes(key)).map(([key, value]) => `${key}=${value}`).join(', ');
       destroyChart();
       const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
       const axisStroke = dark ? '#b6c4ce' : '#627586';
@@ -103,7 +104,7 @@
         series: chartSeries,
         axes: [
           { stroke: axisStroke, grid: { stroke: gridStroke, width: 1 } },
-          { label: 'Hodnota', labelSize: 32, stroke: axisStroke, grid: { stroke: gridStroke, width: 1 } },
+          { label: unit ? `Hodnota (${unit})` : 'Hodnota', labelSize: 32, stroke: axisStroke, grid: { stroke: gridStroke, width: 1 } },
         ],
         cursor: { drag: { x: true, y: false, setScale: true } },
         legend: { show: true },
