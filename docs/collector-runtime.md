@@ -30,6 +30,18 @@ reads; it exports fix mode, used satellite count, and HDOP only. It does not
 collect position coordinates. The loopback configuration in the example is a
 placeholder and has not been tested against a live GPSD service.
 
+GPSD sample contract:
+
+| Metric | Kind | Unit | Source and missing-data behavior |
+| --- | --- | --- | --- |
+| `gpsd_fix_mode` | state | `state` | The GPSD TPV `mode` value from 0 to 3; omitted when absent or invalid. |
+| `gpsd_satellites_used` | gauge | `satellites` | SKY `uSat`, or the count of entries with `used: true`; omitted when neither field is available. |
+| `gpsd_hdop` | gauge | `ratio` | Numeric HDOP value from TPV; omitted when absent or invalid. |
+
+The collector does not convert an absent field to zero. Location coordinates,
+receiver timestamps, and individual satellite details are not exported; all
+emitted fields share the collection timestamp and bounded device labels.
+
 Scheduler statuses are in memory and reset on process restart. The generic
 HTTP/JSON module is fixture-tested, including the TLS token path and array
 lookup. GPSD has a synthetic TCP JSON fixture test. A sanitized Proxmox REST
