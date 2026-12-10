@@ -15,16 +15,25 @@ Required query parameters:
 - `from` and `to`: RFC3339 timestamps; at least 5 seconds and at most 366 days
   apart. Future end times are limited to five minutes.
 - `width`: optional desired graph width from 2 to 1500; defaults to 1000.
+- `kind`: optional `gauge` or `counter`; defaults to `gauge`.
 
-The returned matrix contains min, average, and max per query interval. Empty
-intervals remain absent, so the browser renders gaps. The API limits the
+New samples carry an internal `homemonitor_kind` label. Gauge queries use
+precomputed five-minute minima, maxima, sums, and counts when present; averages
+are weighted by sample count. If those aggregates are not available, the API
+falls back to bounded query-time rollups over raw samples. Counter queries
+require at least five minutes of history and use five-minute graph intervals.
+They return reset-aware increases from precomputed buckets when available and
+raw `increase_prometheus()` as a fallback.
+The counter chart is a single delta line; a min/max range is not meaningful for
+a cumulative counter. Empty intervals remain absent, so the browser renders
+gaps. The API limits the
 serialized response to 8 MiB and allows one in-flight graph query per service
 process. Storage errors return a generic message without backend details.
 
-These are query-time VictoriaMetrics rollups, not persisted historical
-archives. The average is sample-weighted by VictoriaMetrics over each interval;
-counter reset-aware rates are not provided here. Metric units are not currently
-attached to the API response, so the chart axis is labeled generically.
+The development aggregation config emits one five-minute level; it does not
+provide the proposed multi-retention history tiers. Metric units are not
+currently attached to the API response, so the chart axis is labeled
+generically.
 
 ## Health and static files
 

@@ -1,0 +1,10 @@
+# Community vmsingle creates one precomputed bucket per five-minute window.
+# Raw inputs are retained separately with -streamAggr.keepInput.
+- match: '{homemonitor_kind="gauge"}'
+  interval: 5m
+  enable_windows: true
+  outputs: [min, max, sum_samples, count_samples]
+- match: '{homemonitor_kind="counter"}'
+  interval: 5m
+  enable_windows: true
+  outputs: [increase_prometheus]

@@ -38,8 +38,12 @@ func (c Client) Write(ctx context.Context, samples []Sample) error {
 	for _, s := range samples {
 		keys := make([]string, 0, len(s.Labels))
 		for k := range s.Labels {
+			if k == "homemonitor_kind" {
+				return fmt.Errorf("label homemonitor_kind is reserved")
+			}
 			keys = append(keys, k)
 		}
+		keys = append(keys, "homemonitor_kind")
 		sort.Strings(keys)
 		body.WriteString(s.Metric)
 		if len(keys) > 0 {
@@ -50,7 +54,11 @@ func (c Client) Write(ctx context.Context, samples []Sample) error {
 				}
 				body.WriteString(k)
 				body.WriteString(`="`)
-				body.WriteString(escape(s.Labels[k]))
+				value := s.Labels[k]
+				if k == "homemonitor_kind" {
+					value = string(s.Kind)
+				}
+				body.WriteString(escape(value))
 				body.WriteByte('"')
 			}
 			body.WriteByte('}')
@@ -95,7 +103,9 @@ func (c Client) QueryRange(ctx context.Context, query string, start, end time.Ti
 	if end.Before(start) || step < time.Second || step > 24*time.Hour {
 		return nil, fmt.Errorf("invalid range")
 	}
-	if end.Sub(start) > 366*24*time.Hour {
+	// The API may move its start backward by less than one graph interval so
+	// query evaluation timestamps stay aligned to the requested end.
+	if end.Sub(start) > 367*24*time.Hour {
 		return nil, fmt.Errorf("range exceeds one year")
 	}
 	u, err := url.Parse(strings.TrimRight(c.BaseURL, "/") + "/api/v1/query_range")

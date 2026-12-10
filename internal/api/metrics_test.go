@@ -12,12 +12,13 @@ import (
 )
 
 type fakeQuery struct {
-	mu       sync.Mutex
-	query    string
-	queries  []string
-	from, to time.Time
-	step     time.Duration
-	calls    int
+	mu             sync.Mutex
+	query          string
+	queries        []string
+	from, to       time.Time
+	step           time.Duration
+	calls          int
+	emptyResponses int
 }
 
 func (f *fakeQuery) QueryRange(_ context.Context, q string, from, to time.Time, step time.Duration) ([]byte, error) {
@@ -28,7 +29,6 @@ func (f *fakeQuery) QueryRange(_ context.Context, q string, from, to time.Time, 
 	if strings.HasPrefix(q, "max_") {
 		value = "3"
 	}
-	data, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{map[string]any{"metric": map[string]string{"device": "dev-1", "series": "synthetic"}, "values": [][]any{{float64(to.Unix()), value}}}}}})
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.query = q
@@ -37,6 +37,12 @@ func (f *fakeQuery) QueryRange(_ context.Context, q string, from, to time.Time, 
 	f.to = to
 	f.step = step
 	f.calls++
+	if f.emptyResponses > 0 {
+		f.emptyResponses--
+		data, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{}}})
+		return data, nil
+	}
+	data, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{map[string]any{"metric": map[string]string{"device": "dev-1", "series": "synthetic"}, "values": [][]any{{float64(to.Unix()), value}}}}}})
 	return data, nil
 }
 
@@ -54,16 +60,20 @@ func TestMetricsBoundsAndBuildsSafeQuery(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Header().Get("Content-Type"), "application/json") {
 		t.Fatalf("unexpected response %d %q", w.Code, w.Body.String())
 	}
-	if store.CallCount() != 3 || store.step < time.Second || store.step > time.Minute {
+	if store.CallCount() != 3 || store.step != 5*time.Minute {
 		t.Fatalf("unexpected query: %+v", store)
 	}
 	store.mu.Lock()
 	queries := append([]string(nil), store.queries...)
+	queryFrom, queryTo, queryStep := store.from, store.to, store.step
 	store.mu.Unlock()
-	for _, stat := range []string{"min_over_time", "avg_over_time", "max_over_time"} {
+	if !queryTo.Equal(toTime(t, to)) || queryFrom.After(fromTime(t, from)) || queryTo.Sub(queryFrom)%queryStep != 0 {
+		t.Fatalf("query steps are not aligned to the requested end: from=%s to=%s step=%s", queryFrom, queryTo, queryStep)
+	}
+	for stat, output := range map[string]string{"min_over_time": "min", "sum_over_time": "sum_samples", "max_over_time": "max"} {
 		found := false
 		for _, query := range queries {
-			if strings.HasPrefix(query, stat+"({__name__=\"temperature_celsius\",device=\"dev-1\"}[58s])") {
+			if strings.HasPrefix(query, stat+"({__name__=\"temperature_celsius:5m_"+output+"\",device=\"dev-1\",homemonitor_kind=\"gauge\"}[5m0s])") {
 				found = true
 			}
 		}
@@ -83,12 +93,22 @@ func TestMetricsBoundsAndBuildsSafeQuery(t *testing.T) {
 	}
 }
 
+func fromTime(t *testing.T, raw string) time.Time {
+	t.Helper()
+	parsed, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parsed
+}
+func toTime(t *testing.T, raw string) time.Time { return fromTime(t, raw) }
+
 func TestMetricsRejectsInvalidAndAmbiguousParameters(t *testing.T) {
 	store := &fakeQuery{}
 	now := time.Now().UTC()
 	h := Handler{Store: store, Now: func() time.Time { return now }}
 	base := "metric=up&device=node1&from=" + now.Add(-time.Hour).Format(time.RFC3339) + "&to=" + now.Format(time.RFC3339)
-	for _, suffix := range []string{"&query=up", "&metric=other", "&device=x%22%7D", "&width=1501", "&width=2&width=3", "&to=" + now.Add(24*time.Hour).Format(time.RFC3339)} {
+	for _, suffix := range []string{"&query=up", "&metric=other", "&device=x%22%7D", "&width=1501", "&width=2&width=3", "&kind=state", "&to=" + now.Add(24*time.Hour).Format(time.RFC3339)} {
 		r := httptest.NewRequest("GET", "/api/v1/metrics?"+base+suffix, nil)
 		w := httptest.NewRecorder()
 		h.Routes().ServeHTTP(w, r)
@@ -104,6 +124,59 @@ func TestMetricsRejectsInvalidAndAmbiguousParameters(t *testing.T) {
 	}
 	if store.CallCount() != 0 {
 		t.Fatalf("invalid queries reached storage: %d", store.CallCount())
+	}
+}
+
+func TestCounterGraphUsesResetAwareIncrease(t *testing.T) {
+	store := &fakeQuery{}
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	h := Handler{Store: store, Now: func() time.Time { return now }}
+	r := httptest.NewRequest("GET", "/api/v1/metrics?metric=network_bytes_total&device=router&kind=counter&from="+now.Add(-time.Hour).Format(time.RFC3339)+"&to="+now.Format(time.RFC3339), nil)
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusOK || store.CallCount() != 1 {
+		t.Fatalf("unexpected counter response %d (%d queries): %q", w.Code, store.CallCount(), w.Body.String())
+	}
+	store.mu.Lock()
+	query := store.query
+	store.mu.Unlock()
+	if !strings.HasPrefix(query, "sum_over_time({__name__=\"network_bytes_total:5m_increase_prometheus\",device=\"router\",homemonitor_kind=\"counter\"}[5m0s])") {
+		t.Fatalf("counter query does not use reset-aware bucket deltas: %q", query)
+	}
+}
+
+func TestCounterGraphRequiresFiveMinutes(t *testing.T) {
+	store := &fakeQuery{}
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	h := Handler{Store: store, Now: func() time.Time { return now }}
+	r := httptest.NewRequest("GET", "/api/v1/metrics?metric=network_bytes_total&device=router&kind=counter&from="+now.Add(-time.Minute).Format(time.RFC3339)+"&to="+now.Format(time.RFC3339), nil)
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusBadRequest || store.CallCount() != 0 {
+		t.Fatalf("short counter range should be rejected before storage: %d, queries=%d", w.Code, store.CallCount())
+	}
+}
+
+func TestMetricsFallsBackWhenPrecomputedBucketsAreAbsent(t *testing.T) {
+	store := &fakeQuery{emptyResponses: 3}
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	h := Handler{Store: store, Now: func() time.Time { return now }}
+	r := httptest.NewRequest("GET", "/api/v1/metrics?metric=temperature_celsius&device=dev-1&from="+now.Add(-time.Hour).Format(time.RFC3339)+"&to="+now.Format(time.RFC3339)+"&width=20", nil)
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusOK || store.CallCount() != 6 {
+		t.Fatalf("missing-rollup fallback failed: status=%d calls=%d %q", w.Code, store.CallCount(), w.Body.String())
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	foundRaw := false
+	for _, query := range store.queries {
+		if strings.HasPrefix(query, "min_over_time({__name__=\"temperature_celsius\"") {
+			foundRaw = true
+		}
+	}
+	if !foundRaw {
+		t.Fatalf("did not issue raw gauge fallback: %v", store.queries)
 	}
 }
 

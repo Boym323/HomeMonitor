@@ -20,7 +20,7 @@ func TestWriteUsesImportEndpointAndEscapesLabels(t *testing.T) {
 		}
 		body, _ := io.ReadAll(r.Body)
 		got := string(body)
-		if !strings.Contains(got, `test_metric{device="a\"b",site="synthetic"} 3.5 `) {
+		if !strings.Contains(got, `test_metric{device="a\"b",homemonitor_kind="gauge",site="synthetic"} 3.5 `) {
 			t.Errorf("unexpected exposition %q", got)
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -40,10 +40,17 @@ func TestWriteRejectsInvalidMetricAndValue(t *testing.T) {
 	}
 }
 
+func TestWriteRejectsReservedKindLabel(t *testing.T) {
+	s := Sample{Metric: "valid_metric", Unit: "count", Kind: series.Gauge, Labels: map[string]string{"homemonitor_kind": "counter"}, Value: 1, Time: time.Now()}
+	if err := (Client{BaseURL: "http://127.0.0.1"}).Write(context.Background(), []Sample{s}); err == nil {
+		t.Fatal("expected reserved label rejection")
+	}
+}
+
 func TestQueryRangeRejectsUnboundedRequests(t *testing.T) {
 	c := Client{BaseURL: "http://127.0.0.1"}
 	now := time.Now()
-	if _, err := c.QueryRange(context.Background(), "up", now, now.Add(367*24*time.Hour), time.Second); err == nil {
+	if _, err := c.QueryRange(context.Background(), "up", now, now.Add(368*24*time.Hour), time.Second); err == nil {
 		t.Fatal("expected excessive range error")
 	}
 }

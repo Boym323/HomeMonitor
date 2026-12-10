@@ -93,6 +93,43 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	_, _ = w.Write(data)
 }
 
+func rawGraphQueries(selector, kind string, step time.Duration) map[string]string {
+	if kind == "counter" {
+		return map[string]string{"avg": "increase_prometheus(" + selector + "[" + step.String() + "])"}
+	}
+	return map[string]string{
+		"min": "min_over_time(" + selector + "[" + step.String() + "])",
+		"avg": "avg_over_time(" + selector + "[" + step.String() + "])",
+		"max": "max_over_time(" + selector + "[" + step.String() + "])",
+	}
+}
+
+func aggregatedGraphQueries(selector func(string) string, metric, kind string, step time.Duration) map[string]string {
+	window := step.String()
+	if kind == "counter" {
+		counterDelta := selector(metric + ":5m_increase_prometheus")
+		return map[string]string{"avg": "sum_over_time(" + counterDelta + "[" + window + "])"}
+	}
+	minimum := selector(metric + ":5m_min")
+	maximum := selector(metric + ":5m_max")
+	sum := selector(metric + ":5m_sum_samples")
+	count := selector(metric + ":5m_count_samples")
+	return map[string]string{
+		"min": "min_over_time(" + minimum + "[" + window + "])",
+		"avg": "sum_over_time(" + sum + "[" + window + "]) / sum_over_time(" + count + "[" + window + "])",
+		"max": "max_over_time(" + maximum + "[" + window + "])",
+	}
+}
+
+func alignQueryStart(from, to time.Time, step time.Duration) time.Time {
+	span := to.Sub(from)
+	intervals := int64(span / step)
+	if span%step != 0 {
+		intervals++
+	}
+	return to.Add(-time.Duration(intervals) * step)
+}
+
 func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 	if h.Store == nil {
 		http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
@@ -100,12 +137,20 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	for key, values := range q {
-		if key != "metric" && key != "device" && key != "from" && key != "to" && key != "width" || len(values) != 1 {
+		if key != "metric" && key != "device" && key != "from" && key != "to" && key != "width" && key != "kind" || len(values) != 1 {
 			http.Error(w, "invalid query parameters", http.StatusBadRequest)
 			return
 		}
 	}
 	metric, device := q.Get("metric"), q.Get("device")
+	kind := q.Get("kind")
+	if kind == "" {
+		kind = "gauge"
+	}
+	if kind != "gauge" && kind != "counter" {
+		http.Error(w, "kind must be gauge or counter", http.StatusBadRequest)
+		return
+	}
 	if !metricName.MatchString(metric) || !deviceName.MatchString(device) {
 		http.Error(w, "invalid metric or device", http.StatusBadRequest)
 		return
@@ -143,63 +188,104 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	rangeSeconds := int64(to.Sub(from) / time.Second)
-	stepSeconds := (rangeSeconds + int64(width-2)) / int64(width-1)
+	rangeNanos := to.Sub(from).Nanoseconds()
+	stepDenominator := int64(width-1) * int64(time.Second)
+	stepSeconds := (rangeNanos + stepDenominator - 1) / stepDenominator
 	step := time.Duration(stepSeconds) * time.Second
 	if step < time.Second {
 		step = time.Second
 	}
-	selector := `{__name__="` + metric + `"`
-	selector += `,device="` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(device) + `"`
-	selector += "}"
+	if kind == "counter" {
+		if to.Sub(from) < 5*time.Minute {
+			http.Error(w, "counter graphs need at least five minutes of data", http.StatusBadRequest)
+			return
+		}
+		if step < 5*time.Minute {
+			step = 5 * time.Minute
+		}
+	}
+	queryFrom := alignQueryStart(from, to, step)
+	escapedDevice := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(device)
+	selector := func(name string) string {
+		return `{__name__="` + name + `",device="` + escapedDevice + `",homemonitor_kind="` + kind + `"}`
+	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	queries := map[string]string{"min": "min_over_time(" + selector + "[" + step.String() + "])", "avg": "avg_over_time(" + selector + "[" + step.String() + "])", "max": "max_over_time(" + selector + "[" + step.String() + "])"}
-	type result struct {
-		stat string
-		data []byte
-		err  error
+	queries := rawGraphQueries(selector(metric), kind, step)
+	if to.Sub(from) >= 10*time.Minute {
+		if step < 5*time.Minute {
+			step = 5 * time.Minute
+		}
+		queryFrom = alignQueryStart(from, to, step)
+		queries = aggregatedGraphQueries(selector, metric, kind, step)
 	}
-	results := make(chan result, len(queries))
-	var wg sync.WaitGroup
-	for stat, query := range queries {
-		wg.Add(1)
-		go func(stat, query string) {
-			defer wg.Done()
-			data, err := h.Store.QueryRange(ctx, query, from.UTC(), to.UTC(), step)
-			results <- result{stat, data, err}
-		}(stat, query)
+	fetch := func(requests map[string]string) (map[string]*graphSeries, error) {
+		type result struct {
+			stat string
+			data []byte
+			err  error
+		}
+		results := make(chan result, len(requests))
+		var wg sync.WaitGroup
+		for stat, query := range requests {
+			wg.Add(1)
+			go func(stat, query string) {
+				defer wg.Done()
+				data, err := h.Store.QueryRange(ctx, query, queryFrom.UTC(), to.UTC(), step)
+				results <- result{stat, data, err}
+			}(stat, query)
+		}
+		go func() { wg.Wait(); close(results) }()
+		combined := make(map[string]*graphSeries)
+		for res := range results {
+			if res.err != nil {
+				cancel()
+				return nil, res.err
+			}
+			var matrix queryMatrix
+			if err := json.Unmarshal(res.data, &matrix); err != nil || matrix.Status != "success" {
+				cancel()
+				return nil, fmt.Errorf("invalid storage response")
+			}
+			for _, row := range matrix.Data.Result {
+				keyBytes, _ := json.Marshal(row.Metric)
+				key := string(keyBytes)
+				series := combined[key]
+				if series == nil {
+					series = &graphSeries{Metric: row.Metric}
+					combined[key] = series
+				}
+				switch res.stat {
+				case "min":
+					series.Min = row.Values
+				case "avg":
+					series.Avg = row.Values
+				case "max":
+					series.Max = row.Values
+				}
+			}
+		}
+		return combined, nil
 	}
-	go func() { wg.Wait(); close(results) }()
-	combined := make(map[string]*graphSeries)
-	for res := range results {
-		if res.err != nil {
-			cancel()
+	combined, err := fetch(queries)
+	if err != nil {
+		http.Error(w, "storage query failed", http.StatusBadGateway)
+		return
+	}
+	if len(combined) == 0 && to.Sub(from) >= 10*time.Minute {
+		stepSeconds = (rangeNanos + stepDenominator - 1) / stepDenominator
+		step = time.Duration(stepSeconds) * time.Second
+		if step < time.Second {
+			step = time.Second
+		}
+		if kind == "counter" && step < 5*time.Minute {
+			step = 5 * time.Minute
+		}
+		queryFrom = alignQueryStart(from, to, step)
+		combined, err = fetch(rawGraphQueries(selector(metric), kind, step))
+		if err != nil {
 			http.Error(w, "storage query failed", http.StatusBadGateway)
 			return
-		}
-		var matrix queryMatrix
-		if err := json.Unmarshal(res.data, &matrix); err != nil || matrix.Status != "success" {
-			cancel()
-			http.Error(w, "storage query failed", http.StatusBadGateway)
-			return
-		}
-		for _, row := range matrix.Data.Result {
-			keyBytes, _ := json.Marshal(row.Metric)
-			key := string(keyBytes)
-			series := combined[key]
-			if series == nil {
-				series = &graphSeries{Metric: row.Metric}
-				combined[key] = series
-			}
-			switch res.stat {
-			case "min":
-				series.Min = row.Values
-			case "avg":
-				series.Avg = row.Values
-			case "max":
-				series.Max = row.Values
-			}
 		}
 	}
 	keys := make([]string, 0, len(combined))

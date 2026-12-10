@@ -16,6 +16,12 @@ Production execution needs neither Node.js nor npm. Copy the example units
 and environment files to the locations named in the units only after a local
 administrator review.
 
+For the VictoriaMetrics example unit, copy
+`deploy/aggregation.yaml.example` to `/etc/homemonitor/aggregation.yaml` as
+well as the matching example environment file. The file must be readable by
+the `victoriametrics` account and must not be writable by the HomeMonitor
+service account.
+
 The unit expects the `homemonitor` service account to exist and uses
 `StateDirectory=homemonitor` for `/var/lib/homemonitor`. It limits this process
 to 256 MiB and 50% CPU, binds to loopback by default, denies privilege gain,
@@ -24,6 +30,38 @@ measured production sizing. VictoriaMetrics has a separate example unit and
 argument file. Its sample retention is one day for DEV only; set a deliberate
 retention period after capacity planning. It binds to loopback, uses its own
 state directory, and has independent 512 MiB/50% CPU caps.
+
+`deploy/aggregation.yaml.example` configures one five-minute gauge level
+(`min`, `max`, `sum_samples`, `count_samples`) and reset-aware counter
+increases. `-streamAggr.keepInput` retains raw samples as well. The Go writer
+adds a bounded `homemonitor_kind` label, and the graph API can use the derived
+metrics or fall back to raw samples. Aggregation state is held in memory and
+is lost on VictoriaMetrics restart; a restart may leave an incomplete bucket
+or a counter delta gap. The raw series remain available. This Community setup
+does not implement separate raw/5m/hour/day retention periods, and the extra
+aggregate writes need a longer resource benchmark before accepting their
+storage cost.
+
+This uses Community single-node streaming aggregation, not Enterprise
+multi-retention/downsampling. Upstream documents that Community has one global
+retention, while stream aggregation state lives in process memory and is lost
+on restart: [single-node retention](https://docs.victoriametrics.com/single-server-victoriametrics/#multiple-retentions),
+[stream aggregation](https://docs.victoriametrics.com/victoriametrics/stream-aggregation/#features).
+
+For a disposable local VictoriaMetrics instance configured with the matching
+aggregation interval, the synthetic integration check can verify bucket
+statistics, counter resets, and raw-input retention:
+
+```sh
+python3 scripts/test-vm-stream-aggregation.py \
+  --url http://127.0.0.1:8428 --interval 5m --wait-seconds 330
+```
+
+Run this only against an isolated test instance; it writes synthetic series.
+The interval argument must match the instance's loaded aggregation config.
+Use a shorter interval and wait only with a separate throwaway instance whose
+config is adjusted to that interval. This check does not alter a production
+instance or prove long-term resource sizing.
 
 ## Offline DEV backup and restore
 
