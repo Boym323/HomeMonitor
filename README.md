@@ -4,7 +4,10 @@ HomeMonitor is a planned, lightweight monitoring platform for infrastructure and
 
 ## Status
 
-Development foundation (stage 01). No production deployment or monitoring behavior is claimed yet.
+Development pilot work is in progress on `dev/goal-pilot`. Stage 02 adds the
+VictoriaMetrics Community HTTP adapter and storage-independent historical
+rollups. This does not claim production deployment, long-term retention, or
+live device integrations.
 
 ## Planned architecture
 

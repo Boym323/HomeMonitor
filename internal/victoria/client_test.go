@@ -1,0 +1,47 @@
+package victoria
+
+import (
+	"context"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestWriteUsesImportEndpointAndEscapesLabels(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/import/prometheus" || r.Method != "POST" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		body, _ := io.ReadAll(r.Body)
+		got := string(body)
+		if !strings.Contains(got, `test_metric{device="a\"b\n",site="synthetic"} 3.5 `) {
+			t.Errorf("unexpected exposition %q", got)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	client := Client{BaseURL: server.URL}
+	if err := client.Write(context.Background(), []Sample{{Metric: "test_metric", Labels: map[string]string{"site": "synthetic", "device": "a\"b\n"}, Value: 3.5, Time: time.Unix(1, 0)}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWriteRejectsInvalidMetricAndValue(t *testing.T) {
+	for _, s := range []Sample{{Metric: "bad metric", Value: 1}, {Metric: "valid_metric", Value: math.NaN()}} {
+		if err := (Client{BaseURL: "http://127.0.0.1"}).Write(context.Background(), []Sample{s}); err == nil {
+			t.Fatal("expected validation error")
+		}
+	}
+}
+
+func TestQueryRangeRejectsUnboundedRequests(t *testing.T) {
+	c := Client{BaseURL: "http://127.0.0.1"}
+	now := time.Now()
+	if _, err := c.QueryRange(context.Background(), "up", now, now.Add(367*24*time.Hour), time.Second); err == nil {
+		t.Fatal("expected excessive range error")
+	}
+}
