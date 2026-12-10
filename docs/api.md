@@ -40,8 +40,13 @@ generically.
 - `GET /healthz`: process liveness only; it does not prove that storage is
   available.
 - `GET /api/v1/healthz`: API process liveness only.
-- `GET /api/v1/status`: in-memory last-run, success, failure-count, and running
-  state for configured collectors; it resets on restart.
+- `GET /api/v1/status`: in-memory per-collector run state and aggregated device
+  state; it resets on restart. Device state is `unknown` before usable samples,
+  `available` with a recent successful sample, `degraded` when that sample is
+  still fresh but a collector has failed, and `unavailable` when all collectors
+  have failed or the last usable sample is stale. Freshness uses the larger of
+  five minutes or twice each collector's configured interval. Storage write
+  failures are exposed separately and do not by themselves mark a device down.
 - Static client files are served from `web/dist` or `HOMEMONITOR_WEB_DIR`.
 
 The default listen address is `127.0.0.1:8080`. `HOMEMONITOR_LISTEN_ADDR`

@@ -107,6 +107,37 @@ func TestSchedulerWritesAndStopsCleanly(t *testing.T) {
 	}
 }
 
+func TestDeviceStatusesSeparateCollectorStorageAndMissingData(t *testing.T) {
+	now := time.Date(2026, 12, 10, 22, 0, 0, 0, time.UTC)
+	s := &Scheduler{Tasks: []Task{
+		{ID: "fresh", Target: "available", Interval: time.Minute},
+		{ID: "flaky", Target: "degraded", Interval: time.Minute},
+		{ID: "old", Target: "unavailable", Interval: time.Minute},
+		{ID: "empty", Target: "unknown", Interval: time.Minute},
+		{ID: "sink", Target: "storage-error", Interval: time.Minute},
+	}}
+	s.status = map[string]Status{
+		"fresh": {LastRun: now.Add(-time.Second), LastSuccess: now.Add(-time.Second), SampleCount: 2},
+		"flaky": {LastRun: now.Add(-time.Second), LastSuccess: now.Add(-time.Minute), Failures: 1, CollectorError: true, SampleCount: 2},
+		"old":   {LastRun: now.Add(-7 * time.Minute), LastSuccess: now.Add(-7 * time.Minute), SampleCount: 2},
+		"empty": {LastRun: now.Add(-time.Second), LastSuccess: now.Add(-time.Second)},
+		"sink":  {LastRun: now.Add(-time.Second), LastSuccess: now.Add(-time.Second), Failures: 1, StorageError: true, SampleCount: 2},
+	}
+	got := s.DeviceStatuses(now)
+	for target, want := range map[string]DeviceState{
+		"available": DeviceAvailable, "degraded": DeviceDegraded,
+		"unavailable": DeviceUnavailable, "unknown": DeviceUnknown,
+		"storage-error": DeviceAvailable,
+	} {
+		if got[target].State != want {
+			t.Errorf("target %q state=%q, want %q (%+v)", target, got[target].State, want, got[target])
+		}
+	}
+	if got["degraded"].Failed != 1 || got["storage-error"].Failed != 0 {
+		t.Fatalf("collector failures were not kept distinct from storage errors: %+v", got)
+	}
+}
+
 type parallelCollector struct {
 	active atomic.Int32
 	peak   atomic.Int32

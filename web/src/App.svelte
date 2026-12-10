@@ -6,6 +6,8 @@
   type Point = [number, string | number | null];
   type GraphSeries = { metric: Record<string, string>; min?: Point[]; avg?: Point[]; max?: Point[] };
   type QueryResponse = { status: string; data?: { result?: GraphSeries[] }; error?: string };
+  type DeviceStatus = { state: 'unknown' | 'available' | 'degraded' | 'unavailable' };
+  type StatusResponse = { devices?: Record<string, DeviceStatus> };
 
   let metric = 'homemonitor_go_goroutines';
   let device = 'home-monitor';
@@ -15,9 +17,27 @@
   let chart: uPlot | undefined;
   let loading = false;
   let error = '';
+  let deviceState: DeviceStatus['state'] = 'unknown';
   let seriesLabel = '';
   let controller: AbortController | undefined;
   let resizeObserver: ResizeObserver | undefined;
+  let statusTimer: ReturnType<typeof setInterval> | undefined;
+
+  async function loadDeviceStatus() {
+    const target = device.trim();
+    try {
+      const response = await fetch('/api/v1/status', { headers: { Accept: 'application/json' } });
+      if (!response.ok) throw new Error('status unavailable');
+      const body = await response.json() as StatusResponse;
+      if (target === device.trim()) deviceState = body.devices?.[target]?.state ?? 'unknown';
+    } catch {
+      if (target === device.trim()) deviceState = 'unknown';
+    }
+  }
+
+  function deviceStateLabel(state: DeviceStatus['state']) {
+    return ({ unknown: 'neznámý', available: 'dostupný', degraded: 'degradovaný', unavailable: 'nedostupný' })[state];
+  }
 
   function destroyChart() {
     chart?.destroy();
@@ -25,6 +45,7 @@
   }
 
   async function loadMetrics() {
+    void loadDeviceStatus();
     controller?.abort();
     if (!device.trim()) {
       error = 'Pro zobrazení zadejte identifikátor jednoho zařízení.';
@@ -99,7 +120,9 @@
     });
     if (chartHost) resizeObserver.observe(chartHost);
     void loadMetrics();
-    return () => { controller?.abort(); resizeObserver?.disconnect(); destroyChart(); };
+    void loadDeviceStatus();
+    statusTimer = setInterval(() => { void loadDeviceStatus(); }, 30_000);
+    return () => { controller?.abort(); resizeObserver?.disconnect(); if (statusTimer) clearInterval(statusTimer); destroyChart(); };
   });
 </script>
 
@@ -143,7 +166,7 @@
       <button type="submit" disabled={loading}>{loading ? 'Načítám…' : 'Zobrazit'}</button>
     </form>
     <div class="chart-heading">
-      <div><h2 id="chart-title">{metric}</h2><p>{seriesLabel || 'Časový průběh hodnoty'}</p></div>
+      <div><h2 id="chart-title">{metric}</h2><p>{seriesLabel || 'Časový průběh hodnoty'}</p><p class="device-state">Stav zařízení {device}: {deviceStateLabel(deviceState)}</p></div>
       <span class="range">{period === '24h' ? 'Posledních 24 hodin' : period === '7d' ? 'Posledních 7 dní' : period === '30d' ? 'Posledních 30 dní' : 'Poslední rok'}</span>
     </div>
     <div class="chart" bind:this={chartHost} role="img" aria-label={kind === 'counter' ? 'Přírůstek čítače v každém intervalu' : 'Časový graf průměru, minima a maxima'}></div>
@@ -172,6 +195,7 @@
   .chart-heading { display: flex; justify-content: space-between; align-items: start; gap: 1rem; margin: 2rem 0 .5rem; }
   h2 { margin: 0; font-size: 1.15rem; }
   .chart-heading p, .range { margin: .2rem 0 0; color: #627586; font-size: .85rem; }
+  .device-state { font-weight: 600; }
   .range { white-space: nowrap; }
   .chart { min-height: 18rem; width: 100%; }
   .message { color: #8a421e; padding: .7rem; border-radius: .5rem; background: #fff5e9; }

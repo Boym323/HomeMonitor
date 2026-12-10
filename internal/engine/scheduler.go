@@ -26,10 +26,29 @@ type Task struct {
 	Collector Collector
 }
 type Status struct {
-	LastRun     time.Time
-	LastSuccess time.Time
-	Failures    uint64
-	Running     bool
+	LastRun        time.Time `json:"last_run,omitempty"`
+	LastSuccess    time.Time `json:"last_success,omitempty"`
+	Failures       uint64    `json:"failures"`
+	Running        bool      `json:"running"`
+	CollectorError bool      `json:"collector_error"`
+	StorageError   bool      `json:"storage_error"`
+	SampleCount    int       `json:"sample_count"`
+}
+
+type DeviceState string
+
+const (
+	DeviceUnknown     DeviceState = "unknown"
+	DeviceAvailable   DeviceState = "available"
+	DeviceDegraded    DeviceState = "degraded"
+	DeviceUnavailable DeviceState = "unavailable"
+)
+
+type DeviceStatus struct {
+	State       DeviceState `json:"state"`
+	Collectors  int         `json:"collectors"`
+	Failed      int         `json:"failed_collectors"`
+	LastSuccess time.Time   `json:"last_success,omitempty"`
 }
 
 type Ticker interface {
@@ -59,9 +78,12 @@ type Scheduler struct {
 }
 
 type result struct {
-	index int
-	err   error
-	at    time.Time
+	index        int
+	err          error
+	at           time.Time
+	sampleCount  int
+	collectionOK bool
+	storageError bool
 }
 type job struct{ index int }
 
@@ -101,6 +123,63 @@ func (s *Scheduler) Status() map[string]Status {
 	out := make(map[string]Status, len(s.status))
 	for k, v := range s.status {
 		out[k] = v
+	}
+	return out
+}
+
+// DeviceStatus summarizes recent collector outcomes per target. A missing
+// sample is never treated as a zero-valued measurement.
+func (s *Scheduler) DeviceStatuses(now time.Time) map[string]DeviceStatus {
+	type aggregate struct {
+		status         DeviceStatus
+		recentData     bool
+		historicalData bool
+		stale          bool
+		attempted      int
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	byTarget := make(map[string]*aggregate)
+	for _, task := range s.Tasks {
+		entry := byTarget[task.Target]
+		if entry == nil {
+			entry = &aggregate{status: DeviceStatus{State: DeviceUnknown}}
+			byTarget[task.Target] = entry
+		}
+		entry.status.Collectors++
+		state := s.status[task.ID]
+		if !state.LastRun.IsZero() {
+			entry.attempted++
+		}
+		if state.CollectorError && !state.LastRun.IsZero() {
+			entry.status.Failed++
+		}
+		if state.SampleCount > 0 && !state.LastSuccess.IsZero() {
+			entry.historicalData = true
+			if state.LastSuccess.After(entry.status.LastSuccess) {
+				entry.status.LastSuccess = state.LastSuccess
+			}
+			staleAfter := max(5*time.Minute, 2*task.Interval)
+			if now.Sub(state.LastSuccess) <= staleAfter {
+				entry.recentData = true
+			} else if now.Sub(state.LastSuccess) > staleAfter {
+				entry.stale = true
+			}
+		}
+	}
+	out := make(map[string]DeviceStatus, len(byTarget))
+	for target, entry := range byTarget {
+		switch {
+		case entry.recentData && (entry.status.Failed > 0 || entry.stale):
+			entry.status.State = DeviceDegraded
+		case entry.recentData:
+			entry.status.State = DeviceAvailable
+		case entry.historicalData:
+			entry.status.State = DeviceUnavailable
+		case entry.attempted > 0 && entry.status.Failed == entry.status.Collectors:
+			entry.status.State = DeviceUnavailable
+		}
+		out[target] = entry.status
 	}
 	return out
 }
@@ -149,14 +228,18 @@ func (s *Scheduler) Run(ctx context.Context) error {
 				started := clock.Now()
 				callCtx, cancel := context.WithTimeout(ctx, t.Timeout)
 				samples, err := t.Collector.Collect(callCtx, t.Target)
+				collectionOK := err == nil
 				if err == nil {
 					err = validateSamples(samples)
+					collectionOK = err == nil
 				}
+				storageError := false
 				if err == nil {
 					err = s.Sink.Write(callCtx, samples)
+					storageError = err != nil
 				}
 				cancel()
-				done <- result{index: j.index, err: err, at: started}
+				done <- result{index: j.index, err: err, at: started, sampleCount: len(samples), collectionOK: collectionOK, storageError: storageError}
 			}
 		}()
 	}
@@ -187,8 +270,13 @@ func (s *Scheduler) Run(ctx context.Context) error {
 				state.Failures++
 				backoff[r.index] = min(backoff[r.index]*2, 15*time.Minute)
 			} else {
-				state.LastSuccess = r.at
 				backoff[r.index] = t.Interval
+			}
+			state.CollectorError = !r.collectionOK
+			state.StorageError = r.storageError
+			if r.collectionOK {
+				state.LastSuccess = r.at
+				state.SampleCount = r.sampleCount
 			}
 			s.status[t.ID] = state
 			s.mu.Unlock()

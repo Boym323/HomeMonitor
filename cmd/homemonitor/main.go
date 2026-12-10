@@ -102,7 +102,11 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	apiHandler := api.Handler{Store: victoria.Client{BaseURL: vmURL}, CollectorStatus: func() any { return scheduler.Status() }}
+	apiHandler := api.Handler{
+		Store:           victoria.Client{BaseURL: vmURL},
+		CollectorStatus: func() any { return scheduler.Status() },
+		DeviceStatus:    func() any { return scheduler.DeviceStatuses(time.Now()) },
+	}
 	if alertProcessor != nil {
 		apiHandler.IncidentStatus = func() any { return alertProcessor.Active() }
 		apiHandler.IncidentHistory = func(limit int) (any, error) { return alertProcessor.History(limit) }

@@ -23,6 +23,7 @@ type Handler struct {
 	Store           Querier
 	Now             func() time.Time
 	CollectorStatus func() any
+	DeviceStatus    func() any
 	IncidentStatus  func() any
 	IncidentHistory func(int) (any, error)
 	querySem        chan struct{}
@@ -44,11 +45,15 @@ func (h Handler) Routes() http.Handler {
 		if h.CollectorStatus != nil {
 			status = h.CollectorStatus()
 		}
+		devices := any(map[string]string{})
+		if h.DeviceStatus != nil {
+			devices = h.DeviceStatus()
+		}
 		incidents := any([]string{})
 		if h.IncidentStatus != nil {
 			incidents = h.IncidentStatus()
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"collectors": status, "incidents": incidents})
+		writeJSON(w, http.StatusOK, map[string]any{"collectors": status, "devices": devices, "incidents": incidents})
 	})
 	mux.HandleFunc("GET /api/v1/incidents", func(w http.ResponseWriter, r *http.Request) {
 		for key, values := range r.URL.Query() {

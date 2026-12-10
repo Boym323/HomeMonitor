@@ -203,12 +203,15 @@ func TestNetworkEndpointsStayLoopback(t *testing.T) {
 	}
 }
 
-func TestStatusReturnsOnlyCollectorState(t *testing.T) {
-	h := Handler{CollectorStatus: func() any { return map[string]any{"synthetic": map[string]any{"running": true, "failures": 2}} }}
+func TestStatusReturnsCollectorAndDeviceState(t *testing.T) {
+	h := Handler{
+		CollectorStatus: func() any { return map[string]any{"synthetic": map[string]any{"running": true, "failures": 2}} },
+		DeviceStatus:    func() any { return map[string]any{"synthetic": map[string]string{"state": "degraded"}} },
+	}
 	r := httptest.NewRequest("GET", "/api/v1/status", nil)
 	w := httptest.NewRecorder()
 	h.Routes().ServeHTTP(w, r)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"failures":2`) {
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"failures":2`) || !strings.Contains(w.Body.String(), `"state":"degraded"`) {
 		t.Fatalf("unexpected status response %d %q", w.Code, w.Body.String())
 	}
 }
