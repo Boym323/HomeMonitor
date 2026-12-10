@@ -37,6 +37,23 @@ func TestLoadRejectsUnknownFieldsAndUnsafeBounds(t *testing.T) {
 	}
 }
 
+func TestLoadValidatesSecretEnvironmentAndJSONArrayPaths(t *testing.T) {
+	valid := "collectors:\n  - id: pve-node\n    module: http_json\n    target: pve-example\n    endpoint: https://pve.example.invalid:8006/api2/json/nodes/example/status\n    token_env: HOMEMONITOR_PVE_TOKEN\n    metrics:\n      - name: node_cpu_ratio\n        unit: ratio\n        kind: gauge\n        path: data.cpu\n      - name: first_item_value\n        unit: count\n        kind: gauge\n        path: data.items.0.value\n    interval: 30s\n    timeout: 5s\n"
+	if _, err := Load(strings.NewReader(valid)); err != nil {
+		t.Fatalf("expected safe HTTPS token reference and array path: %v", err)
+	}
+	for _, replacement := range []struct{ old, new string }{
+		{"https://pve.example.invalid:8006", "http://pve.example.invalid:8006"},
+		{"HOMEMONITOR_PVE_TOKEN", "bad-token-name"},
+		{"data.items.0.value", "data.items.-1.value"},
+	} {
+		input := strings.Replace(valid, replacement.old, replacement.new, 1)
+		if _, err := Load(strings.NewReader(input)); err == nil {
+			t.Errorf("accepted unsafe or unsupported config substitution %q", replacement.new)
+		}
+	}
+}
+
 func TestLoadRejectsOversizedInput(t *testing.T) {
 	if _, err := Load(strings.NewReader(strings.Repeat("# synthetic comment\n", 60000))); err == nil {
 		t.Fatal("expected oversized inventory rejection")

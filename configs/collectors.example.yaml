@@ -12,6 +12,25 @@ collectors:
     interval: 30s
     timeout: 5s
 
+  # Example for a read-only HTTPS JSON API. Keep the token itself in the
+  # service environment outside this repository; this name is only a reference.
+  - id: pve-node-status
+    module: http_json
+    target: pve-example
+    endpoint: https://pve.example.invalid:8006/api2/json/nodes/example/status
+    token_env: HOMEMONITOR_PVE_TOKEN
+    metrics:
+      - name: pve_node_cpu_ratio
+        unit: ratio
+        kind: gauge
+        path: data.cpu
+      - name: pve_node_memory_used_bytes
+        unit: bytes
+        kind: gauge
+        path: data.memory.used
+    interval: 30s
+    timeout: 5s
+
 # Optional bounded threshold rules. The incident journal is written under
 # HOMEMONITOR_DATA_DIR and must be kept outside this public repository.
 alert_rules:

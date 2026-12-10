@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +30,56 @@ func TestCollectJSONMetricsAndState(t *testing.T) {
 	}
 	if len(samples) != 2 || samples[0].Value != 12 || samples[1].Value != 1 || samples[0].Labels["device"] != "bath" {
 		t.Fatalf("unexpected observations: %+v", samples)
+	}
+}
+
+func TestCollectHTTPSWithEnvironmentTokenAndArrayPath(t *testing.T) {
+	const token = "user@pam!hmtest=synthetic-secret"
+	t.Setenv("HOMEMONITOR_TEST_PVE_TOKEN", token)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "PVEAPIToken="+token {
+			t.Errorf("unexpected token header %q", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"data":{"items":[{"value":42}]}}`)
+	}))
+	defer server.Close()
+	c, err := New(map[string]Source{"pve-example": {
+		URL: server.URL, TokenEnv: "HOMEMONITOR_TEST_PVE_TOKEN",
+		Fields: []Field{{Name: "first_item_value", Unit: "count", Kind: series.Gauge, Path: "data.items.0.value"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.HTTP = server.Client()
+	samples, err := c.Collect(context.Background(), "pve-example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(samples) != 1 || samples[0].Value != 42 {
+		t.Fatalf("unexpected observations: %+v", samples)
+	}
+}
+
+func TestCollectRejectsMissingTokenWithoutDisclosure(t *testing.T) {
+	t.Setenv("HOMEMONITOR_TEST_MISSING_TOKEN", "")
+	var requested atomic.Bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		requested.Store(true)
+	}))
+	defer server.Close()
+	c, err := New(map[string]Source{"pve-example": {
+		URL: server.URL, TokenEnv: "HOMEMONITOR_TEST_MISSING_TOKEN",
+		Fields: []Field{{Name: "value", Unit: "count", Kind: series.Gauge, Path: "value"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Collect(context.Background(), "pve-example"); err == nil || strings.Contains(err.Error(), "synthetic-secret") {
+		t.Fatalf("expected a generic missing-token error, got %v", err)
+	}
+	if requested.Load() {
+		t.Fatal("request must not be sent without token")
 	}
 }
 

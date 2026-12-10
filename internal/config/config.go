@@ -17,7 +17,8 @@ import (
 var identifier = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
 var metricName = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]{0,127}$`)
 var unitName = regexp.MustCompile(`^[a-zA-Z0-9._/%-]{1,32}$`)
-var metricPath = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*){0,31}$`)
+var metricPath = regexp.MustCompile(`^(?:[a-zA-Z_][a-zA-Z0-9_]*|[0-9]{1,4})(?:\.(?:[a-zA-Z_][a-zA-Z0-9_]*|[0-9]{1,4})){0,31}$`)
+var environmentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
 
 type Inventory struct {
 	Collectors []Collector   `yaml:"collectors"`
@@ -42,6 +43,7 @@ type Collector struct {
 	Module   string   `yaml:"module"`
 	Target   string   `yaml:"target"`
 	Endpoint string   `yaml:"endpoint,omitempty"`
+	TokenEnv string   `yaml:"token_env,omitempty"`
 	Metrics  []Metric `yaml:"metrics,omitempty"`
 	Interval Duration `yaml:"interval"`
 	Timeout  Duration `yaml:"timeout"`
@@ -125,6 +127,9 @@ func validateHTTPSource(c Collector) error {
 	u, err := url.Parse(c.Endpoint)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
 		return errors.New("endpoint must be an HTTP(S) URL without credentials or query values")
+	}
+	if c.TokenEnv != "" && (!environmentName.MatchString(c.TokenEnv) || u.Scheme != "https") {
+		return errors.New("token_env requires a valid environment variable name and HTTPS endpoint")
 	}
 	seen := make(map[string]struct{}, len(c.Metrics))
 	for _, m := range c.Metrics {

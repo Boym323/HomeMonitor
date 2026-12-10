@@ -12,6 +12,9 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +24,8 @@ import (
 
 const maxResponseBytes = 1 << 20
 
+var environmentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+
 type Field struct {
 	Name string
 	Unit string
@@ -28,9 +33,10 @@ type Field struct {
 	Path string
 }
 type Source struct {
-	URL    string
-	Fields []Field
-	Labels map[string]string
+	URL      string
+	TokenEnv string
+	Fields   []Field
+	Labels   map[string]string
 }
 type Collector struct {
 	Sources map[string]Source
@@ -48,7 +54,7 @@ func FromInventory(entries []config.Collector) (*Collector, error) {
 		for _, m := range entry.Metrics {
 			fields = append(fields, Field{Name: m.Name, Unit: m.Unit, Kind: series.Kind(m.Kind), Path: m.Path})
 		}
-		sources[entry.Target] = Source{URL: entry.Endpoint, Fields: fields}
+		sources[entry.Target] = Source{URL: entry.Endpoint, TokenEnv: entry.TokenEnv, Fields: fields}
 	}
 	return New(sources)
 }
@@ -64,6 +70,9 @@ func New(sources map[string]Source) (*Collector, error) {
 		u, err := url.Parse(source.URL)
 		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
 			return nil, errors.New("source URL must be HTTP(S), without userinfo or query values")
+		}
+		if source.TokenEnv != "" && (!environmentName.MatchString(source.TokenEnv) || u.Scheme != "https") {
+			return nil, errors.New("token environment requires a valid name and HTTPS source")
 		}
 		if _, reserved := source.Labels["device"]; reserved {
 			return nil, errors.New("source labels cannot override device identity")
@@ -106,6 +115,13 @@ func (c *Collector) Collect(ctx context.Context, target string) ([]series.Sample
 		return nil, errors.New("invalid HTTP JSON request")
 	}
 	req.Header.Set("Accept", "application/json")
+	if source.TokenEnv != "" {
+		token := os.Getenv(source.TokenEnv)
+		if !validToken(token) {
+			return nil, errors.New("HTTP JSON token environment variable is empty or invalid")
+		}
+		req.Header.Set("Authorization", "PVEAPIToken="+token)
+	}
 	client := c.HTTP
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -168,16 +184,36 @@ func (c *Collector) Collect(ctx context.Context, target string) ([]series.Sample
 func lookup(root any, path string) (any, bool) {
 	current := root
 	for _, part := range strings.Split(path, ".") {
-		object, ok := current.(map[string]any)
-		if !ok {
-			return nil, false
-		}
-		current, ok = object[part]
-		if !ok {
+		switch value := current.(type) {
+		case map[string]any:
+			var ok bool
+			current, ok = value[part]
+			if !ok {
+				return nil, false
+			}
+		case []any:
+			index, err := strconv.Atoi(part)
+			if err != nil || index < 0 || index >= len(value) {
+				return nil, false
+			}
+			current = value[index]
+		default:
 			return nil, false
 		}
 	}
 	return current, true
+}
+
+func validToken(token string) bool {
+	if len(token) == 0 || len(token) > 512 || strings.TrimSpace(token) != token {
+		return false
+	}
+	for _, r := range token {
+		if r < 0x21 || r > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 func numeric(value any, kind series.Kind) (float64, error) {
 	switch v := value.(type) {
