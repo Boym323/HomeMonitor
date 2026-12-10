@@ -40,6 +40,8 @@ Build the static web client, then run `make run`. The Go service defaults to
 VictoriaMetrics from `http://127.0.0.1:8428`. The range API requires a metric,
 one device identifier, and an RFC3339 time range. See
 [`docs/api.md`](docs/api.md) for the bounded request contract.
+See [`docs/dev-deployment.md`](docs/dev-deployment.md) for the DEV artifact,
+systemd template, and offline backup/restore procedure.
 
 The service writes five low-cost Go process metrics by default. To load
 machine-specific HTTP/JSON collector definitions, set `HOMEMONITOR_CONFIG` to
