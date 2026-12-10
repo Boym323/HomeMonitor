@@ -4,11 +4,12 @@ HomeMonitor is a planned, lightweight monitoring platform for infrastructure and
 
 ## Status
 
-Development pilot work is in progress on `dev/goal-pilot`. Stages 02–03 add the
-VictoriaMetrics Community HTTP adapter, storage-independent metric contract
-and rollups, strict YAML inventory validation, and a bounded collector
-scheduler. These libraries are not yet wired into the service and do not claim
-production deployment, long-term retention, or live device integrations.
+Development pilot work is in progress on `dev/goal-pilot`. Stage 02 adds the
+VictoriaMetrics Community adapter and rollups; stage 03 adds strict YAML
+inventory validation and a bounded scheduler; stage 04 adds a loopback-only
+range API and uPlot Canvas graph. The scheduler and collector inventory are
+not yet wired into the running service. Production deployment, long-term
+retention, and live device integrations are not claimed.
 
 ## Planned architecture
 
@@ -33,7 +34,11 @@ No Docker or Kubernetes setup is required.
 make check
 ```
 
-Run the development server with `make run`; the initial service exposes only `GET /healthz` on `127.0.0.1:8080`.
+Build the static web client, then run `make run`. The Go service defaults to
+`127.0.0.1:8080`, serves `web/dist`, exposes `GET /healthz`, and reads
+VictoriaMetrics from `http://127.0.0.1:8428`. The range API requires a metric,
+one device identifier, and an RFC3339 time range. See
+[`docs/api.md`](docs/api.md) for the bounded request contract.
 
 For web client work:
 
@@ -42,6 +47,8 @@ cd web
 npm ci
 npm run dev
 ```
+
+The Vite development server proxies API calls to the loopback Go service.
 
 Do not put real credentials or internal endpoints in `.env` files tracked by Git. Use synthetic data in tests.
 

@@ -1,0 +1,249 @@
+// Package api exposes bounded, read-only metric queries for the web client.
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Querier interface {
+	QueryRange(ctx context.Context, query string, start, end time.Time, step time.Duration) ([]byte, error)
+}
+type Handler struct {
+	Store    Querier
+	Now      func() time.Time
+	querySem chan struct{}
+}
+
+var metricName = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]{0,127}$`)
+var deviceName = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,128}$`)
+
+func (h Handler) Routes() http.Handler {
+	h.querySem = make(chan struct{}, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("GET /api/v1/metrics", h.metrics)
+	return securityHeaders(mux)
+}
+
+func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
+	if h.Store == nil {
+		http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	q := r.URL.Query()
+	for key, values := range q {
+		if key != "metric" && key != "device" && key != "from" && key != "to" && key != "width" || len(values) != 1 {
+			http.Error(w, "invalid query parameters", http.StatusBadRequest)
+			return
+		}
+	}
+	metric, device := q.Get("metric"), q.Get("device")
+	if !metricName.MatchString(metric) || !deviceName.MatchString(device) {
+		http.Error(w, "invalid metric or device", http.StatusBadRequest)
+		return
+	}
+	select {
+	case h.querySem <- struct{}{}:
+		defer func() { <-h.querySem }()
+	default:
+		http.Error(w, "query capacity reached", http.StatusTooManyRequests)
+		return
+	}
+	from, err := time.Parse(time.RFC3339, q.Get("from"))
+	if err != nil {
+		http.Error(w, "from must be RFC3339", http.StatusBadRequest)
+		return
+	}
+	to, err := time.Parse(time.RFC3339, q.Get("to"))
+	if err != nil {
+		http.Error(w, "to must be RFC3339", http.StatusBadRequest)
+		return
+	}
+	now := time.Now()
+	if h.Now != nil {
+		now = h.Now()
+	}
+	if to.After(now.Add(5*time.Minute)) || to.Before(from) || to.Sub(from) < 5*time.Second || to.Sub(from) > 366*24*time.Hour {
+		http.Error(w, "invalid time range", http.StatusBadRequest)
+		return
+	}
+	width := 1000
+	if raw := q.Get("width"); raw != "" {
+		width, err = strconv.Atoi(raw)
+		if err != nil || width < 2 || width > 1500 {
+			http.Error(w, "width must be between 2 and 1500", http.StatusBadRequest)
+			return
+		}
+	}
+	rangeSeconds := int64(to.Sub(from) / time.Second)
+	stepSeconds := (rangeSeconds + int64(width-2)) / int64(width-1)
+	step := time.Duration(stepSeconds) * time.Second
+	if step < time.Second {
+		step = time.Second
+	}
+	selector := `{__name__="` + metric + `"`
+	selector += `,device="` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(device) + `"`
+	selector += "}"
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	queries := map[string]string{"min": "min_over_time(" + selector + "[" + step.String() + "])", "avg": "avg_over_time(" + selector + "[" + step.String() + "])", "max": "max_over_time(" + selector + "[" + step.String() + "])"}
+	type result struct {
+		stat string
+		data []byte
+		err  error
+	}
+	results := make(chan result, len(queries))
+	var wg sync.WaitGroup
+	for stat, query := range queries {
+		wg.Add(1)
+		go func(stat, query string) {
+			defer wg.Done()
+			data, err := h.Store.QueryRange(ctx, query, from.UTC(), to.UTC(), step)
+			results <- result{stat, data, err}
+		}(stat, query)
+	}
+	go func() { wg.Wait(); close(results) }()
+	combined := make(map[string]*graphSeries)
+	for res := range results {
+		if res.err != nil {
+			cancel()
+			http.Error(w, "storage query failed", http.StatusBadGateway)
+			return
+		}
+		var matrix queryMatrix
+		if err := json.Unmarshal(res.data, &matrix); err != nil || matrix.Status != "success" {
+			cancel()
+			http.Error(w, "storage query failed", http.StatusBadGateway)
+			return
+		}
+		for _, row := range matrix.Data.Result {
+			keyBytes, _ := json.Marshal(row.Metric)
+			key := string(keyBytes)
+			series := combined[key]
+			if series == nil {
+				series = &graphSeries{Metric: row.Metric}
+				combined[key] = series
+			}
+			switch res.stat {
+			case "min":
+				series.Min = row.Values
+			case "avg":
+				series.Avg = row.Values
+			case "max":
+				series.Max = row.Values
+			}
+		}
+	}
+	keys := make([]string, 0, len(combined))
+	for key := range combined {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	output := graphResponse{Status: "success", Data: graphData{ResultType: "homemonitor", Result: make([]graphSeries, 0, len(keys))}}
+	for _, key := range keys {
+		output.Data.Result = append(output.Data.Result, *combined[key])
+	}
+	body, err := json.Marshal(output)
+	if err != nil || len(body) > 8<<20 {
+		http.Error(w, "graph response exceeds limit", http.StatusRequestEntityTooLarge)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+type queryMatrix struct {
+	Status string `json:"status"`
+	Data   struct {
+		Result []struct {
+			Metric map[string]string   `json:"metric"`
+			Values [][]json.RawMessage `json:"values"`
+		} `json:"result"`
+	} `json:"data"`
+}
+type graphSeries struct {
+	Metric map[string]string   `json:"metric"`
+	Min    [][]json.RawMessage `json:"min"`
+	Avg    [][]json.RawMessage `json:"avg"`
+	Max    [][]json.RawMessage `json:"max"`
+}
+type graphData struct {
+	ResultType string        `json:"resultType"`
+	Result     []graphSeries `json:"result"`
+}
+type graphResponse struct {
+	Status string    `json:"status"`
+	Data   graphData `json:"data"`
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func LoopbackAddress(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("listen address must include host and port")
+	}
+	if !validPort(port) {
+		return fmt.Errorf("listen port must be between 1 and 65535")
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("listen address must be loopback")
+	}
+	return nil
+}
+
+func ValidateStorageURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("storage URL must be a plain local HTTP origin")
+	}
+	host, port, err := net.SplitHostPort(u.Host)
+	if err != nil {
+		return fmt.Errorf("storage URL must include a port")
+	}
+	if !validPort(port) {
+		return fmt.Errorf("storage URL port must be between 1 and 65535")
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("storage URL must point to loopback")
+	}
+	return nil
+}
+
+func validPort(raw string) bool {
+	n, err := strconv.Atoi(raw)
+	return err == nil && n > 0 && n <= 65535
+}
