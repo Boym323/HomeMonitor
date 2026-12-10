@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,16 @@ func TestLoadValidatedInventory(t *testing.T) {
 	}
 	if len(got.Collectors) != 1 || time.Duration(got.Collectors[0].Interval) != 30*time.Second {
 		t.Fatalf("unexpected inventory: %+v", got)
+	}
+}
+
+func TestPublicCollectorExampleIsValid(t *testing.T) {
+	data, err := os.ReadFile("../../configs/collectors.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(strings.NewReader(string(data))); err != nil {
+		t.Fatalf("public collector example is invalid: %v", err)
 	}
 }
 
@@ -50,6 +61,22 @@ func TestLoadValidatesSecretEnvironmentAndJSONArrayPaths(t *testing.T) {
 		input := strings.Replace(valid, replacement.old, replacement.new, 1)
 		if _, err := Load(strings.NewReader(input)); err == nil {
 			t.Errorf("accepted unsafe or unsupported config substitution %q", replacement.new)
+		}
+	}
+}
+
+func TestLoadValidatesGPSDCollectorEndpoint(t *testing.T) {
+	valid := "collectors:\n  - id: gpsd-cache\n    module: gpsd\n    target: gpsd-example\n    endpoint: tcp://127.0.0.1:2947\n    interval: 30s\n    timeout: 5s\n"
+	if _, err := Load(strings.NewReader(valid)); err != nil {
+		t.Fatalf("expected valid GPSD endpoint: %v", err)
+	}
+	for _, replacement := range []struct{ old, new string }{
+		{"tcp://127.0.0.1:2947", "https://127.0.0.1:2947"},
+		{"tcp://127.0.0.1:2947", "tcp://127.0.0.1:2947/path"},
+		{"tcp://127.0.0.1:2947", "tcp://127.0.0.1:bad"},
+	} {
+		if _, err := Load(strings.NewReader(strings.Replace(valid, replacement.old, replacement.new, 1))); err == nil {
+			t.Errorf("accepted invalid GPSD endpoint %q", replacement.new)
 		}
 	}
 }

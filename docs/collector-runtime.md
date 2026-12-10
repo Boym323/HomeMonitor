@@ -15,7 +15,7 @@ honor context cancellation.
 
 The Go service loads `HOMEMONITOR_CONFIG` when set. Without it, it starts a
 default self collector. It always adds the self collector if a configured
-inventory does not include one. Only the `self` and `http_json` modules are
+inventory does not include one. The `self`, `http_json`, and `gpsd` modules are
 currently registered. HTTP JSON sources are restricted to static HTTP(S)
 origins without URL credentials or query values, redirects are rejected,
 responses are capped at 1 MiB, and field paths may traverse object keys and
@@ -25,11 +25,15 @@ collection time, accepted only over HTTPS, and never written in inventory or
 included in collector error messages. The token must be present in the service
 environment outside the repository. `configs/collectors.example.yaml` includes
 a sanitized Proxmox node status mapping; no live Proxmox endpoint or account has
-been configured or tested.
+been configured or tested. GPSD uses a fixed TCP endpoint and bounded JSON-line
+reads; it exports fix mode, used satellite count, and HDOP only. It does not
+collect position coordinates. The loopback configuration in the example is a
+placeholder and has not been tested against a live GPSD service.
 
 Scheduler statuses are in memory and reset on process restart. The generic
 HTTP/JSON module is fixture-tested, including the TLS token path and array
-lookup. A sanitized Proxmox REST configuration example is provided, but no
-live Proxmox integration has been configured or verified. STEZA, HTML,
-GPSD/Chrony, and SNMP modules remain unimplemented. Push collection, durable
-queues, and alert delivery are outside this stage.
+lookup. GPSD has a synthetic TCP JSON fixture test. A sanitized Proxmox REST
+configuration example is provided, but no live Proxmox integration has been
+configured or verified. STEZA, HTML, Chrony, and SNMP modules remain
+unimplemented. Push collection, durable queues, and external alert delivery
+are outside this stage.

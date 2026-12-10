@@ -13,6 +13,7 @@ import (
 
 	"github.com/Boym323/HomeMonitor/internal/alerts"
 	"github.com/Boym323/HomeMonitor/internal/api"
+	"github.com/Boym323/HomeMonitor/internal/collectors/gpsd"
 	"github.com/Boym323/HomeMonitor/internal/collectors/httpjson"
 	"github.com/Boym323/HomeMonitor/internal/collectors/self"
 	"github.com/Boym323/HomeMonitor/internal/config"
@@ -65,6 +66,13 @@ func main() {
 		log.Fatal(err)
 	}
 	if err := registry.Register("http_json", httpCollector); err != nil {
+		log.Fatal(err)
+	}
+	gpsdCollector, err := gpsd.FromInventory(inventory.Collectors)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := registry.Register("gpsd", gpsdCollector); err != nil {
 		log.Fatal(err)
 	}
 	tasks := make([]engine.Task, 0, len(inventory.Collectors))

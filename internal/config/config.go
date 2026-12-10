@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"regexp"
+	"strconv"
 	"time"
 
 	"github.com/Boym323/HomeMonitor/internal/alerts"
@@ -88,6 +90,7 @@ func (i Inventory) Validate() error {
 		return fmt.Errorf("invalid alert rules: %w", err)
 	}
 	targets := make(map[string]struct{}, len(i.Collectors))
+	gpsdTargets := make(map[string]struct{}, len(i.Collectors))
 	for _, c := range i.Collectors {
 		if !identifier.MatchString(c.ID) || !identifier.MatchString(c.Module) || !identifier.MatchString(c.Target) {
 			return fmt.Errorf("invalid collector identity")
@@ -101,8 +104,19 @@ func (i Inventory) Validate() error {
 				return fmt.Errorf("duplicate HTTP JSON target %q", c.Target)
 			}
 			targets[c.Target] = struct{}{}
+		case "gpsd":
+			if _, ok := gpsdTargets[c.Target]; ok {
+				return fmt.Errorf("duplicate GPSD target %q", c.Target)
+			}
+			if c.TokenEnv != "" || len(c.Metrics) != 0 {
+				return errors.New("GPSD collector does not accept token or metric mappings")
+			}
+			if err := validateGPSDSource(c.Endpoint); err != nil {
+				return fmt.Errorf("invalid GPSD source for collector %q: %w", c.ID, err)
+			}
+			gpsdTargets[c.Target] = struct{}{}
 		case "self":
-			if c.Endpoint != "" || len(c.Metrics) > 0 {
+			if c.Endpoint != "" || c.TokenEnv != "" || len(c.Metrics) > 0 {
 				return errors.New("self collector cannot have endpoint mappings")
 			}
 		default:
@@ -116,6 +130,25 @@ func (i Inventory) Validate() error {
 		if interval < 5*time.Second || interval > 24*time.Hour || timeout <= 0 || timeout > interval {
 			return fmt.Errorf("invalid interval or timeout for collector %q", c.ID)
 		}
+	}
+	return nil
+}
+
+func validateGPSDSource(raw string) error {
+	if raw == "" || len(raw) > 512 {
+		return errors.New("GPSD endpoint is required and bounded")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "tcp" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Host == "" {
+		return errors.New("GPSD endpoint must be tcp://host:port without path or query")
+	}
+	host, port, err := net.SplitHostPort(u.Host)
+	if err != nil || host == "" {
+		return errors.New("GPSD endpoint must include a host and port")
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return errors.New("GPSD port must be between 1 and 65535")
 	}
 	return nil
 }

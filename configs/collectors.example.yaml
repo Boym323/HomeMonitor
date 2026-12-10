@@ -31,6 +31,14 @@ collectors:
     interval: 30s
     timeout: 5s
 
+  # Loopback example only; do not expose GPSD to untrusted networks.
+  - id: gpsd-cache
+    module: gpsd
+    target: gpsd-example
+    endpoint: tcp://127.0.0.1:2947
+    interval: 30s
+    timeout: 5s
+
 # Optional bounded threshold rules. The incident journal is written under
 # HOMEMONITOR_DATA_DIR and must be kept outside this public repository.
 alert_rules:
