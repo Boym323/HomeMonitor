@@ -139,3 +139,19 @@ func TestStatusReturnsOnlyCollectorState(t *testing.T) {
 		t.Fatalf("unexpected status response %d %q", w.Code, w.Body.String())
 	}
 }
+
+func TestIncidentHistoryBound(t *testing.T) {
+	h := Handler{IncidentHistory: func(int) (any, error) { return []string{"ok"}, nil }}
+	r := httptest.NewRequest("GET", "/api/v1/incidents?limit=1", nil)
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "ok") {
+		t.Fatalf("unexpected history response %d %q", w.Code, w.Body.String())
+	}
+	r = httptest.NewRequest("GET", "/api/v1/incidents?limit=1001", nil)
+	w = httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected bounded limit, got %d", w.Code)
+	}
+}

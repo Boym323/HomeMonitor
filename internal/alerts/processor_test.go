@@ -1,0 +1,75 @@
+package alerts
+
+import (
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/Boym323/HomeMonitor/internal/series"
+)
+
+func sample(at time.Time, value float64) *series.Sample {
+	return &series.Sample{Metric: "temperature_celsius", Unit: "C", Kind: series.Gauge, Labels: map[string]string{"device": "boiler"}, Time: at, Value: value}
+}
+func TestThresholdDedupRecoveryAndRestart(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	j, err := NewFileJournal(filepath.Join(t.TempDir(), "incidents.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Rule{ID: "hot", Metric: "temperature_celsius", Unit: "C", Direction: Above, Threshold: 70, Hysteresis: 5, Severity: Critical, Consecutive: 2, RecoveryConsecutive: 2}
+	p, err := New([]Rule{r}, j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := p.Evaluate("boiler", sample(now, 75), nil, now, time.Minute)
+	if err != nil || e.Incident != nil {
+		t.Fatalf("opened too early: %+v %v", e, err)
+	}
+	e, err = p.Evaluate("boiler", sample(now.Add(time.Second), 76), nil, now.Add(time.Second), time.Minute)
+	if err != nil || e.Incident == nil || e.Device != Unavailable {
+		t.Fatalf("did not open critical incident: %+v %v", e, err)
+	}
+	p, err = New([]Rule{r}, j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err = p.Evaluate("boiler", sample(now.Add(2*time.Second), 64), nil, now.Add(2*time.Second), time.Minute)
+	if err != nil || e.Incident == nil {
+		t.Fatalf("resolved before recovery count: %+v %v", e, err)
+	}
+	e, err = p.Evaluate("boiler", sample(now.Add(3*time.Second), 64), nil, now.Add(3*time.Second), time.Minute)
+	if err != nil || e.Incident != nil || e.Device != Available {
+		t.Fatalf("did not recover: %+v %v", e, err)
+	}
+	events, err := j.Read()
+	if err != nil || len(events) != 2 || events[0].Action != "opened" || events[1].Action != "resolved" {
+		t.Fatalf("journal events: %+v %v", events, err)
+	}
+}
+
+func TestMissingStaleCollectorFailureAndWindows(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	r := Rule{ID: "hot", Metric: "temperature_celsius", Unit: "C", Direction: Above, Threshold: 70, Severity: Warning, Consecutive: 1, RecoveryConsecutive: 1, Windows: []ServiceWindow{{Weekdays: []time.Weekday{time.Thursday}, StartMinute: 11 * 60, EndMinute: 13 * 60}}}
+	p, _ := New([]Rule{r}, nil)
+	e, err := p.Evaluate("boiler", nil, errors.New("collector timeout"), now, time.Minute)
+	if err != nil || e.Device != Unknown || e.Collector != CollectorFailed {
+		t.Fatalf("missing sample fabricated state: %+v %v", e, err)
+	}
+	e, err = p.Evaluate("boiler", sample(now.Add(-2*time.Minute), 80), nil, now, time.Minute)
+	if err != nil || e.Device != Unknown || e.Incident != nil {
+		t.Fatalf("stale sample used: %+v %v", e, err)
+	}
+	e, err = p.Evaluate("boiler", sample(now, 80), nil, now, time.Minute)
+	if err != nil || e.Device != Degraded || e.Incident == nil {
+		t.Fatalf("weekday service window failed: %+v %v", e, err)
+	}
+}
+
+func TestWindowOvernight(t *testing.T) {
+	w := ServiceWindow{Weekdays: []time.Weekday{time.Monday}, StartMinute: 22 * 60, EndMinute: 2 * 60, TimeZone: "UTC"}
+	if !windowOpen(w, time.Date(2026, 12, 8, 1, 0, 0, 0, time.UTC)) {
+		t.Fatal("Monday overnight window should include early Tuesday")
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Boym323/HomeMonitor/internal/alerts"
 	"github.com/Boym323/HomeMonitor/internal/api"
 	"github.com/Boym323/HomeMonitor/internal/collectors/httpjson"
 	"github.com/Boym323/HomeMonitor/internal/collectors/self"
@@ -38,6 +39,21 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	var alertProcessor *alerts.Processor
+	if len(inventory.AlertRules) > 0 {
+		dataDir := os.Getenv("HOMEMONITOR_DATA_DIR")
+		if dataDir == "" {
+			log.Fatal("HOMEMONITOR_DATA_DIR is required when alert rules are configured")
+		}
+		journal, err := alerts.NewFileJournal(filepath.Join(dataDir, "incidents.jsonl"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		alertProcessor, err = alerts.New(inventory.AlertRules, journal)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
 	registry := &engine.Registry{}
 	if err := registry.Register("self", self.New()); err != nil {
 		log.Fatal(err)
@@ -57,7 +73,11 @@ func main() {
 		}
 		tasks = append(tasks, engine.Task{ID: definition.ID, Target: definition.Target, Interval: time.Duration(definition.Interval), Timeout: time.Duration(definition.Timeout), Collector: collector})
 	}
-	scheduler := &engine.Scheduler{Tasks: tasks, Sink: victoria.Client{BaseURL: vmURL}, Workers: 4, Jitter: 2 * time.Second}
+	metricSink := engine.Sink(victoria.Client{BaseURL: vmURL})
+	if alertProcessor != nil {
+		metricSink = alerts.Sink{Next: metricSink, Processor: alertProcessor, StaleAfter: 5 * time.Minute}
+	}
+	scheduler := &engine.Scheduler{Tasks: tasks, Sink: metricSink, Workers: 4, Jitter: 2 * time.Second}
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	defer cancelRun()
 	go func() {
@@ -77,6 +97,10 @@ func main() {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	apiHandler := api.Handler{Store: victoria.Client{BaseURL: vmURL}, CollectorStatus: func() any { return scheduler.Status() }}
+	if alertProcessor != nil {
+		apiHandler.IncidentStatus = func() any { return alertProcessor.Active() }
+		apiHandler.IncidentHistory = func(limit int) (any, error) { return alertProcessor.History(limit) }
+	}
 	mux.Handle("/api/v1/", apiHandler.Routes())
 	mux.Handle("/", http.FileServer(http.Dir(webDir)))
 

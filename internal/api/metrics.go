@@ -23,6 +23,8 @@ type Handler struct {
 	Store           Querier
 	Now             func() time.Time
 	CollectorStatus func() any
+	IncidentStatus  func() any
+	IncidentHistory func(int) (any, error)
 	querySem        chan struct{}
 }
 
@@ -42,7 +44,38 @@ func (h Handler) Routes() http.Handler {
 		if h.CollectorStatus != nil {
 			status = h.CollectorStatus()
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"collectors": status})
+		incidents := any([]string{})
+		if h.IncidentStatus != nil {
+			incidents = h.IncidentStatus()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"collectors": status, "incidents": incidents})
+	})
+	mux.HandleFunc("GET /api/v1/incidents", func(w http.ResponseWriter, r *http.Request) {
+		for key, values := range r.URL.Query() {
+			if key != "limit" || len(values) != 1 {
+				http.Error(w, "invalid query parameters", http.StatusBadRequest)
+				return
+			}
+		}
+		if h.IncidentHistory == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"incidents": []string{}})
+			return
+		}
+		limit := 100
+		if raw := r.URL.Query().Get("limit"); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 1 || n > 1000 {
+				http.Error(w, "limit must be 1..1000", http.StatusBadRequest)
+				return
+			}
+			limit = n
+		}
+		items, err := h.IncidentHistory(limit)
+		if err != nil {
+			http.Error(w, "incident history unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"incidents": items})
 	})
 	mux.HandleFunc("GET /api/v1/metrics", h.metrics)
 	return securityHeaders(mux)

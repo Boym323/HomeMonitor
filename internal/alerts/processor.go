@@ -1,0 +1,236 @@
+package alerts
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/Boym323/HomeMonitor/internal/series"
+)
+
+// Processor serializes evaluations and replays its journal before accepting data.
+type Processor struct {
+	mu         sync.Mutex
+	rules      []Rule
+	journal    Journal
+	active     map[string]Incident
+	pending    map[string]int
+	recovering map[string]int
+	last       map[string]time.Time
+}
+
+func New(rules []Rule, journal Journal) (*Processor, error) {
+	if len(rules) > 256 {
+		return nil, errors.New("too many alert rules")
+	}
+	seen := map[string]bool{}
+	for _, r := range rules {
+		if err := validateRule(r); err != nil {
+			return nil, err
+		}
+		if seen[r.ID] {
+			return nil, errors.New("duplicate alert rule")
+		}
+		seen[r.ID] = true
+	}
+	p := &Processor{rules: append([]Rule(nil), rules...), journal: journal, active: map[string]Incident{}, pending: map[string]int{}, recovering: map[string]int{}, last: map[string]time.Time{}}
+	if journal != nil {
+		events, err := journal.Read()
+		if err != nil {
+			return nil, err
+		}
+		if len(events) > 100000 {
+			return nil, errors.New("incident journal event limit exceeded")
+		}
+		for _, e := range events {
+			if err := p.replay(e); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return p, nil
+}
+
+func (p *Processor) replay(e Event) error {
+	if e.Action != "opened" && e.Action != "resolved" {
+		return errors.New("invalid journal action")
+	}
+	key := e.Incident.Device + "\x00" + e.Incident.RuleID
+	if e.Action == "opened" {
+		if _, ok := p.active[key]; ok {
+			return errors.New("duplicate active incident in journal")
+		}
+		p.active[key] = e.Incident
+	} else {
+		if _, ok := p.active[key]; !ok {
+			return errors.New("resolution without active incident")
+		}
+		delete(p.active, key)
+	}
+	return nil
+}
+
+// Evaluate processes one fresh observation. A nil sample means data is absent.
+func (p *Processor) Evaluate(device string, sample *series.Sample, collectorErr error, now time.Time, staleAfter time.Duration) (Evaluation, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := Evaluation{Device: Unknown, Collector: CollectorOK}
+	if collectorErr != nil {
+		out.Collector = CollectorFailed
+	}
+	if sample == nil {
+		return out, nil
+	}
+	if err := validateObservation(device, sample); err != nil {
+		return out, err
+	}
+	if staleAfter <= 0 || now.Sub(sample.Time) > staleAfter || sample.Time.After(now.Add(time.Minute)) {
+		return out, nil
+	}
+	seriesKey := device + "\x00" + sample.Metric
+	if prior := p.last[seriesKey]; !prior.IsZero() && !sample.Time.After(prior) {
+		return out, nil
+	}
+	p.last[seriesKey] = sample.Time
+	matched := false
+	for _, r := range p.rules {
+		if r.Metric != sample.Metric || r.Unit != sample.Unit || !inWindows(r, now) {
+			continue
+		}
+		matched = true
+		key := device + "\x00" + r.ID
+		incident, open := p.active[key]
+		if open {
+			if isRecovered(r, sample.Value) {
+				p.recovering[key]++
+				if p.recovering[key] >= r.RecoveryConsecutive {
+					resolved := now.UTC()
+					incident.State = "resolved"
+					incident.ResolvedAt = &resolved
+					incident.Value = sample.Value
+					if err := p.append(Event{Action: "resolved", At: resolved, Incident: incident}); err != nil {
+						return out, err
+					}
+					delete(p.active, key)
+					delete(p.pending, key)
+					delete(p.recovering, key)
+					open = false
+				}
+			} else {
+				p.recovering[key] = 0
+				incident.Value = sample.Value
+				p.active[key] = incident
+			}
+		}
+		if !open {
+			if isViolation(r, sample.Value) {
+				p.pending[key]++
+				if p.pending[key] >= r.Consecutive {
+					incident = makeIncident(r, device, sample, now)
+					if err := p.append(Event{Action: "opened", At: now.UTC(), Incident: incident}); err != nil {
+						return out, err
+					}
+					p.active[key] = incident
+					p.pending[key] = 0
+					open = true
+				}
+			} else {
+				p.pending[key] = 0
+			}
+		}
+		if open {
+			copy := p.active[key]
+			out.Incident = &copy
+			if r.Severity == Critical {
+				out.Device = Unavailable
+			} else if out.Device == Unknown || out.Device == Available {
+				out.Device = Degraded
+			}
+		}
+	}
+	if matched && out.Device == Unknown {
+		out.Device = Available
+	}
+	return out, nil
+}
+
+func (p *Processor) append(e Event) error {
+	if p.journal != nil {
+		return p.journal.Append(e)
+	}
+	return nil
+}
+
+func (p *Processor) Active() []Incident {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]Incident, 0, len(p.active))
+	for _, incident := range p.active {
+		out = append(out, incident)
+	}
+	return out
+}
+
+func (p *Processor) History(limit int) ([]Event, error) {
+	if limit < 1 || limit > 1000 {
+		return nil, errors.New("history limit must be 1..1000")
+	}
+	if p.journal == nil {
+		return []Event{}, nil
+	}
+	events, err := p.journal.Read()
+	if err != nil {
+		return nil, err
+	}
+	if len(events) > limit {
+		events = events[len(events)-limit:]
+	}
+	return events, nil
+}
+func makeIncident(r Rule, device string, s *series.Sample, now time.Time) Incident {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s", device, r.ID, now.UTC().Format(time.RFC3339Nano))))
+	return Incident{ID: hex.EncodeToString(sum[:12]), RuleID: r.ID, Device: device, Metric: r.Metric, Unit: r.Unit, Severity: r.Severity, State: "open", StartedAt: now.UTC(), Value: s.Value}
+}
+func inWindows(r Rule, now time.Time) bool {
+	if len(r.Windows) == 0 {
+		return true
+	}
+	for _, w := range r.Windows {
+		if windowOpen(w, now) {
+			return true
+		}
+	}
+	return false
+}
+
+// Sink evaluates configured rules before persisting the same observations.
+type Sink struct {
+	Next interface {
+		Write(context.Context, []series.Sample) error
+	}
+	Processor  *Processor
+	StaleAfter time.Duration
+}
+
+func (s Sink) Write(ctx context.Context, samples []series.Sample) error {
+	if s.Processor != nil {
+		now := time.Now()
+		for i := range samples {
+			device := samples[i].Labels["device"]
+			if device == "" {
+				continue
+			}
+			if _, err := s.Processor.Evaluate(device, &samples[i], nil, now, s.StaleAfter); err != nil {
+				return err
+			}
+		}
+	}
+	if s.Next == nil {
+		return errors.New("metric sink unavailable")
+	}
+	return s.Next.Write(ctx, samples)
+}

@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/Boym323/HomeMonitor/internal/alerts"
 	"gopkg.in/yaml.v3"
 )
 
@@ -19,7 +20,8 @@ var unitName = regexp.MustCompile(`^[a-zA-Z0-9._/%-]{1,32}$`)
 var metricPath = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*){0,31}$`)
 
 type Inventory struct {
-	Collectors []Collector `yaml:"collectors"`
+	Collectors []Collector   `yaml:"collectors"`
+	AlertRules []alerts.Rule `yaml:"alert_rules,omitempty"`
 }
 type Duration time.Duration
 
@@ -80,6 +82,9 @@ func (i Inventory) Validate() error {
 		return errors.New("inventory must contain 1..512 collectors")
 	}
 	seen := make(map[string]struct{}, len(i.Collectors))
+	if _, err := alerts.New(i.AlertRules, nil); err != nil {
+		return fmt.Errorf("invalid alert rules: %w", err)
+	}
 	targets := make(map[string]struct{}, len(i.Collectors))
 	for _, c := range i.Collectors {
 		if !identifier.MatchString(c.ID) || !identifier.MatchString(c.Module) || !identifier.MatchString(c.Target) {

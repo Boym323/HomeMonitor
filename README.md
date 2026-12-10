@@ -46,6 +46,13 @@ machine-specific HTTP/JSON collector definitions, set `HOMEMONITOR_CONFIG` to
 an external YAML file based on `configs/collectors.example.yaml`. Keep actual
 endpoints outside the public repository.
 
+Optional `alert_rules` apply bounded threshold checks to collected samples and
+expose active incidents through `/api/v1/status` and journal history through
+`/api/v1/incidents?limit=100`. When rules are configured, set
+`HOMEMONITOR_DATA_DIR` to a protected directory outside the repository; the
+append-only incident journal is limited to 16 MiB and created with mode 0600.
+Missing or stale observations remain unknown and do not resolve incidents.
+
 For web client work:
 
 ```sh
