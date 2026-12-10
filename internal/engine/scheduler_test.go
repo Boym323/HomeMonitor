@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Boym323/HomeMonitor/internal/alerts"
 	"github.com/Boym323/HomeMonitor/internal/series"
 )
 
@@ -146,6 +147,48 @@ func TestSchedulerObserverDistinguishesCollectorFromStorageFailure(t *testing.T)
 				t.Fatalf("collector/storage state conflated: %+v", status)
 			}
 		})
+	}
+}
+
+func TestSchedulerWritesRepeatedCollectorFailuresToIncidentJournal(t *testing.T) {
+	journal, err := alerts.NewFileJournal(t.TempDir() + "/incidents.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	processor, err := alerts.New(nil, journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Scheduler{
+		Tasks: []Task{{ID: "synthetic-http", Target: "synthetic-device", Interval: time.Second, Timeout: 200 * time.Millisecond, Collector: &testCollector{fail: true}}},
+		Sink:  &testSink{}, Workers: 1,
+		OnResult: func(task Task, at time.Time, collectionOK bool) {
+			if err := processor.CollectorResult(task.Target, task.ID, !collectionOK, at); err != nil {
+				t.Errorf("record collector incident: %v", err)
+			}
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	deadline := time.After(5 * time.Second)
+	for len(processor.Active()) != 1 {
+		select {
+		case <-deadline:
+			cancel()
+			<-done
+			t.Fatal("repeated collector failures did not open an incident")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	items, err := journal.Read()
+	if err != nil || len(items) != 1 || items[0].Action != "opened" || items[0].Incident.Collector != "synthetic-http" {
+		t.Fatalf("unexpected collector journal history: %+v %v", items, err)
 	}
 }
 
