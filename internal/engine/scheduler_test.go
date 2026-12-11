@@ -572,6 +572,65 @@ func TestSchedulerReportsQueueLag(t *testing.T) {
 	}
 }
 
+func TestSlowResultHandlerDoesNotBlockScheduledCollection(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)}
+	callbackEntered := make(chan struct{})
+	releaseCallback := make(chan struct{})
+	var callbackBlocked atomic.Bool
+	var fastCalls atomic.Int32
+	slow := &testCollector{}
+	fastStarted := make(chan struct{}, 4)
+	fastCollector := collectorFunc(func(ctx context.Context, _ string) ([]series.Sample, error) {
+		fastCalls.Add(1)
+		select {
+		case <-callbackEntered:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		fastStarted <- struct{}{}
+		return []series.Sample{{Metric: "synthetic_value", Unit: "count", Kind: series.Gauge, Time: clock.Now(), Value: 1}}, nil
+	})
+	s := &Scheduler{
+		Tasks: []Task{
+			{ID: "slow-journal", Target: "synthetic", Interval: time.Second, Timeout: 500 * time.Millisecond, Collector: slow},
+			{ID: "fast-collector", Target: "synthetic", Interval: time.Second, Timeout: 500 * time.Millisecond, Collector: fastCollector},
+		},
+		Sink: &testSink{}, Workers: 2, Clock: clock,
+		OnResult: func(task Task, _ time.Time, _ bool) {
+			if task.ID == "slow-journal" && callbackBlocked.CompareAndSwap(false, true) {
+				close(callbackEntered)
+				<-releaseCallback
+			}
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	defer func() {
+		close(releaseCallback)
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("scheduler did not stop after releasing the result handler")
+		}
+	}()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
+	clock.Advance(0)
+	waitFor(t, func() bool { return callbackBlocked.Load() })
+	select {
+	case <-fastStarted:
+	case <-time.After(time.Second):
+		t.Fatal("fast collector did not complete its first run")
+	}
+	waitFor(t, func() bool {
+		status := s.Status()["fast-collector"]
+		return !status.Running && !status.LastRun.IsZero()
+	})
+	clock.Advance(time.Second)
+	waitFor(t, func() bool { return fastCalls.Load() >= 2 })
+}
+
 func waitFor(t *testing.T, condition func() bool) {
 	t.Helper()
 	deadline := time.After(time.Second)

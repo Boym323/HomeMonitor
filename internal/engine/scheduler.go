@@ -118,6 +118,14 @@ type quiesceRequest struct {
 
 var moduleName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
 
+const maxPendingResultCallbacks = 4096
+
+type resultCallback struct {
+	task         Task
+	at           time.Time
+	collectionOK bool
+}
+
 // Registry keeps collector modules explicit and rejects accidental replacement.
 type Registry struct {
 	mu      sync.RWMutex
@@ -361,6 +369,18 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	}
 	jobs := make(chan job, s.Workers)
 	done := make(chan result, s.Workers)
+	var callbacks chan resultCallback
+	var callbackWorkers sync.WaitGroup
+	if s.OnResult != nil {
+		callbacks = make(chan resultCallback, maxPendingResultCallbacks)
+		callbackWorkers.Add(1)
+		go func() {
+			defer callbackWorkers.Done()
+			for callback := range callbacks {
+				s.OnResult(callback.task, callback.at, callback.collectionOK)
+			}
+		}()
+	}
 	var workers sync.WaitGroup
 	for n := 0; n < s.Workers; n++ {
 		workers.Add(1)
@@ -403,7 +423,14 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			}
 		}()
 	}
-	defer func() { close(jobs); workers.Wait() }()
+	defer func() {
+		close(jobs)
+		workers.Wait()
+		if callbacks != nil {
+			close(callbacks)
+			callbackWorkers.Wait()
+		}
+	}()
 	type taskState struct {
 		task       Task
 		generation uint64
@@ -587,8 +614,8 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			}
 			s.status[t.ID] = state
 			s.mu.Unlock()
-			if s.OnResult != nil {
-				s.OnResult(t, r.at, r.collectionOK)
+			if callbacks != nil {
+				callbacks <- resultCallback{task: t, at: r.at, collectionOK: r.collectionOK}
 			}
 			if p, ok := pending[r.id]; ok {
 				if p == nil {

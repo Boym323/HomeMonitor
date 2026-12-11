@@ -98,6 +98,13 @@ an ambiguous acknowledgement replay across VictoriaMetrics restart remains a
 runtime acceptance item. Push collection and external alert delivery are
 outside this stage.
 
+Collector result callbacks that update alert health and its journal run on a
+separate serial worker so a slow local journal write does not immediately stop
+the scheduler loop from dispatching other collectors. The callback queue is
+bounded at 4,096 results; if journal processing remains blocked until it fills,
+scheduler result handling applies backpressure instead of growing memory
+without limit. Shutdown drains queued callbacks before the scheduler exits.
+
 Alert transition tests can inject `alerts.NewWithNotificationSink` with a
 local in-memory recorder. Normal service startup uses `alerts.New` and does not
 configure that test seam or any external notification transport; incident
