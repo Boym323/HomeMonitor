@@ -71,19 +71,29 @@ Use only a disposable loopback VictoriaMetrics instance with
 benchmark waits for a new 5-minute boundary, writes five minute-spaced points
 for 24 synthetic devices × 200 gauge and 200 counter series, then waits up to
 60 seconds for stream outputs to flush before validating one completed
-5-minute bucket. It reports import latency, sampled process RSS,
-process CPU time, Linux process `write_bytes`, and optional data-directory
-size. `write_bytes` is a process counter, not host physical I/O.
+5-minute bucket. It also issues four concurrent import requests of 500 samples
+each. It reports sequential and concurrent import latency, sampled process RSS,
+process CPU time, VictoriaMetrics `vm_rows_inserted_total`, Linux process
+`write_bytes`, data-directory growth, filesystem type, and available free space.
+`write_bytes` is a process counter, not host physical I/O.
+
+Use a new data directory on the DEV disk, not `/tmp`, tmpfs, or an existing VM
+directory. The script refuses memory-backed filesystems and stops unless at
+least 2 GiB plus 64 MiB of headroom is free.
 
 Set `VICTORIA_METRICS_BIN` to the absolute path of the VictoriaMetrics binary
 before running the first command. Set `VM_PID` in the second terminal to the
 PID shown for that instance.
 
 ```sh
+DEV_BENCH_DATA=/absolute/path/on/dev-disk/hm-rollup-bench-data
+mkdir -p "$DEV_BENCH_DATA"
+df -h "$DEV_BENCH_DATA"
+
 "$VICTORIA_METRICS_BIN" \
-  -storageDataPath=/tmp/hm-rollup-bench-data \
+  -storageDataPath="$DEV_BENCH_DATA" \
   -httpListenAddr=127.0.0.1:18428 \
-  -retentionPeriod=1d \
+  -retentionPeriod=15d \
   -memory.allowedPercent=5 \
   -streamAggr.config=deploy/aggregation.yaml.example \
   -streamAggr.keepInput
@@ -95,13 +105,15 @@ In a second terminal, set `VM_PID` to that process's PID and run:
 python3 scripts/benchmark-vm-rollups.py \
   --url http://127.0.0.1:18428 \
   --pid "$VM_PID" \
-  --data-dir /tmp/hm-rollup-bench-data
+  --data-dir "$DEV_BENCH_DATA"
 ```
 
 The endpoint is restricted to loopback. The short run closes a 5-minute
-bucket; it does not measure 1-hour or 24-hour outputs, long retention, or
-physical host I/O. Leave the isolated data directory in place for inspection;
-do not point the command at a production instance or its data.
+bucket; it does not measure 1-hour or 24-hour output cost, long retention, or
+physical host I/O. The 15-day value is a temporary DEV sizing candidate from
+the measured disk capacity, not a long-term project target. Leave the isolated
+data directory in place for inspection; do not point the command at a
+production instance or its data.
 
 ## Offline DEV backup and restore
 
