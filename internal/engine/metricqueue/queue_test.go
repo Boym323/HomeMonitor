@@ -328,6 +328,29 @@ func TestQueueRejectsUnknownPersistedRecordFields(t *testing.T) {
 	}
 }
 
+func TestQueueDoesNotAcknowledgeARecordThatBecomesEmpty(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "metrics")
+	q, err := Open(dir, 1<<20, &recordingWriter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if err := q.Write(context.Background(), fixtureBatch()); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(record{EnqueuedAt: time.Now().UTC(), Samples: []series.Sample{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, q.entries[0].name)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if batch, _, ok, err := q.peek(); err == nil || ok || len(batch) != 0 {
+		t.Fatalf("accepted empty replacement batch: batch=%v ok=%t err=%v", batch, ok, err)
+	}
+}
+
 func TestQueueHasSingleProcessOwnership(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "metrics")
 	first, err := Open(dir, 1<<20, &recordingWriter{})

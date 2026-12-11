@@ -169,7 +169,7 @@ func (q *Queue) load() error {
 			return errors.New("metric queue record cannot be read")
 		}
 		batch, err := decodeRecord(data)
-		if err != nil || batch.EnqueuedAt.IsZero() || series.ValidateSamples(batch.Samples) != nil || len(batch.Samples) == 0 {
+		if err != nil || validateRecord(batch) != nil {
 			return errors.New("metric queue record is corrupt")
 		}
 		q.entries = append(q.entries, entry{name: name, size: info.Size(), enqueuedAt: batch.EnqueuedAt})
@@ -200,6 +200,13 @@ func decodeRecord(data []byte) (record, error) {
 		return record{}, errors.New("metric queue record has trailing data")
 	}
 	return batch, nil
+}
+
+func validateRecord(batch record) error {
+	if batch.EnqueuedAt.IsZero() || len(batch.Samples) == 0 || series.ValidateSamples(batch.Samples) != nil {
+		return errors.New("invalid metric queue record contents")
+	}
+	return nil
 }
 
 func (q *Queue) Write(ctx context.Context, samples []series.Sample) error {
@@ -355,7 +362,7 @@ func (q *Queue) peek() ([]series.Sample, entry, bool, error) {
 		return nil, entry{}, false, errors.New("metric queue record disappeared")
 	}
 	batch, err := decodeRecord(data)
-	if err != nil || batch.EnqueuedAt.IsZero() || series.ValidateSamples(batch.Samples) != nil {
+	if err != nil || validateRecord(batch) != nil {
 		return nil, entry{}, false, errors.New("metric queue record became corrupt")
 	}
 	return batch.Samples, item, true, nil
