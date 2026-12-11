@@ -20,6 +20,7 @@ var identifier = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
 var metricName = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]{0,127}$`)
 var unitName = regexp.MustCompile(`^[a-zA-Z0-9._/%-]{1,32}$`)
 var metricPath = regexp.MustCompile(`^(?:[a-zA-Z_][a-zA-Z0-9_]*|[0-9]{1,4})(?:\.(?:[a-zA-Z_][a-zA-Z0-9_]*|[0-9]{1,4})){0,31}$`)
+var htmlElementID = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.:-]{0,127}$`)
 var environmentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
 
 type Inventory struct {
@@ -51,10 +52,11 @@ type Collector struct {
 	Timeout  Duration `yaml:"timeout"`
 }
 type Metric struct {
-	Name string `yaml:"name"`
-	Unit string `yaml:"unit"`
-	Kind string `yaml:"kind"`
-	Path string `yaml:"path"`
+	Name     string `yaml:"name"`
+	Unit     string `yaml:"unit"`
+	Kind     string `yaml:"kind"`
+	Path     string `yaml:"path,omitempty"`
+	Selector string `yaml:"selector,omitempty"`
 }
 
 func Load(r io.Reader) (Inventory, error) {
@@ -96,12 +98,12 @@ func (i Inventory) Validate() error {
 			return fmt.Errorf("invalid collector identity")
 		}
 		switch c.Module {
-		case "http_json":
-			if err := validateHTTPSource(c); err != nil {
-				return fmt.Errorf("invalid HTTP JSON source for collector %q: %w", c.ID, err)
+		case "http_json", "http_html":
+			if err := validateHTTPSource(c, c.Module); err != nil {
+				return fmt.Errorf("invalid HTTP source for collector %q: %w", c.ID, err)
 			}
 			if _, ok := targets[c.Target]; ok {
-				return fmt.Errorf("duplicate HTTP JSON target %q", c.Target)
+				return fmt.Errorf("duplicate HTTP target %q", c.Target)
 			}
 			targets[c.Target] = struct{}{}
 		case "gpsd":
@@ -153,20 +155,27 @@ func validateGPSDSource(raw string) error {
 	return nil
 }
 
-func validateHTTPSource(c Collector) error {
+func validateHTTPSource(c Collector, module string) error {
 	if c.Endpoint == "" || len(c.Endpoint) > 2048 || len(c.Metrics) == 0 || len(c.Metrics) > 128 {
 		return errors.New("endpoint and 1..128 metric mappings are required")
+	}
+	if module == "http_html" && len(c.Metrics) > 32 {
+		return errors.New("HTML sources allow at most 32 field selectors")
 	}
 	u, err := url.Parse(c.Endpoint)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
 		return errors.New("endpoint must be an HTTP(S) URL without credentials or query values")
 	}
-	if c.TokenEnv != "" && (!environmentName.MatchString(c.TokenEnv) || u.Scheme != "https") {
+	if module == "http_html" && u.Scheme != "https" {
+		return errors.New("HTML sources require HTTPS")
+	}
+	if c.TokenEnv != "" && (module != "http_json" || !environmentName.MatchString(c.TokenEnv) || u.Scheme != "https") {
 		return errors.New("token_env requires a valid environment variable name and HTTPS endpoint")
 	}
 	seen := make(map[string]struct{}, len(c.Metrics))
 	for _, m := range c.Metrics {
-		if !metricName.MatchString(m.Name) || !unitName.MatchString(m.Unit) || !metricPath.MatchString(m.Path) || (m.Kind != "gauge" && m.Kind != "counter" && m.Kind != "state") {
+		validSource := (module == "http_json" && metricPath.MatchString(m.Path) && m.Selector == "") || (module == "http_html" && htmlElementID.MatchString(m.Selector) && m.Path == "")
+		if !metricName.MatchString(m.Name) || !unitName.MatchString(m.Unit) || !validSource || (m.Kind != "gauge" && m.Kind != "counter" && m.Kind != "state") {
 			return errors.New("invalid metric mapping")
 		}
 		if _, ok := seen[m.Name]; ok {

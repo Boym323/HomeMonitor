@@ -9,14 +9,15 @@ VictoriaMetrics Community adapter and 5-minute, 1-hour, and 1-day stream
 rollups; independent retention tiers remain unresolved. Stage 03 adds strict
 YAML inventory validation and a bounded scheduler. Stage 04 has a loopback-only
 range API and uPlot Canvas graphs for gauges, reset-aware counters, and the last
-value of state metrics, with metric units. Stage 05 includes self and HTTP/JSON
-collectors plus a bounded GPSD collector tested against a synthetic loopback
-service; GPSD and other device integrations have not been tested live. Stage 06
-records incidents in an optional local journal. Stage 07 provides static
-release and backup/restore procedures; systemd templates have not been
-installed as services. The service polls its own process by default and can
-load sanitized YAML definitions from an external path. No production
-deployment or long-term retention is claimed.
+value of state metrics, with metric units. Stage 05 includes self, bounded
+HTTP/JSON, HTTPS HTML-by-element-ID, and GPSD collectors. Proxmox and HTML
+examples use synthetic identifiers; no live Proxmox, STEZA, or GPSD source is
+configured here. Stage 06 records incidents in an optional local journal.
+Stage 07 provides static release and backup/restore procedures and generic
+systemd templates; repository scripts do not install or activate services.
+The service polls its own process by default and can load sanitized YAML
+definitions from an external path. No production deployment or long-term
+retention is claimed.
 
 ## Planned architecture
 

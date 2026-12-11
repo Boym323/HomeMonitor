@@ -81,6 +81,22 @@ func TestLoadValidatesGPSDCollectorEndpoint(t *testing.T) {
 	}
 }
 
+func TestLoadValidatesBoundedHTMLIDMappings(t *testing.T) {
+	valid := "collectors:\n  - id: html-source\n    module: http_html\n    target: synthetic-html\n    endpoint: https://example.invalid/occupancy.html\n    metrics:\n      - name: pool_occupancy\n        unit: persons\n        kind: gauge\n        selector: pool-count\n    interval: 5m\n    timeout: 10s\n"
+	if _, err := Load(strings.NewReader(valid)); err != nil {
+		t.Fatalf("expected bounded HTML ID mapping: %v", err)
+	}
+	for _, replacement := range []struct{ old, new string }{
+		{"selector: pool-count", "selector: '#pool-count'"},
+		{"selector: pool-count", "selector: pool-count .count"},
+		{"endpoint: https://", "endpoint: http://"},
+	} {
+		if _, err := Load(strings.NewReader(strings.Replace(valid, replacement.old, replacement.new, 1))); err == nil {
+			t.Errorf("accepted unsupported HTML mapping %q", replacement.new)
+		}
+	}
+}
+
 func TestLoadRejectsOversizedInput(t *testing.T) {
 	if _, err := Load(strings.NewReader(strings.Repeat("# synthetic comment\n", 60000))); err == nil {
 		t.Fatal("expected oversized inventory rejection")

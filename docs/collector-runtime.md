@@ -20,11 +20,14 @@ honor context cancellation.
 
 The Go service loads `HOMEMONITOR_CONFIG` when set. Without it, it starts a
 default self collector. It always adds the self collector if a configured
-inventory does not include one. The `self`, `http_json`, and `gpsd` modules are
-currently registered. HTTP JSON sources are restricted to static HTTP(S)
-origins without URL credentials or query values, redirects are rejected,
-responses are capped at 1 MiB, and field paths may traverse object keys and
-bounded numeric array indexes. For read-only APIs that need a token, `token_env`
+inventory does not include one. The `self`, `http_json`, `http_html`, and
+`gpsd` modules are currently registered. HTTP sources are restricted to static
+origins without URL credentials or query values, redirects are rejected, and
+responses are capped at 1 MiB. JSON field paths may traverse object keys and
+bounded numeric array indexes. HTML is HTTPS-only, parses UTF-8 documents with
+an HTML5 parser, and reads numeric text from a configured element ID; selectors
+are intentionally limited to IDs, duplicate IDs and nonnumeric text fail the
+collection, and response-derived text is capped. For read-only JSON APIs that need a token, `token_env`
 names an environment variable that contains the token; the token is read at
 collection time, accepted only over HTTPS, and never written in inventory or
 included in collector error messages. The token must be present in the service
@@ -52,10 +55,18 @@ The collector does not convert an absent field to zero. Location coordinates,
 receiver timestamps, and individual satellite details are not exported; all
 emitted fields share the collection timestamp and bounded device labels.
 
+HTML collector fixtures cover multiple IDs, nested text, entities, duplicate
+IDs, missing elements, and nonnumeric values. `configs/collectors.example.yaml`
+includes three synthetic HTML occupancy mappings as a configuration example;
+they do not describe STEZA data. The public [STEZA occupancy page](https://stezazlin.cz/obsazenost)
+currently embeds a third-party reservation system, and its rendered content
+does not expose a stable numeric source for the three planned values. No live
+STEZA endpoint is configured.
+
 Scheduler statuses are in memory and reset on process restart. The generic
 HTTP/JSON module is fixture-tested, including the TLS token path and array
-lookup. GPSD has a synthetic TCP JSON fixture test. A sanitized Proxmox REST
-configuration example is provided, but no live Proxmox integration has been
-configured or verified. STEZA, HTML, Chrony, and SNMP modules remain
-unimplemented. Push collection, durable queues, and external alert delivery
-are outside this stage.
+lookup. HTML has a synthetic HTTPS fixture test. GPSD has a synthetic TCP JSON
+fixture test. A sanitized Proxmox REST configuration example is provided, but
+no live Proxmox integration has been configured or verified. STEZA, Chrony,
+and SNMP modules remain unimplemented. Push collection, durable queues, and
+external alert delivery are outside this stage.

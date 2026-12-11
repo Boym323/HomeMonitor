@@ -12,6 +12,28 @@ collectors:
     interval: 30s
     timeout: 5s
 
+  # Synthetic HTML example: selector is an element ID, and its visible text
+  # must contain only one bounded numeric value. This is not a live STEZA URL.
+  - id: occupancy-html-example
+    module: http_html
+    target: synthetic-html-source
+    endpoint: https://example.invalid/occupancy.html
+    metrics:
+      - name: synthetic_pool_occupancy
+        unit: persons
+        kind: gauge
+        selector: pool-occupancy
+      - name: synthetic_sauna_occupancy
+        unit: persons
+        kind: gauge
+        selector: sauna-occupancy
+      - name: synthetic_outdoor_occupancy
+        unit: persons
+        kind: gauge
+        selector: outdoor-occupancy
+    interval: 5m
+    timeout: 10s
+
   # Example for a read-only HTTPS JSON API. Keep the token itself in the
   # service environment outside this repository; this name is only a reference.
   - id: pve-node-status

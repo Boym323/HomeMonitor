@@ -68,6 +68,9 @@ func main() {
 	if err := registry.Register("http_json", httpCollector); err != nil {
 		log.Fatal(err)
 	}
+	if err := registry.Register("http_html", httpCollector); err != nil {
+		log.Fatal(err)
+	}
 	gpsdCollector, err := gpsd.FromInventory(inventory.Collectors)
 	if err != nil {
 		log.Fatal(err)
