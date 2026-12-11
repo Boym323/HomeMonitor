@@ -2,6 +2,7 @@ package metricqueue
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -276,6 +277,54 @@ func TestQueueDoesNotSilentlyDiscardCorruptBatch(t *testing.T) {
 	}
 	if _, err := Open(dir, 1<<20, &recordingWriter{}); err == nil {
 		t.Fatal("accepted corrupt persistent data")
+	}
+}
+
+func TestQueueRejectsUnknownPersistedRecordFields(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{
+			name: "record",
+			mutate: func(value map[string]any) {
+				value["unexpected"] = true
+			},
+		},
+		{
+			name: "sample",
+			mutate: func(value map[string]any) {
+				samples := value["samples"].([]any)
+				samples[0].(map[string]any)["unexpected"] = true
+			},
+		},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "metrics")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(record{EnqueuedAt: time.Now().UTC(), Samples: fixtureBatch()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var value map[string]any
+			if err := json.Unmarshal(data, &value); err != nil {
+				t.Fatal(err)
+			}
+			test.mutate(value)
+			data, err = json.Marshal(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "00000000000000000001.batch"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Open(dir, 1<<20, &recordingWriter{}); err == nil {
+				t.Fatal("accepted a persisted metric record with unknown fields")
+			}
+		})
 	}
 }
 

@@ -2,10 +2,12 @@
 package metricqueue
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -154,8 +156,8 @@ func (q *Queue) load() error {
 		if err != nil {
 			return errors.New("metric queue record cannot be read")
 		}
-		var batch record
-		if err := json.Unmarshal(data, &batch); err != nil || batch.EnqueuedAt.IsZero() || series.ValidateSamples(batch.Samples) != nil || len(batch.Samples) == 0 {
+		batch, err := decodeRecord(data)
+		if err != nil || batch.EnqueuedAt.IsZero() || series.ValidateSamples(batch.Samples) != nil || len(batch.Samples) == 0 {
 			return errors.New("metric queue record is corrupt")
 		}
 		q.entries = append(q.entries, entry{name: name, size: info.Size(), enqueuedAt: batch.EnqueuedAt})
@@ -172,6 +174,20 @@ func (q *Queue) load() error {
 		return errors.New("metric queue sequence exhausted")
 	}
 	return nil
+}
+
+func decodeRecord(data []byte) (record, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var batch record
+	if err := decoder.Decode(&batch); err != nil {
+		return record{}, errors.New("invalid metric queue record")
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return record{}, errors.New("metric queue record has trailing data")
+	}
+	return batch, nil
 }
 
 func (q *Queue) Write(ctx context.Context, samples []series.Sample) error {
@@ -326,8 +342,8 @@ func (q *Queue) peek() ([]series.Sample, entry, bool, error) {
 	if err != nil {
 		return nil, entry{}, false, errors.New("metric queue record disappeared")
 	}
-	var batch record
-	if err := json.Unmarshal(data, &batch); err != nil || batch.EnqueuedAt.IsZero() || series.ValidateSamples(batch.Samples) != nil {
+	batch, err := decodeRecord(data)
+	if err != nil || batch.EnqueuedAt.IsZero() || series.ValidateSamples(batch.Samples) != nil {
 		return nil, entry{}, false, errors.New("metric queue record became corrupt")
 	}
 	return batch.Samples, item, true, nil
