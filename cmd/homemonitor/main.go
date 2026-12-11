@@ -435,6 +435,10 @@ func reloadPollerConfig(ctx context.Context, path string, scheduler *engine.Sche
 }
 
 func watchConfig(ctx context.Context, path string, interval time.Duration, reload func() error) {
+	watchConfigWithReady(ctx, path, interval, reload, nil)
+}
+
+func watchConfigWithReady(ctx context.Context, path string, interval time.Duration, reload func() error, ready chan<- struct{}) {
 	if interval <= 0 {
 		return
 	}
@@ -442,6 +446,9 @@ func watchConfig(ctx context.Context, path string, interval time.Duration, reloa
 	if err != nil {
 		log.Print("configuration watcher cannot stat inventory")
 		return
+	}
+	if ready != nil {
+		close(ready)
 	}
 	var failedVersion [32]byte
 	ticker := time.NewTicker(interval)

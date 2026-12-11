@@ -165,16 +165,22 @@ func TestWatchConfigRetriesWhenFailedFileChangesAndStopsOnContext(t *testing.T) 
 	var calls atomic.Int32
 	done := make(chan struct{})
 	failed := make(chan struct{})
+	ready := make(chan struct{})
 	go func() {
-		watchConfig(ctx, path, 10*time.Millisecond, func() error {
+		watchConfigWithReady(ctx, path, 10*time.Millisecond, func() error {
 			if calls.Add(1) == 1 {
 				close(failed)
 				return errors.New("synthetic temporary reload failure")
 			}
 			close(done)
 			return nil
-		})
+		}, ready)
 	}()
+	select {
+	case <-ready:
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not start")
+	}
 	if err := os.WriteFile(path, []byte("second version"), 0600); err != nil {
 		t.Fatal(err)
 	}
