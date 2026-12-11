@@ -64,5 +64,10 @@ class LateWindowScheduleTest(unittest.TestCase):
         window_start_ms = ACCEPTANCE.next_window_start_ms(now_ms, interval_ms)
         self.assertGreater(at_ms, window_start_ms + interval_ms * 9 // 10)
 
+    def test_on_time_baseline_uses_next_window_when_current_is_more_than_half_over(self):
+        self.assertEqual(ACCEPTANCE.on_time_baseline_timestamp_ms(299000, 300000), 301000)
+        self.assertEqual(ACCEPTANCE.on_time_baseline_timestamp_ms(20000, 300000), 1000)
+        self.assertEqual(ACCEPTANCE.on_time_baseline_timestamp_ms(0, 250), 25)
+
 if __name__ == "__main__":
     unittest.main()

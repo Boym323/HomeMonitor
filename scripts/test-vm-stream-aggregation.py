@@ -37,6 +37,14 @@ def next_window_start_ms(now_ms: int, interval_ms: int) -> int:
     return (now_ms // interval_ms + 1) * interval_ms
 
 
+def on_time_baseline_timestamp_ms(now_ms: int, interval_ms: int) -> int:
+    window_start_ms = now_ms - now_ms % interval_ms
+    if now_ms - window_start_ms > interval_ms // 2:
+        window_start_ms += interval_ms
+    baseline_offset_ms = max(3, min(1000, interval_ms // 10))
+    return window_start_ms + baseline_offset_ms
+
+
 def late_sample_after_closed_window_ms(now_ms: int, interval_ms: int) -> int:
     window_start_ms = next_window_start_ms(now_ms, interval_ms)
     maximum_delay_ms = interval_ms * 9 // 10
@@ -218,17 +226,12 @@ def main() -> None:
     if args.check_late_window or args.check_api_fallback:
         late_metric = gauge + "_late"
         now_ms = int(time.time() * 1000)
-        current_window_start = next_window_start_ms(now_ms, interval_ms)
-        current_window_start -= interval_ms
-        elapsed_in_window = now_ms - current_window_start
-        minimum_elapsed = max(2, min(1000, interval_ms // 10))
-        if elapsed_in_window < minimum_elapsed:
-            wait_for = minimum_elapsed - elapsed_in_window
-            time.sleep(wait_for / 1000)
+        baseline_target_ms = on_time_baseline_timestamp_ms(now_ms, interval_ms)
+        while now_ms < baseline_target_ms:
+            time.sleep(min(0.25, max(0.001, (baseline_target_ms - now_ms) / 1000)))
             now_ms = int(time.time() * 1000)
-            current_window_start = now_ms - now_ms % interval_ms
         baseline_timestamp = now_ms - 1
-        late_timestamp = current_window_start + 1
+        late_timestamp = baseline_timestamp - 1
         baseline_line = f'{late_metric}{{device="{device}",homemonitor_kind="gauge"}} 1 {baseline_timestamp}\n'
         request(base, "/api/v1/import/prometheus", body=baseline_line.encode())
         wait_until = late_sample_after_closed_window_ms(now_ms, interval_ms)
