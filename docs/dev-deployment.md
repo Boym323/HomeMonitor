@@ -11,7 +11,8 @@ data, and incident journal out of this public repository.
 Run `scripts/build-release.sh /path/to/release` with Go, Node.js, npm, and
 network access for the locked npm packages. It runs the web check/build and
 produces a CGO-disabled Go binary, static assets under `web/`, a sanitized
-collector template, and example unit/environment templates under `deploy/`.
+collector template, example unit/environment templates under `deploy/`, and
+`SHA256SUMS.json` covering the generated files.
 Production execution needs neither Node.js nor npm. Copy the example units
 and environment files to the locations named in the units only after a local
 administrator review.
@@ -77,7 +78,8 @@ sudo python3 scripts/deploy_update.py \
 ```
 
 The helper only accepts an existing direct child of `releases/` containing an
-executable `homemonitor` and a `web/` directory, a valid previous `current`
+executable `homemonitor`, a `web/` directory, and a valid `SHA256SUMS.json`
+whose file set and digests match the complete release, a valid previous `current`
 symlink, a systemd `.service` name, and a loopback HTTP health URL. It changes
 the symlink atomically and restarts only the named service. A failed restart
 or unhealthy candidate restores the previous link, restarts that service, and
@@ -88,8 +90,11 @@ needs attention. A lock prevents overlapping helper invocations.
 This operation is not run by the build, CI, or application. It has not been
 validated against the live DEV units; actual restart, timeout, rollback, poller
 handoff, queue replay, and metric continuity remain pending runtime acceptance.
-The helper does not create accounts, install units, copy artifacts, change
-configuration, release software, or touch VictoriaMetrics data.
+The manifest detects missing or changed release files; it is an integrity
+check, not a signature or provenance attestation. External collector config
+and environment are not validated by this helper. It does not create accounts,
+install units, copy artifacts, change configuration, release software, or
+touch VictoriaMetrics data.
 
 `deploy/aggregation.yaml.example` configures 5-minute, 1-hour, and 1-day gauge
 levels (`min`, `max`, `sum_samples`, `count_samples`) and reset-aware counter

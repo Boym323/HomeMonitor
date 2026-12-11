@@ -19,4 +19,28 @@ cp "$repo_dir/configs/collectors.example.yaml" "$output_dir/configs/"
 cp "$repo_dir"/deploy/*.example "$output_dir/deploy/"
 (cd "$repo_dir" && CGO_ENABLED=0 "$go_bin" build -trimpath -ldflags='-s -w' -o "$output_dir/homemonitor" ./cmd/homemonitor)
 chmod 0755 "$output_dir/homemonitor"
+python3 - "$output_dir" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+def sha256(path):
+	digest = hashlib.sha256()
+	with path.open("rb") as stream:
+		for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+			digest.update(chunk)
+	return digest.hexdigest()
+
+root = Path(sys.argv[1])
+manifest = {}
+for path in sorted(root.rglob("*")):
+	if path.is_symlink():
+		raise SystemExit(f"release contains a symlink: {path.relative_to(root)}")
+	if path.is_file() and path.name != "SHA256SUMS.json":
+		manifest[path.relative_to(root).as_posix()] = sha256(path)
+if not manifest:
+	raise SystemExit("release contains no files")
+(root / "SHA256SUMS.json").write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+PY
 printf 'Release built at %s\n' "$output_dir"

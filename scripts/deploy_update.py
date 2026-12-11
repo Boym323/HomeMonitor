@@ -3,6 +3,8 @@
 
 import argparse
 import fcntl
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -17,14 +19,52 @@ from urllib.request import urlopen
 SERVICE_NAME = re.compile(r"^[A-Za-z0-9_.@-]+\.service$")
 
 
+def _sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _valid_release(path):
     binary = path / "homemonitor"
     web = path / "web"
-    return (
-        path.is_dir() and not path.is_symlink()
-        and binary.is_file() and not binary.is_symlink() and os.access(binary, os.X_OK)
-        and web.is_dir() and not web.is_symlink()
-    )
+    if not (path.is_dir() and not path.is_symlink() and binary.is_file() and not binary.is_symlink()
+            and os.access(binary, os.X_OK) and web.is_dir() and not web.is_symlink()):
+        return False
+    manifest_path = path / "SHA256SUMS.json"
+    if not manifest_path.is_file() or manifest_path.is_symlink() or manifest_path.stat().st_size > 1024 * 1024:
+        return False
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict) or not manifest or len(manifest) > 10000:
+            return False
+        actual = set()
+        for directory, dirnames, filenames in os.walk(path, followlinks=False):
+            parent = Path(directory)
+            if any((parent / name).is_symlink() for name in dirnames):
+                return False
+            for name in filenames:
+                file_path = parent / name
+                if file_path.is_symlink():
+                    return False
+                relative = file_path.relative_to(path).as_posix()
+                if relative != "SHA256SUMS.json":
+                    actual.add(relative)
+        if actual != set(manifest):
+            return False
+        for relative, expected in manifest.items():
+            if not isinstance(relative, str) or relative.startswith("/") or ".." in Path(relative).parts:
+                return False
+            if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+                return False
+            digest = _sha256(path / relative)
+            if digest != expected:
+                return False
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def _health(url):

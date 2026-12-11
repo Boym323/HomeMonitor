@@ -1,5 +1,7 @@
 """Tests for the offline, symlink-based update and rollback helper."""
 
+import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,6 +32,9 @@ class UpdateReleaseTest(unittest.TestCase):
         binary.chmod(0o755)
         (release / "web").mkdir()
         (release / "web" / "index.html").write_text("synthetic\n")
+        files = [binary, release / "web" / "index.html"]
+        manifest = {file.relative_to(release).as_posix(): hashlib.sha256(file.read_bytes()).hexdigest() for file in files}
+        (release / "SHA256SUMS.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
         return release
 
     def update(self):
@@ -69,6 +74,12 @@ class UpdateReleaseTest(unittest.TestCase):
     def test_rejects_remote_health_endpoint(self):
         with self.assertRaisesRegex(ValueError, "loopback"):
             update_release(self.root, self.candidate, "homemonitor.service", "https://example.com/healthz", runner=self.runner, health_check=self.health)
+        self.runner.assert_not_called()
+
+    def test_rejects_release_with_changed_file_after_manifest_creation(self):
+        (self.candidate / "web" / "index.html").write_text("changed\n")
+        with self.assertRaisesRegex(ValueError, "candidate"):
+            self.update()
         self.runner.assert_not_called()
 
 
