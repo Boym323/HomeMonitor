@@ -18,6 +18,7 @@ UNITS = {
     "homemonitor-poller.service": {
         "path": REPO / "deploy/homemonitor-poller.service.example",
         "user": "homemonitor",
+        "group": "homemonitor-control",
         "state": "homemonitor",
         "memory": "256M",
         "readwrite": "/var/lib/homemonitor",
@@ -25,7 +26,8 @@ UNITS = {
     },
     "homemonitor-api.service": {
         "path": REPO / "deploy/homemonitor-api.service.example",
-        "user": "homemonitor",
+        "user": "homemonitor-api",
+        "group": "homemonitor-api",
         "memory": "128M",
         "cpu": "25%",
     },
@@ -61,7 +63,7 @@ class SystemdUnitTemplateTest(unittest.TestCase):
                 for directive in HARDENING:
                     self.assertIn(directive, content)
                 self.assertIn(f"User={expected['user']}", content)
-                self.assertIn(f"Group={expected['user']}", content)
+                self.assertIn(f"Group={expected.get('group', expected['user'])}", content)
                 if expected.get("state"):
                     self.assertIn(f"StateDirectory={expected['state']}", content)
                     self.assertIn("StateDirectoryMode=0700", content)
@@ -115,7 +117,11 @@ class SystemdUnitTemplateTest(unittest.TestCase):
         api = (REPO / "deploy/homemonitor-api.service.example").read_text()
         self.assertIn("HOMEMONITOR_PROCESS_MODE=poller", poller)
         self.assertIn("RuntimeDirectory=homemonitor-control", poller)
-        self.assertIn("RuntimeDirectoryMode=0700", poller)
+        self.assertIn("RuntimeDirectoryMode=0750", poller)
+        self.assertIn("SupplementaryGroups=homemonitor-control", api)
+        poller_user = re.search(r"^User=(.+)$", poller, re.MULTILINE).group(1)
+        api_user = re.search(r"^User=(.+)$", api, re.MULTILINE).group(1)
+        self.assertNotEqual(poller_user, api_user)
         self.assertIn("HOMEMONITOR_PROCESS_MODE=api", api)
         self.assertIn("homemonitor-poller.service", api.partition("Wants=")[2].splitlines()[0])
         self.assertIn("After=network.target victoriametrics.service homemonitor-poller.service", api)

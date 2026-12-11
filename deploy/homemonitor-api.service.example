@@ -5,8 +5,9 @@ Wants=victoriametrics.service homemonitor-poller.service
 
 [Service]
 Type=simple
-User=homemonitor
-Group=homemonitor
+User=homemonitor-api
+Group=homemonitor-api
+SupplementaryGroups=homemonitor-control
 WorkingDirectory=/opt/homemonitor/current
 EnvironmentFile=/etc/homemonitor/api.env
 Environment=HOMEMONITOR_PROCESS_MODE=api

@@ -45,14 +45,22 @@ checks before accepting the service deployment.
 
 The binary also supports separate `poller` and `api` process modes. The
 `homemonitor-poller.service.example` owns collector configuration, incident
-history, and the scheduler. It exposes read-only status and incident history
-through a mode-0600 Unix socket in `/run/homemonitor-control/`. The
-`homemonitor-api.service.example` serves the loopback API and static web files
-and reads that status through the socket; it does not read collector
-configuration or the incident journal. Restarting the API unit therefore
-does not restart the poller. Both units use the same unprivileged account so
-the API can access the private socket. The existing `homemonitor.service`
-continues to use the combined process mode by default for compatibility.
+history, and the scheduler. Its service identity is `homemonitor` with the
+dedicated `homemonitor-control` primary group; the state directory remains
+owner-only. It exposes read-only status and incident history through a
+mode-0660 Unix socket in a mode-0750 `/run/homemonitor-control/` directory.
+The API uses the separate `homemonitor-api` account and only joins
+`homemonitor-control` as a supplementary group to connect to that socket. It
+does not share the poller's UID. Keep the external inventory and poller
+environment owner-readable only, and the poller state directory mode 0700, so
+the API group cannot read credentials or incident history. The socket
+directory must remain owner `rwx`, group `r-x`, and inaccessible to others;
+the poller refuses less restrictive modes, including a group-writable
+directory. Restarting the API unit therefore does not restart the poller.
+Create the two service identities and control group during a separately
+reviewed DEV setup; these templates do not create system users.
+The existing `homemonitor.service` continues to use the combined process mode
+by default for compatibility.
 
 The split is an initial process boundary, not yet an update-continuity
 acceptance. Poller handoff, configuration reload, persistent metric queue,

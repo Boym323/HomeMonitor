@@ -14,7 +14,7 @@ import (
 
 func TestUnixControlRoundTripAndSocketPermissions(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.Chmod(dir, 0700); err != nil {
+	if err := os.Chmod(dir, 0750); err != nil {
 		t.Fatal(err)
 	}
 	socket := filepath.Join(dir, "control.sock")
@@ -52,8 +52,8 @@ func TestUnixControlRoundTripAndSocketPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0600 {
-		t.Fatalf("socket permissions=%#o want 0600", info.Mode().Perm())
+	if info.Mode().Perm() != 0660 {
+		t.Fatalf("socket permissions=%#o want 0660", info.Mode().Perm())
 	}
 	client := Client{SocketPath: socket}
 	ctx := context.Background()
@@ -75,7 +75,7 @@ func TestUnixControlRoundTripAndSocketPermissions(t *testing.T) {
 
 func TestNewServerDoesNotReplaceExistingPath(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.Chmod(dir, 0700); err != nil {
+	if err := os.Chmod(dir, 0750); err != nil {
 		t.Fatal(err)
 	}
 	socket := filepath.Join(dir, "control.sock")
@@ -92,7 +92,20 @@ func TestNewServerDoesNotReplaceExistingPath(t *testing.T) {
 	}
 }
 
-func TestNewServerRequiresPrivateDirectory(t *testing.T) {
+func TestNewServerAllowsOnlyOwnerAndControlGroupDirectoryAccess(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	server, listener, err := NewServer(filepath.Join(dir, "control.sock"), nil, nil)
+	if err != nil {
+		t.Fatalf("rejects control-group directory: %v", err)
+	}
+	server.Close()
+	listener.Close()
+}
+
+func TestNewServerRejectsDirectoryAccessibleToOtherUsers(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0755); err != nil {
 		t.Fatal(err)
@@ -103,9 +116,20 @@ func TestNewServerRequiresPrivateDirectory(t *testing.T) {
 	}
 }
 
+func TestNewServerRejectsGroupWritableControlDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0770); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := NewServer(filepath.Join(dir, "control.sock"), nil, nil)
+	if err == nil {
+		t.Fatal("accepted a group-writable control directory")
+	}
+}
+
 func TestControlEndpointsRejectInvalidRequests(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.Chmod(dir, 0700); err != nil {
+	if err := os.Chmod(dir, 0750); err != nil {
 		t.Fatal(err)
 	}
 	socket := filepath.Join(dir, "control.sock")

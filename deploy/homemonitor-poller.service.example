@@ -6,7 +6,7 @@ Wants=victoriametrics.service
 [Service]
 Type=simple
 User=homemonitor
-Group=homemonitor
+Group=homemonitor-control
 WorkingDirectory=/opt/homemonitor/current
 EnvironmentFile=/etc/homemonitor/poller.env
 Environment=HOMEMONITOR_PROCESS_MODE=poller
@@ -18,7 +18,7 @@ UMask=0077
 StateDirectory=homemonitor
 StateDirectoryMode=0700
 RuntimeDirectory=homemonitor-control
-RuntimeDirectoryMode=0700
+RuntimeDirectoryMode=0750
 NoNewPrivileges=true
 PrivateTmp=true
 PrivateDevices=true

@@ -36,8 +36,12 @@ func NewServer(socketPath string, status StatusFunc, history HistoryFunc) (*http
 		return nil, nil, errors.New("control socket path is invalid")
 	}
 	parent, err := os.Lstat(filepath.Dir(socketPath))
-	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0077 != 0 {
-		return nil, nil, errors.New("control socket directory must be private")
+	if err != nil || !parent.IsDir() {
+		return nil, nil, errors.New("control socket directory must allow its owner and control group only")
+	}
+	permissions := parent.Mode().Perm()
+	if permissions&0700 != 0700 || permissions&0050 != 0050 || permissions&0027 != 0 {
+		return nil, nil, errors.New("control socket directory must allow its owner and control group only")
 	}
 	if _, err := os.Lstat(socketPath); err == nil {
 		return nil, nil, errors.New("control socket path already exists")
@@ -48,7 +52,7 @@ func NewServer(socketPath string, status StatusFunc, history HistoryFunc) (*http
 	if err != nil {
 		return nil, nil, errors.New("control socket could not be opened")
 	}
-	if err := os.Chmod(socketPath, 0600); err != nil {
+	if err := os.Chmod(socketPath, 0660); err != nil {
 		_ = listener.Close()
 		return nil, nil, errors.New("control socket permissions could not be set")
 	}
