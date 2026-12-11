@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
@@ -29,6 +30,7 @@ class UpdateReleaseTest(unittest.TestCase):
         self.health = Mock(side_effect=lambda _url: (self.root / "current").resolve() == self.candidate)
         self.status_check = Mock(side_effect=lambda _url: (self.root / "current").resolve() == self.candidate)
         self.candidate_check = Mock(return_value=True)
+        self.checkpoint_check = Mock(return_value=True)
 
     def make_release(self, name):
         release = self.releases / name
@@ -49,12 +51,13 @@ class UpdateReleaseTest(unittest.TestCase):
         manifest = {file.relative_to(release).as_posix(): hashlib.sha256(file.read_bytes()).hexdigest() for file in files}
         (release / "SHA256SUMS.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
 
-    def update(self):
+    def update(self, service="homemonitor.service"):
         return update_release(
-            self.root, self.candidate, "homemonitor.service",
+            self.root, self.candidate, service,
             "http://127.0.0.1:8080/healthz", "http://127.0.0.1:8080/api/v1/status", timeout=0.01,
             config_path="synthetic-config.yaml", data_dir=str(self.data_dir), minimum_free_bytes=0,
             runner=self.runner, health_check=self.health, status_check=self.status_check, candidate_check=self.candidate_check,
+            checkpoint_check=self.checkpoint_check,
         )
 
     def test_success_switches_current_and_restarts_once(self):
@@ -66,6 +69,41 @@ class UpdateReleaseTest(unittest.TestCase):
             call(self.candidate / "homemonitor", "synthetic-config.yaml", str(self.data_dir)),
         ])
         self.status_check.assert_called_with("http://127.0.0.1:8080/api/v1/status")
+        self.checkpoint_check.assert_called_once()
+
+    def test_api_update_does_not_require_poller_handoff_checkpoint(self):
+        self.checkpoint_check.return_value = False
+        self.assertEqual(self.update("homemonitor-api.service"), self.candidate)
+        self.checkpoint_check.assert_not_called()
+
+    def test_stale_scheduler_checkpoint_rolls_back_poller_update(self):
+        self.health.side_effect = lambda _url: True
+        self.status_check.side_effect = lambda _url: True
+        self.checkpoint_check.side_effect = lambda _data_dir, _started_at: (self.root / "current").resolve() == self.previous
+        with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
+            self.update("homemonitor-poller.service")
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.assertEqual(self.runner.call_count, 2)
+
+    def test_scheduler_checkpoint_freshness_is_bounded_and_validated(self):
+        now = datetime.now(timezone.utc)
+        checkpoint = self.data_dir / "scheduler-state.json"
+        checkpoint.write_text(json.dumps({"version": 1, "saved_at": now.isoformat(), "tasks": []}))
+        checkpoint.chmod(0o600)
+        self.assertTrue(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now - timedelta(seconds=1)))
+        self.assertFalse(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now + timedelta(seconds=1)))
+        checkpoint.write_text(json.dumps({"version": 2, "saved_at": now.isoformat(), "tasks": []}))
+        self.assertTrue(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now - timedelta(seconds=1)))
+        checkpoint.write_text("not-json")
+        self.assertFalse(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now - timedelta(seconds=1)))
+        checkpoint.write_text(json.dumps({"version": True, "saved_at": now.isoformat(), "tasks": []}))
+        self.assertFalse(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now - timedelta(seconds=1)))
+        target = self.data_dir / "checkpoint-target.json"
+        target.write_text(json.dumps({"version": 1, "saved_at": now.isoformat(), "tasks": []}))
+        target.chmod(0o600)
+        checkpoint.unlink()
+        checkpoint.symlink_to(target.name)
+        self.assertFalse(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now - timedelta(seconds=1)))
 
     def test_requires_explicit_active_config_and_data_directory(self):
         for config_path, data_dir in (("", str(self.data_dir)), ("synthetic-config.yaml", "")):

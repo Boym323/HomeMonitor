@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Switch a prepared release and roll back automatically if health fails."""
+"""Switch a prepared release and roll back automatically if readiness fails."""
 
 import argparse
 import fcntl
@@ -14,6 +14,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
@@ -24,6 +25,7 @@ HOME_MONITOR_SERVICES = frozenset({
     "homemonitor-poller.service",
     "homemonitor-api.service",
 })
+MAX_SCHEDULER_CHECKPOINT_BYTES = 256 << 10
 
 
 def _sha256(path):
@@ -120,6 +122,42 @@ def _runtime_status(url):
         return False
 
 
+def _fresh_scheduler_checkpoint(data_dir, not_before):
+    if not_before.tzinfo is None or not_before.utcoffset() != timedelta(0):
+        return False
+    path = Path(data_dir) / "scheduler-state.json"
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_mode & 0o077
+                or info.st_size > MAX_SCHEDULER_CHECKPOINT_BYTES
+            ):
+                return False
+            data = stream.read(MAX_SCHEDULER_CHECKPOINT_BYTES + 1)
+        if len(data) > MAX_SCHEDULER_CHECKPOINT_BYTES:
+            return False
+        checkpoint = json.loads(data)
+        if (
+            not isinstance(checkpoint, dict)
+            or type(checkpoint.get("version")) is not int
+            or checkpoint.get("version") < 1
+            or not isinstance(checkpoint.get("tasks"), list)
+            or len(checkpoint["tasks"]) > 512
+            or not isinstance(checkpoint.get("saved_at"), str)
+        ):
+            return False
+        saved_at = datetime.fromisoformat(checkpoint["saved_at"].replace("Z", "+00:00"))
+        if saved_at.tzinfo is None or saved_at.utcoffset() is None:
+            return False
+        saved_at = saved_at.astimezone(timezone.utc)
+        return not_before <= saved_at <= datetime.now(timezone.utc) + timedelta(seconds=5)
+    except (OSError, ValueError, TypeError, OverflowError):
+        return False
+
+
 def _loopback_http_url(url):
     parsed = urlparse(url)
     if parsed.scheme != "http" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
@@ -131,10 +169,10 @@ def _loopback_http_url(url):
     return bool(addresses) and all(ip.startswith("127.") or ip == "::1" for ip in addresses)
 
 
-def _wait_ready(health_url, status_url, timeout, health_check, status_check):
+def _wait_ready(health_url, status_url, timeout, health_check, status_check, readiness_check=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if health_check(health_url) and status_check(status_url):
+        if health_check(health_url) and status_check(status_url) and (readiness_check is None or readiness_check()):
             return True
         time.sleep(min(0.25, max(0, deadline - time.monotonic())))
     return False
@@ -198,7 +236,11 @@ def _switch(current, release):
             os.unlink(temp_name)
 
 
-def update_release(root, candidate, service, health_url, status_url, timeout=30, *, config_path="", data_dir="", minimum_free_bytes=2 << 30, runner=None, health_check=None, status_check=None, candidate_check=None):
+def update_release(
+    root, candidate, service, health_url, status_url, timeout=30, *, config_path="", data_dir="",
+    minimum_free_bytes=2 << 30, runner=None, health_check=None, status_check=None,
+    candidate_check=None, checkpoint_check=None,
+):
     """Activate candidate, then restore and restart the previous release on failure."""
     if not SERVICE_NAME.fullmatch(service) or service not in HOME_MONITOR_SERVICES:
         raise ValueError("service must be a HomeMonitor unit")
@@ -217,6 +259,8 @@ def update_release(root, candidate, service, health_url, status_url, timeout=30,
     health_check = health_check or _health
     status_check = status_check or _runtime_status
     candidate_check = candidate_check or _preflight
+    checkpoint_check = checkpoint_check or _fresh_scheduler_checkpoint
+    handoff_required = service in {"homemonitor.service", "homemonitor-poller.service"}
     lock_path = root / ".update.lock"
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -237,19 +281,26 @@ def update_release(root, candidate, service, health_url, status_url, timeout=30,
             raise RuntimeError("candidate binary, collector configuration, or data-directory preflight failed")
         if shutil.disk_usage(root).free < minimum_free_bytes:
             raise RuntimeError("filesystem free space is below the configured reserve")
+        handoff_started_at = datetime.now(timezone.utc)
+
+        def readiness_check():
+            if not handoff_required:
+                return True
+            return checkpoint_check(data_dir, handoff_started_at)
+
         try:
             _switch(current, candidate)
             result = runner(["systemctl", "restart", service], check=False, timeout=30)
             if result.returncode != 0:
                 raise RuntimeError("systemd restart returned failure")
-            if _wait_ready(health_url, status_url, timeout, health_check, status_check):
+            if _wait_ready(health_url, status_url, timeout, health_check, status_check, readiness_check):
                 return candidate
-            raise RuntimeError("candidate health check timed out")
+            raise RuntimeError("candidate readiness check timed out")
         except Exception as update_error:
             try:
                 _switch(current, previous)
                 rollback = runner(["systemctl", "restart", service], check=False, timeout=30)
-                if rollback.returncode != 0 or not _wait_ready(health_url, status_url, timeout, health_check, status_check):
+                if rollback.returncode != 0 or not _wait_ready(health_url, status_url, timeout, health_check, status_check, readiness_check):
                     raise RuntimeError("previous release did not pass rollback health check")
             except Exception as rollback_error:
                 raise RuntimeError(f"update failed ({update_error}); rollback requires attention ({rollback_error})") from update_error
@@ -271,7 +322,7 @@ def main():
     parser.add_argument("--status-url", required=True, help="HTTP loopback /api/v1/status endpoint")
     parser.add_argument("--config", required=True, help="external collector inventory for offline preflight")
     parser.add_argument("--data-dir", required=True, help="private persistent data directory for queue and scheduler state")
-    parser.add_argument("--timeout", type=float, default=30, help="candidate health-check budget in seconds")
+    parser.add_argument("--timeout", type=float, default=30, help="candidate readiness-check budget in seconds")
     parser.add_argument("--minimum-free-bytes", type=int, default=2 << 30, help="minimum free filesystem space required before activation")
     args = parser.parse_args()
     update_release(args.root, args.candidate, args.service, args.health_url, args.status_url, args.timeout, config_path=args.config, data_dir=args.data_dir, minimum_free_bytes=args.minimum_free_bytes)

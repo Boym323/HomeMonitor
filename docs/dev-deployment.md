@@ -114,7 +114,11 @@ is changed atomically and only the named service is restarted. A failed restart
 or unhealthy candidate restores the previous link, restarts that service, and
 checks both process health and a readable poller status with a certain metric
 queue; it returns failure even when rollback succeeds. This status probe does
-not prove that a new collector sample has arrived. If the
+not prove that a new collector sample has arrived. For a combined or poller
+restart, the helper also requires `scheduler-state.json` to contain a valid,
+private checkpoint saved after the update began; the candidate's healthy
+status then confirms that startup completed with that file available. An API
+only restart skips this handoff gate and leaves the poller running. If the
 previous release cannot be restarted and checked, it reports that recovery
 needs attention. A lock prevents overlapping helper invocations.
 
