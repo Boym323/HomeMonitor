@@ -60,3 +60,35 @@ func TestFileStateStoreRejectsCorruptAndInsecureCheckpoint(t *testing.T) {
 		t.Fatal("accepted group/world-readable checkpoint")
 	}
 }
+
+func TestFileStateStoreRejectsPathReplacementBeforeOpen(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "scheduler-state.json")
+	store, err := NewFileStateStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	if err := store.Save(Checkpoint{Version: 1, SavedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	external := filepath.Join(t.TempDir(), "external-checkpoint.json")
+	if err := os.WriteFile(external, []byte(`{"version":1,"saved_at":"2026-12-11T12:00:00Z","tasks":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	openAfterReplacement := func(name string) (*os.File, error) {
+		if err := os.Remove(name); err != nil {
+			return nil, err
+		}
+		if err := os.Symlink(external, name); err != nil {
+			return nil, err
+		}
+		return os.Open(name)
+	}
+	if _, err := store.load(openAfterReplacement); err == nil {
+		t.Fatal("accepted checkpoint path replaced with a symlink between inspection and open")
+	}
+}

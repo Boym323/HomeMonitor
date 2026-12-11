@@ -63,6 +63,10 @@ func NewFileStateStore(path string) (*FileStateStore, error) {
 }
 
 func (f *FileStateStore) Load() (Checkpoint, error) {
+	return f.load(os.Open)
+}
+
+func (f *FileStateStore) load(openFile func(string) (*os.File, error)) (Checkpoint, error) {
 	info, err := os.Lstat(f.Path)
 	if os.IsNotExist(err) {
 		return Checkpoint{Version: SchedulerStateSchemaVersion}, nil
@@ -70,14 +74,26 @@ func (f *FileStateStore) Load() (Checkpoint, error) {
 	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 || info.Size() > maxCheckpointBytes {
 		return Checkpoint{}, errors.New("scheduler checkpoint file is unsafe")
 	}
-	file, err := os.Open(f.Path)
+	file, err := openFile(f.Path)
 	if err != nil {
 		return Checkpoint{}, errors.New("scheduler checkpoint cannot be opened")
 	}
 	defer file.Close()
+	openedInfo, err := file.Stat()
+	if err != nil || !sameCheckpointSnapshot(info, openedInfo) {
+		return Checkpoint{}, errors.New("scheduler checkpoint changed while being opened")
+	}
+	currentInfo, err := os.Lstat(f.Path)
+	if err != nil || !sameCheckpointSnapshot(info, currentInfo) {
+		return Checkpoint{}, errors.New("scheduler checkpoint path changed while being opened")
+	}
 	data, err := io.ReadAll(io.LimitReader(file, maxCheckpointBytes+1))
 	if err != nil || len(data) > maxCheckpointBytes {
 		return Checkpoint{}, errors.New("scheduler checkpoint cannot be read")
+	}
+	afterInfo, err := file.Stat()
+	if err != nil || !sameCheckpointSnapshot(openedInfo, afterInfo) {
+		return Checkpoint{}, errors.New("scheduler checkpoint changed while being read")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
@@ -93,6 +109,12 @@ func (f *FileStateStore) Load() (Checkpoint, error) {
 		return Checkpoint{}, err
 	}
 	return checkpoint, nil
+}
+
+func sameCheckpointSnapshot(before, after os.FileInfo) bool {
+	return before != nil && after != nil && before.Mode().IsRegular() && after.Mode().IsRegular() &&
+		before.Mode().Perm()&0077 == 0 && after.Mode().Perm()&0077 == 0 && os.SameFile(before, after) &&
+		before.Size() == after.Size() && before.Mode() == after.Mode() && before.ModTime().Equal(after.ModTime())
 }
 
 func (f *FileStateStore) Save(checkpoint Checkpoint) error {
