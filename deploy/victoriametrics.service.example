@@ -7,7 +7,8 @@ Type=simple
 User=victoriametrics
 Group=victoriametrics
 EnvironmentFile=/etc/homemonitor/victoriametrics.env
-ExecStart=/usr/local/bin/victoria-metrics-prod $VM_ARGS
+# Match exact timestamp retries before aggregation and during later queries/merges.
+ExecStart=/usr/local/bin/victoria-metrics-prod -streamAggr.dedupInterval=1ms -dedup.minScrapeInterval=1ms $VM_ARGS
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=30s

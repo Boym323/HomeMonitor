@@ -17,10 +17,16 @@ the VictoriaMetrics Community adapter.
   failures are recorded as collector health separately from device health.
 - Counters are stored as observed cumulative values. A decrease is a reset;
   rates must not bridge it. Gauge rollups retain min, max, sum, and count.
-- Duplicate observations remain distinct at ingestion. Callers must avoid
-  retries that silently turn one observation into multiple samples. VictoriaMetrics
-  Community preserves repeated samples with the same timestamp as separate raw
-  values; min/max/sum/count rollups therefore count each accepted value.
+- Without ingestion deduplication, duplicate observations remain distinct:
+  VictoriaMetrics Community preserves repeated samples with the same timestamp
+  as separate raw values, and min/max/sum/count rollups count each accepted
+  value. The repository's VictoriaMetrics systemd example now enables both
+  `-streamAggr.dedupInterval=1ms` (before aggregation/storage) and
+  `-dedup.minScrapeInterval=1ms` (query and background-merge deduplication), so exact
+  same-series retry timestamps are intended to be idempotent at 1 ms resolution.
+  Distinct observations of one series in the same 1 ms bucket are also
+  coalesced; the configured collector intervals are much wider, but the
+  trade-off must remain documented.
 - Stream aggregation can reject late samples after a bucket closes. HomeMonitor
   retains the raw input and checks every expected rollup timestamp; a missing
   bucket makes the graph query fall back to raw samples. This avoids presenting
@@ -28,10 +34,15 @@ the VictoriaMetrics Community adapter.
 - For retained data, the API compares raw sample counts with aggregated
   `count_samples` for each output interval and falls back to raw queries when
   they differ. This detects late observations omitted from an existing rollup
-  window. It does not identify a replayed duplicate that both raw storage and
-  aggregation accepted; at-least-once delivery is not exactly-once ingestion.
-  The count comparison is unavailable after raw retention expires, so that
-  case remains an acceptance/design limit.
+  window and retry duplicates that appear in a rollup but are deduplicated in
+  raw query results. Stream-aggregation dedup state is not persisted across a
+  VictoriaMetrics restart, however, so a replay after restart may be accepted
+  again. The count comparison is unavailable after raw retention expires; that
+  case remains an acceptance/design limit, and at-least-once delivery is not an
+  exactly-once guarantee.
+- The deduplication order and interval semantics are documented in the
+  [VictoriaMetrics stream aggregation deduplication guide](https://docs.victoriametrics.com/stream-aggregation/#deduplication)
+  and [single-node deduplication guide](https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/#deduplication).
 - Counter decreases are resets. The Community `increase_prometheus` aggregation
   is expected to add the post-reset value and must be checked against raw
   cumulative samples before relying on long windows.
@@ -56,8 +67,10 @@ delta processing and are not represented as gauge averages.
 The storage-independent contract has unit tests for duplicate timestamps,
 missing buckets, and weighted rollups. A short DEV-disk benchmark on
 VictoriaMetrics Community 1.158.0 verified a counter reset delta and exact
-min/max/sum/count output. Isolated checks confirmed that duplicate raw values
-are counted separately and raw samples survive a restart during an open window,
-while the unfinished in-memory rollup does not. Long-term retention, automated
-restart testing, physical host writes, and production integrations remain
-separate acceptance items.
+min/max/sum/count output with default duplicate handling. Isolated checks
+confirmed that duplicate raw values are counted separately and raw samples
+survive a restart during an open window, while the unfinished in-memory rollup
+does not. The revised isolated acceptance script expects the example's 1 ms
+deduplication settings to suppress exact retry duplicates; that runtime check,
+restart interaction, long-term retention, physical host writes, and production
+integrations remain pending.

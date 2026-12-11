@@ -92,9 +92,11 @@ fixture test. Chrony uses an executable fixture; SNMP uses a synthetic loopback
 UDP agent. A sanitized Proxmox REST configuration example is provided, but no
 live Proxmox, Chrony, GPSD, or SNMP integration has been configured or
 verified. Metric batches use the bounded persistent at-least-once queue
-described in the README; an ambiguous VictoriaMetrics acknowledgement can
-still cause replay. Push collection and external alert delivery are outside
-this stage.
+described in the README; the VictoriaMetrics service example configures 1 ms
+ingestion/aggregation and query/merge deduplication for retry timestamps, but
+an ambiguous acknowledgement replay across VictoriaMetrics restart remains a
+runtime acceptance item. Push collection and external alert delivery are
+outside this stage.
 
 Alert transition tests can inject `alerts.NewWithNotificationSink` with a
 local in-memory recorder. Normal service startup uses `alerts.New` and does not

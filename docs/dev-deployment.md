@@ -182,6 +182,10 @@ python3 scripts/test-vm-stream-aggregation.py \
 
 Run this only against an isolated test instance; it writes synthetic series.
 The interval argument must match the instance's loaded aggregation config.
+The duplicate-replay case also requires the 1 ms deduplication flags from
+`deploy/victoriametrics.service.example`; it expects repeated raw timestamp
+pairs to be stored once and excluded from gauge sum/count rollups. This runtime
+check remains pending until it can run against an isolated instance.
 Use a shorter interval and wait only with a separate throwaway instance whose
 config is adjusted to that interval. This check does not alter a production
 instance or prove long-term resource sizing.

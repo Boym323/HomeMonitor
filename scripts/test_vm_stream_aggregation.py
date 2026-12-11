@@ -23,6 +23,11 @@ class ExportedPointsTest(unittest.TestCase):
             [(1234, 10.0), (1234, 10.0)],
         )
 
+    def test_victoria_metrics_service_template_deduplicates_replayed_samples(self):
+        template = (SCRIPT.parents[1] / "deploy" / "victoriametrics.service.example").read_text()
+        self.assertIn("-streamAggr.dedupInterval=1ms", template)
+        self.assertIn("-dedup.minScrapeInterval=1ms", template)
+
     def test_parser_rejects_mismatched_values_and_timestamps(self):
         response = b'{"metric":{"device":"synthetic"},"values":[10],"timestamps":[]}\n'
         with self.assertRaisesRegex(ValueError, "mismatched"):

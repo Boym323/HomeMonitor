@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify gauge rollups and counter resets on an isolated vmsingle instance."""
+"""Verify retry deduplication, gauge rollups, and counter resets on isolated vmsingle."""
 
 import argparse
 from datetime import datetime, timezone
@@ -171,8 +171,8 @@ def main() -> None:
     counter_replayed_at = base_timestamp + 1100
     samples = [
         (gauge, "gauge", 10, gauge_replayed_at),
-        # Simulate a queue retry after an ambiguous acknowledgement: same
-        # series, value, and original timestamp are sent again.
+        # Simulate a queue retry after an ambiguous acknowledgement. VM's
+        # configured pre-aggregation deduplication must make this idempotent.
         (gauge, "gauge", 10, gauge_replayed_at),
         (gauge, "gauge", 20, base_timestamp + 100),
         (gauge, "gauge", 5, base_timestamp + 200),
@@ -194,7 +194,7 @@ def main() -> None:
         "count": gauge + f":{args.interval}_count_samples",
         "counter_delta": counter + f":{args.interval}_increase_prometheus",
     }
-    expected = {"minimum": 5, "maximum": 20, "sum": 60, "count": 5, "counter_delta": 18}
+    expected = {"minimum": 5, "maximum": 20, "sum": 50, "count": 4, "counter_delta": 18}
     deadline = time.monotonic() + args.wait_seconds
     observed = {}
     while time.monotonic() < deadline:
@@ -211,12 +211,12 @@ def main() -> None:
     raw_gauge = exported_points(base, gauge, device)
     raw_counter = exported_points(base, counter, device)
     expected_gauge = sorted([
-        (base_timestamp, 10.0), (base_timestamp, 10.0),
+        (base_timestamp, 10.0),
         (base_timestamp + 100, 20.0), (base_timestamp + 200, 5.0), (base_timestamp + 300, 15.0),
     ])
     expected_counter = sorted([
         (base_timestamp + 1000, 100.0),
-        (counter_replayed_at, 110.0), (counter_replayed_at, 110.0),
+        (counter_replayed_at, 110.0),
         (base_timestamp + 1200, 5.0), (base_timestamp + 1300, 8.0),
     ])
     if sorted(raw_gauge) != expected_gauge or sorted(raw_counter) != expected_counter:

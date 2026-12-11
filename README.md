@@ -63,10 +63,16 @@ Set `HOMEMONITOR_DATA_DIR` to a protected directory outside the repository.
 The poller requires it for a durable metric queue capped at 64 MiB; batch files
 are mode 0600 and are removed only after VictoriaMetrics confirms a successful
 write. Delivery retries are at-least-once, so an interrupted request can be
-replayed; exactly-once behavior and stream-aggregation effects require runtime
-verification. Queue backlog, retries, age, saturation and delivery errors are
-exposed by `/api/v1/status`. Queue saturation rejects new batches and surfaces
-the storage error rather than synthesizing or silently dropping measurements.
+replayed. The VictoriaMetrics systemd example enables 1 ms pre-aggregation
+deduplication and query/background-merge deduplication to suppress retries
+with the same series and timestamp at that resolution. Verify this behavior
+against the target VM version with the isolated aggregation acceptance script
+before relying on it. Stream-aggregation state is in memory, so a replay after
+a VM restart can still affect a rollup; raw/count fallback only detects that while
+the corresponding raw samples remain retained. Queue backlog, retries, age,
+saturation and delivery errors are exposed by `/api/v1/status`. Queue
+saturation rejects new batches and surfaces the storage error rather than
+synthesizing or silently dropping measurements.
 
 Optional `alert_rules` apply bounded threshold checks to collected samples and
 expose active incidents through `/api/v1/status` and journal history through

@@ -79,11 +79,14 @@ oldest batch age, runtime retry/drop counters, the last successful delivery,
 and delivery/uncertain-state flags. The queue is bounded to 64 MiB; saturation
 returns a storage error to the collector status and does not fabricate samples.
 Retries are at-least-once: an interrupted import may have reached VictoriaMetrics
-before its response was lost, so rollup correctness after replay still requires
-the pending runtime acceptance tests. If queue acknowledgement or its directory
-sync is uncertain, the worker stops and status exposes `uncertain`; restart the
-poller to reconstruct the queue from disk before delivery resumes. A batch that
-was accepted before the uncertain acknowledgement can be replayed.
+before its response was lost. The repository's VictoriaMetrics service example
+enables 1 ms ingestion/aggregation deduplication and 1 ms query/merge
+deduplication for exact retry timestamps. Replay behavior, especially across a
+VictoriaMetrics restart, still requires the pending isolated runtime acceptance
+tests; this is not an exactly-once guarantee. If queue acknowledgement or its
+directory sync is uncertain, the worker stops and status exposes `uncertain`;
+restart the poller to reconstruct the queue from disk before delivery resumes.
+A batch that was accepted before the uncertain acknowledgement can be replayed.
 
 The default listen address is `127.0.0.1:8080`. `HOMEMONITOR_LISTEN_ADDR`
 rejects non-loopback addresses. `HOMEMONITOR_VICTORIA_URL` defaults to
