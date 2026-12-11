@@ -33,6 +33,17 @@ func TestCollectJSONMetricsAndState(t *testing.T) {
 	}
 }
 
+func TestNewDisablesImplicitEnvironmentProxy(t *testing.T) {
+	c, err := New(map[string]Source{"bath": {URL: "http://127.0.0.1:12345", Fields: []Field{{Name: "test_value", Unit: "count", Kind: series.Gauge, Path: "value"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport, ok := c.HTTP.Transport.(*http.Transport)
+	if !ok || transport.Proxy != nil {
+		t.Fatal("HTTP JSON transport must not inherit environment proxy settings")
+	}
+}
+
 func TestCollectHTTPSWithEnvironmentTokenAndArrayPath(t *testing.T) {
 	const token = "user@pam!hmtest=synthetic-secret"
 	t.Setenv("HOMEMONITOR_TEST_PVE_TOKEN", token)

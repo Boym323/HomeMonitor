@@ -49,7 +49,7 @@ func main() {
 	if dataDir != "" {
 		journal, err := alerts.NewFileJournal(filepath.Join(dataDir, "incidents.jsonl"))
 		if err != nil {
-			log.Fatal(err)
+			log.Fatal("incident journal unavailable")
 		}
 		incidentJournal = journal
 	}
@@ -164,12 +164,12 @@ func loadInventory(path string) (config.Inventory, error) {
 	if path != "" {
 		file, err := os.Open(path)
 		if err != nil {
-			return inventory, fmt.Errorf("open collector inventory: %w", err)
+			return inventory, fmt.Errorf("collector inventory unavailable")
 		}
 		defer file.Close()
 		inventory, err = config.Load(file)
 		if err != nil {
-			return inventory, err
+			return inventory, fmt.Errorf("collector inventory is invalid")
 		}
 	} else {
 		inventory = config.Inventory{Collectors: []config.Collector{{ID: "self-process", Module: "self", Target: "home-monitor", Interval: config.Duration(30 * time.Second), Timeout: config.Duration(5 * time.Second)}}}
@@ -184,7 +184,7 @@ func loadInventory(path string) (config.Inventory, error) {
 		inventory.Collectors = append(inventory.Collectors, config.Collector{ID: "self-process", Module: "self", Target: "home-monitor", Interval: config.Duration(30 * time.Second), Timeout: config.Duration(5 * time.Second)})
 	}
 	if err := inventory.Validate(); err != nil {
-		return inventory, err
+		return inventory, fmt.Errorf("collector inventory is invalid")
 	}
 	return inventory, nil
 }

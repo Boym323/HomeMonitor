@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -14,6 +15,18 @@ func TestLoadInventoryDefaultsToSelfCollector(t *testing.T) {
 	}
 	if len(inventory.Collectors) != 1 || inventory.Collectors[0].Module != "self" || time.Duration(inventory.Collectors[0].Interval) != 30*time.Second {
 		t.Fatalf("unexpected default inventory: %+v", inventory)
+	}
+}
+
+func TestLoadInventoryErrorsDoNotLeakConfiguredValues(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "inventory.yaml")
+	data := []byte("collectors:\n  - id: test\n    module: self\n    target: test\n    interval: synthetic-secret-marker\n    timeout: 1s\n")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := loadInventory(path)
+	if err == nil || strings.Contains(err.Error(), "synthetic-secret-marker") {
+		t.Fatalf("configuration value leaked through startup error: %v", err)
 	}
 }
 

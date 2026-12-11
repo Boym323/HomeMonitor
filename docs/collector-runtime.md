@@ -34,6 +34,11 @@ been configured or tested. GPSD uses a fixed TCP endpoint and bounded JSON-line
 reads; it exports fix mode, used satellite count, and HDOP only. It does not
 collect position coordinates. The loopback configuration in the example is a
 placeholder and has not been tested against a live GPSD service.
+HTTP JSON uses a dedicated transport with environment proxy lookup disabled,
+one connection per origin, bounded connect/TLS/request timeouts, and redirects
+rejected. Configured URLs therefore connect directly; any required proxy must
+be designed as an explicit module option with its own trust boundary. Startup
+errors for inventory and journal initialization omit configured values.
 
 GPSD sample contract:
 
