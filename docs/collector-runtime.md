@@ -78,14 +78,23 @@ and output at 4 KiB. The configured service account must already have socket
 access. No Chrony package, group membership, or live daemon configuration is
 installed or changed by this repository. See the [Chrony command reference](https://chrony-project.org/doc/latest/chronyc.html).
 
-Scheduler statuses are in memory and reset on process restart. The generic
+Scheduler status is held in memory while running. On a controlled handoff,
+`Quiesce` requires a persistent state store, stops new dispatches, waits for
+active collectors, and returns success only after the next-run schedule,
+backoff, and status checkpoint has been durably saved. A failed checkpoint
+returns an error and leaves dispatch paused; callers must not treat it as a
+successful handoff. Restart restores status and schedule only for tasks whose
+configuration fingerprints still match. An unplanned process or host failure
+can therefore lose status newer than the last checkpoint. The generic
 HTTP/JSON module is fixture-tested, including the TLS token path and array
 lookup. HTML has a synthetic HTTPS fixture test. GPSD has a synthetic TCP JSON
 fixture test. Chrony uses an executable fixture; SNMP uses a synthetic loopback
 UDP agent. A sanitized Proxmox REST configuration example is provided, but no
 live Proxmox, Chrony, GPSD, or SNMP integration has been configured or
-verified. Push collection, durable queues, and external alert delivery are
-outside this stage.
+verified. Metric batches use the bounded persistent at-least-once queue
+described in the README; an ambiguous VictoriaMetrics acknowledgement can
+still cause replay. Push collection and external alert delivery are outside
+this stage.
 
 Alert transition tests can inject `alerts.NewWithNotificationSink` with a
 local in-memory recorder. Normal service startup uses `alerts.New` and does not

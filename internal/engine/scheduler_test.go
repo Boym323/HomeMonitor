@@ -68,6 +68,13 @@ type testSink struct{ calls atomic.Int32 }
 
 func (s *testSink) Write(context.Context, []series.Sample) error { s.calls.Add(1); return nil }
 
+type failingStateStore struct{}
+
+func (failingStateStore) Load() (Checkpoint, error) {
+	return Checkpoint{Version: SchedulerStateSchemaVersion}, nil
+}
+func (failingStateStore) Save(Checkpoint) error { return errors.New("synthetic checkpoint failure") }
+
 type errorSink struct{}
 
 func (errorSink) Write(context.Context, []series.Sample) error {
@@ -767,6 +774,63 @@ func TestSchedulerQuiesceWaitsForCollectorsAndWritesCheckpoint(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if got := collector.calls.Load(); got != 1 {
 		t.Fatalf("quiesced scheduler started new work: calls=%d", got)
+	}
+}
+
+func TestSchedulerQuiesceRequiresPersistentStateStore(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)}
+	s := &Scheduler{
+		Tasks:   []Task{{ID: "checkpoint", Target: "synthetic", Interval: time.Second, Timeout: time.Second, Collector: &testCollector{}}},
+		Sink:    &testSink{},
+		Workers: 1,
+		Clock:   clock,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("scheduler did not stop")
+		}
+	}()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
+	if err := s.Quiesce(context.Background()); err == nil {
+		t.Fatal("quiesce reported success without a persistent state store")
+	}
+}
+
+func TestSchedulerRemainsQuiescedAfterCheckpointWriteFailure(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)}
+	collector := &testCollector{}
+	s := &Scheduler{
+		Tasks:      []Task{{ID: "checkpoint", Target: "synthetic", Interval: time.Second, Timeout: time.Second, Collector: collector}},
+		Sink:       &testSink{},
+		Workers:    1,
+		Clock:      clock,
+		StateStore: failingStateStore{},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("scheduler did not stop")
+		}
+	}()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
+	if err := s.Quiesce(context.Background()); err == nil {
+		t.Fatal("quiesce ignored checkpoint write failure")
+	}
+	clock.Advance(2 * time.Second)
+	time.Sleep(20 * time.Millisecond)
+	if got := collector.calls.Load(); got != 0 {
+		t.Fatalf("scheduler dispatched work after failed handoff checkpoint: calls=%d", got)
 	}
 }
 

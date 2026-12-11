@@ -172,6 +172,9 @@ func (s *Scheduler) MaxTaskInterval() time.Duration {
 // Quiesce stops assigning work, waits for current collectors to finish, and
 // durably checkpoints the next planned runs. It is intended for service handoff.
 func (s *Scheduler) Quiesce(ctx context.Context) error {
+	if s.StateStore == nil {
+		return errors.New("scheduler handoff requires a persistent state store")
+	}
 	s.runMu.Lock()
 	ch, done := s.quiesce, s.runDone
 	s.runMu.Unlock()
