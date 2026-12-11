@@ -26,6 +26,18 @@ class BackupTest(unittest.TestCase):
                     backup_dev.create(data, config, output, vm)
             self.assertFalse(output.exists())
 
+    def test_create_rejects_manifest_the_restore_limit_would_reject(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data, config, vm = root / "data", root / "config", root / "vm"
+            data.mkdir(); config.mkdir(); vm.mkdir()
+            (data / "synthetic.txt").write_text("synthetic\n")
+            output = root / "oversized-manifest.tar.gz"
+            with mock.patch.object(backup_dev, "MAX_MANIFEST_BYTES", 64, create=True):
+                with self.assertRaisesRegex(ValueError, "manifest"):
+                    backup_dev.create(data, config, output, vm)
+            self.assertFalse(output.exists())
+
     def test_round_trip_and_private_archive(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

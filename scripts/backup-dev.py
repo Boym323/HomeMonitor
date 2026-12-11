@@ -13,6 +13,7 @@ import tempfile
 MAX_ARCHIVE_BYTES = 1 * 1024**3
 MIN_FREE_BYTES = 2 * 1024**3
 MAX_MEMBERS = 100_000
+MAX_MANIFEST_BYTES = 16 * 1024**2
 
 if sys.version_info < (3, 12):
     raise SystemExit("backup tooling requires Python 3.12 or newer")
@@ -72,6 +73,8 @@ def create(data: Path, config: Path, output: Path, victoria_data: Path | None = 
                         digest = sha256_file(path)
                         manifest.append({"path": f"{root_name}/{path.relative_to(root).as_posix()}", "size": path.stat().st_size, "sha256": digest})
             payload = json.dumps({"version": 1, "files": manifest}, sort_keys=True).encode()
+            if len(payload) > MAX_MANIFEST_BYTES:
+                raise ValueError("backup manifest size limit exceeded")
             info = tarfile.TarInfo("manifest.json")
             info.size = len(payload); info.mode = 0o600
             import io
@@ -136,7 +139,7 @@ def restore(archive_path: Path, destination: Path) -> None:
                 if len(path.parts) == 1 and path.parts[0] != "manifest.json":
                     roots[path.parts[0]] = member.isdir()
                 if member.name == "manifest.json":
-                    if not member.isfile() or member.size > 16 * 1024 * 1024:
+                    if not member.isfile() or member.size > MAX_MANIFEST_BYTES:
                         raise ValueError("invalid or oversized backup manifest")
                     stream = source.extractfile(member)
                     if stream is None:
