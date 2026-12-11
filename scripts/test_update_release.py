@@ -101,6 +101,25 @@ class UpdateReleaseTest(unittest.TestCase):
         self.assertEqual((self.root / "current").resolve(), self.previous)
         self.assertEqual(self.runner.call_count, 2)
 
+    def test_rollback_requires_collection_after_rollback_restart(self):
+        self.health.side_effect = lambda _url: True
+        self.status_check.side_effect = lambda _url: True
+        observations = []
+
+        def collection_check(_url, not_before):
+            release = (self.root / "current").resolve()
+            observations.append((release, not_before))
+            return release == self.previous
+
+        self.collection_check.side_effect = collection_check
+        with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
+            self.update("homemonitor-poller.service")
+        candidate_checks = [at for release, at in observations if release == self.candidate]
+        rollback_checks = [at for release, at in observations if release == self.previous]
+        self.assertTrue(candidate_checks, "candidate readiness was not checked")
+        self.assertTrue(rollback_checks, "rollback readiness was not checked")
+        self.assertGreater(rollback_checks[0], candidate_checks[0])
+
     def test_stale_scheduler_checkpoint_rolls_back_poller_update(self):
         self.health.side_effect = lambda _url: True
         self.status_check.side_effect = lambda _url: True

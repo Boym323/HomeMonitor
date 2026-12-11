@@ -444,24 +444,31 @@ def update_release(
             raise RuntimeError("filesystem free space is below the configured reserve")
         handoff_started_at = datetime.now(timezone.utc)
 
-        def readiness_check():
+        def readiness_check(not_before):
             if not handoff_required:
                 return True
-            return checkpoint_check(data_dir, handoff_started_at) and collection_check(status_url, handoff_started_at)
+            return checkpoint_check(data_dir, not_before) and collection_check(status_url, not_before)
 
         try:
             _switch(current, candidate)
             result = runner([SYSTEMCTL_PATH, "restart", service], check=False, timeout=30)
             if result.returncode != 0:
                 raise RuntimeError("systemd restart returned failure")
-            if _wait_ready(health_url, status_url, timeout, health_check, status_check, readiness_check):
+            if _wait_ready(
+                health_url, status_url, timeout, health_check, status_check,
+                lambda: readiness_check(handoff_started_at),
+            ):
                 return candidate
             raise RuntimeError("candidate readiness check timed out")
         except Exception as update_error:
             try:
                 _switch(current, previous)
+                rollback_started_at = datetime.now(timezone.utc)
                 rollback = runner([SYSTEMCTL_PATH, "restart", service], check=False, timeout=30)
-                if rollback.returncode != 0 or not _wait_ready(health_url, status_url, timeout, health_check, status_check, readiness_check):
+                if rollback.returncode != 0 or not _wait_ready(
+                    health_url, status_url, timeout, health_check, status_check,
+                    lambda: readiness_check(rollback_started_at),
+                ):
                     raise RuntimeError("previous release did not pass rollback health check")
             except Exception as rollback_error:
                 raise RuntimeError(f"update failed ({update_error}); rollback requires attention ({rollback_error})") from update_error
