@@ -112,7 +112,12 @@ symlink, one of the HomeMonitor service units (`homemonitor.service`,
 health/status URLs using numeric loopback addresses (`127.0.0.1` or `::1`).
 The helper bypasses proxy environment variables for these probes and rejects
 hostnames, avoiding proxy forwarding and DNS rebinding between validation and
-connection. VictoriaMetrics must be upgraded separately. It changes
+connection. The install root, release store, and all release contents must be
+owned by the identity running the helper and must not be writable by group or
+others; the candidate binary is executed during offline configuration
+preflight. Copy reviewed release artifacts into the protected store with the
+correct ownership before running the helper. VictoriaMetrics must be upgraded
+separately. It changes
 the symlink only after the candidate binary successfully runs
 `validate-config` against the supplied external inventory and at least 2 GiB
 remain free on the filesystem. Configuration preflight constructs collectors

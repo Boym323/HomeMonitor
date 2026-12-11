@@ -28,6 +28,27 @@ HOME_MONITOR_SERVICES = frozenset({
 MAX_SCHEDULER_CHECKPOINT_BYTES = 256 << 10
 
 
+def _secure_directory(path):
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and (info.st_mode & 0o022) == 0
+
+
+def _secure_regular_file(path):
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == os.geteuid()
+        and (info.st_mode & 0o022) == 0
+        and (info.st_mode & 0o6000) == 0
+    )
+
+
 def _sha256(path):
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -39,11 +60,15 @@ def _sha256(path):
 def _valid_release(path):
     binary = path / "homemonitor"
     web = path / "web"
-    if not (path.is_dir() and not path.is_symlink() and binary.is_file() and not binary.is_symlink()
-            and os.access(binary, os.X_OK) and web.is_dir() and not web.is_symlink()):
+    if not (
+        _secure_directory(path)
+        and _secure_regular_file(binary)
+        and os.access(binary, os.X_OK)
+        and _secure_directory(web)
+    ):
         return False
     manifest_path = path / "SHA256SUMS.json"
-    if not manifest_path.is_file() or manifest_path.is_symlink() or manifest_path.stat().st_size > 1024 * 1024:
+    if not _secure_regular_file(manifest_path) or manifest_path.stat().st_size > 1024 * 1024:
         return False
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -52,11 +77,11 @@ def _valid_release(path):
         actual = set()
         for directory, dirnames, filenames in os.walk(path, followlinks=False):
             parent = Path(directory)
-            if any((parent / name).is_symlink() for name in dirnames):
+            if any(not _secure_directory(parent / name) for name in dirnames):
                 return False
             for name in filenames:
                 file_path = parent / name
-                if file_path.is_symlink() or not stat.S_ISREG(file_path.stat().st_mode):
+                if not _secure_regular_file(file_path):
                     return False
                 relative = file_path.relative_to(path).as_posix()
                 if relative != "SHA256SUMS.json":
@@ -212,8 +237,10 @@ def _validated_paths(root, candidate):
     root = Path(root).absolute()
     releases = root / "releases"
     current = root / "current"
-    if not releases.is_dir() or releases.is_symlink():
-        raise ValueError("release store must be a real releases directory")
+    if not _secure_directory(root):
+        raise ValueError("installation root must be an owned real directory without group/world write access")
+    if not _secure_directory(releases):
+        raise ValueError("release store must be an owned real directory without group/world write access")
     candidate = Path(candidate).absolute()
     if candidate.parent != releases or not _valid_release(candidate):
         raise ValueError("candidate must be a real direct child of the release store")

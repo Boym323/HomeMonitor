@@ -263,6 +263,30 @@ class UpdateReleaseTest(unittest.TestCase):
         self.assertEqual((self.root / "current").resolve(), self.previous)
         self.runner.assert_not_called()
 
+    def test_group_writable_release_binary_is_rejected_before_preflight(self):
+        (self.candidate / "homemonitor").chmod(0o775)
+        with self.assertRaisesRegex(ValueError, "candidate"):
+            self.update()
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.candidate_check.assert_not_called()
+        self.runner.assert_not_called()
+
+    def test_group_writable_release_store_is_rejected_before_preflight(self):
+        self.releases.chmod(0o775)
+        with self.assertRaisesRegex(ValueError, "release store"):
+            self.update()
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.candidate_check.assert_not_called()
+        self.runner.assert_not_called()
+
+    def test_world_writable_install_root_is_rejected_before_preflight(self):
+        self.root.chmod(0o777)
+        with self.assertRaisesRegex(ValueError, "installation root"):
+            self.update()
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.candidate_check.assert_not_called()
+        self.runner.assert_not_called()
+
     def test_insecure_data_directory_is_rejected_before_restart(self):
         self.data_dir.chmod(0o755)
         with self.assertRaisesRegex(RuntimeError, "not private"):
