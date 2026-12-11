@@ -51,6 +51,12 @@ class BenchmarkHelpersTest(unittest.TestCase):
             1_797_120_000,  # 2026-12-13 00:00:00 UTC
         )
 
+    def test_daily_window_probe_requires_exact_hourly_and_daily_sample_counts(self):
+        self.assertEqual(benchmark.validate_daily_rollup_counts([60.0], [1440.0]), (60.0, 1440.0))
+        for hourly, daily in (([59.0], [1440.0]), ([60.0], [1439.0]), ([60.0, 60.0], [1440.0]), ([60.0], [])):
+            with self.subTest(hourly=hourly, daily=daily), self.assertRaisesRegex(ValueError, "exactly the expected"):
+                benchmark.validate_daily_rollup_counts(hourly, daily)
+
     def test_benchmark_data_path_must_match_process_storage_path(self):
         configured = benchmark.configured_storage_dir(["victoria-metrics", "-storageDataPath=/var/lib/vm-bench"])
         self.assertEqual(configured, Path("/var/lib/vm-bench"))

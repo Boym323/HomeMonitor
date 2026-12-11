@@ -93,6 +93,17 @@ def next_full_utc_day_boundary(first_sample_utc: int) -> int:
     return next_utc_day_boundary(first_sample_utc) + 86400
 
 
+def validate_daily_rollup_counts(hourly: list[float], daily: list[float]) -> tuple[float, float]:
+    expected_hourly = 3600 / SAMPLE_PERIOD_SECONDS
+    expected_daily = 86400 / SAMPLE_PERIOD_SECONDS
+    if hourly != [expected_hourly] or daily != [expected_daily]:
+        raise ValueError(
+            "daily-window count rollups did not contain exactly the expected full-window counts: "
+            f"1h={hourly} (expected [{expected_hourly}]), 24h={daily} (expected [{expected_daily}])"
+        )
+    return hourly[0], daily[0]
+
+
 def stream_aggregation_output_samples(exposition: str) -> dict[str, float]:
     samples = {}
     for line in exposition.splitlines():
@@ -511,8 +522,7 @@ def run_daily_window_probe(base: str, pid: int, data_dir: Path) -> dict[str, obj
         if gauge_1h and gauge_24h:
             break
         time.sleep(2)
-    if not gauge_1h or not gauge_24h:
-        raise ValueError(f"UTC boundary closed without both gauge count rollups: 1h={gauge_1h}, 24h={gauge_24h}")
+    validate_daily_rollup_counts(gauge_1h, gauge_24h)
 
     process_after = process_sample(pid)
     memory_max_after, memory_after, memory_peak_after = query_cgroup(pid)
