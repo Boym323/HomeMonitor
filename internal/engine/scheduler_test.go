@@ -632,7 +632,7 @@ func (c *gateCollector) Collect(context.Context, string) ([]series.Sample, error
 	for maximum := c.maxActive.Load(); active > maximum && !c.maxActive.CompareAndSwap(maximum, active); maximum = c.maxActive.Load() {
 	}
 	if c.started != nil {
-		c.started <- call
+		c.started <- int(call)
 	}
 	if call == 1 && c.release != nil {
 		<-c.release // deliberately ignores cancellation until the test releases it

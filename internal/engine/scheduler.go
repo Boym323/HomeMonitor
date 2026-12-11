@@ -383,7 +383,6 @@ func (s *Scheduler) Run(ctx context.Context) error {
 							old.retired = true
 							newStates[t.ID] = old
 							states[t.ID] = old
-							old.task = old.task
 							pending[t.ID] = ns
 							continue
 						}
