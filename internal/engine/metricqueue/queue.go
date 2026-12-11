@@ -74,6 +74,7 @@ type Queue struct {
 	uncertain    bool
 	running      bool
 	notify       chan struct{}
+	syncDir      func(string) error
 }
 
 // Open creates or opens a private queue directory. maxBytes bounds queued data;
@@ -110,7 +111,7 @@ func Open(dir string, maxBytes int64, downstream Writer) (*Queue, error) {
 		_ = lockFile.Close()
 		return nil, errors.New("metric queue is already owned by another process")
 	}
-	q := &Queue{dir: dir, capacity: maxBytes, downstream: downstream, lockFile: lockFile, notify: make(chan struct{}, 1), nextSequence: 1}
+	q := &Queue{dir: dir, capacity: maxBytes, downstream: downstream, lockFile: lockFile, notify: make(chan struct{}, 1), nextSequence: 1, syncDir: syncDirectory}
 	if err := q.load(); err != nil {
 		_ = q.Close()
 		return nil, err
@@ -237,7 +238,7 @@ func (q *Queue) Write(ctx context.Context, samples []series.Sample) error {
 	}
 	q.entries = append(q.entries, entry{name: name, size: int64(len(data)), enqueuedAt: enqueuedAt})
 	q.pendingBytes += int64(len(data))
-	if err := syncDirectory(q.dir); err != nil {
+	if err := q.syncDir(q.dir); err != nil {
 		q.uncertain = true
 		select {
 		case q.notify <- struct{}{}:
@@ -343,7 +344,7 @@ func (q *Queue) ack(item entry) error {
 		q.lastError = true
 		return errors.New("metric queue acknowledgement is uncertain")
 	}
-	if err := syncDirectory(q.dir); err != nil {
+	if err := q.syncDir(q.dir); err != nil {
 		q.uncertain = true
 		q.lastError = true
 		return errors.New("metric queue acknowledgement durability is uncertain")

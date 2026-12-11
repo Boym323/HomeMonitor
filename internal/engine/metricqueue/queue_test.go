@@ -121,6 +121,38 @@ func TestQueueRetainsBatchUntilDownstreamSucceeds(t *testing.T) {
 	}
 }
 
+func TestQueueUncertainAcknowledgementIsVisibleAndStopsDelivery(t *testing.T) {
+	writer := &recordingWriter{}
+	q, err := Open(filepath.Join(t.TempDir(), "metrics"), 1<<20, writer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if err := q.Write(context.Background(), fixtureBatch()); err != nil {
+		t.Fatal(err)
+	}
+	q.syncDir = func(string) error { return errors.New("synthetic directory sync failure") }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- q.Run(ctx) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("uncertain acknowledgement did not stop the queue worker")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queue worker did not report the uncertain acknowledgement")
+	}
+	status := q.Status()
+	if !status.Uncertain || !status.LastDeliveryError || status.PendingBatches != 1 {
+		t.Fatalf("uncertain acknowledgement was not visible: %+v", status)
+	}
+	if _, _, _, err := q.peek(); !errors.Is(err, ErrUncertain) {
+		t.Fatalf("queue permitted delivery after uncertain acknowledgement: %v", err)
+	}
+}
+
 func TestQueueDoesNotSilentlyDiscardCorruptBatch(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "metrics")
 	if err := os.Mkdir(dir, 0700); err != nil {
