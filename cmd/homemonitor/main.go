@@ -610,7 +610,7 @@ func configFileVersion(path string) ([32]byte, error) {
 	}
 	defer file.Close()
 	info, err := file.Stat()
-	if err != nil || !os.SameFile(pathInfo, info) {
+	if err != nil || !sameFileSnapshot(pathInfo, info) {
 		if err == nil {
 			err = errors.New("inventory changed while being inspected")
 		}
@@ -618,6 +618,13 @@ func configFileVersion(path string) ([32]byte, error) {
 	}
 	data, err := io.ReadAll(io.LimitReader(file, (1<<20)+1))
 	if err != nil {
+		return [32]byte{}, err
+	}
+	afterInfo, err := file.Stat()
+	if err != nil || !sameFileSnapshot(info, afterInfo) {
+		if err == nil {
+			err = errors.New("inventory changed while being inspected")
+		}
 		return [32]byte{}, err
 	}
 	metadata = append(metadata, []byte(fmt.Sprintf("%d:%d:", info.Size(), info.ModTime().UnixNano()))...)
@@ -690,12 +697,16 @@ func loadInventory(path string) (config.Inventory, error) {
 		}
 		defer file.Close()
 		openedInfo, err := file.Stat()
-		if err != nil || !samePrivateInventoryFile(info, openedInfo) {
+		if err != nil || !samePrivateInventoryFile(info, openedInfo) || !sameFileSnapshot(info, openedInfo) {
 			return inventory, fmt.Errorf("collector inventory unavailable")
 		}
 		inventory, err = config.Load(file)
 		if err != nil {
 			return inventory, fmt.Errorf("collector inventory is invalid")
+		}
+		afterInfo, err := file.Stat()
+		if err != nil || !samePrivateInventoryFile(openedInfo, afterInfo) || !sameFileSnapshot(openedInfo, afterInfo) {
+			return inventory, fmt.Errorf("collector inventory changed while being read")
 		}
 	} else {
 		inventory = config.Inventory{Collectors: []config.Collector{{ID: "self-process", Module: "self", Target: "home-monitor", Interval: config.Duration(30 * time.Second), Timeout: config.Duration(5 * time.Second)}}}
@@ -721,4 +732,8 @@ func privateRegularInventory(info os.FileInfo) bool {
 
 func samePrivateInventoryFile(pathInfo, openedInfo os.FileInfo) bool {
 	return privateRegularInventory(pathInfo) && privateRegularInventory(openedInfo) && os.SameFile(pathInfo, openedInfo)
+}
+
+func sameFileSnapshot(before, after os.FileInfo) bool {
+	return before != nil && after != nil && os.SameFile(before, after) && before.Size() == after.Size() && before.Mode() == after.Mode() && before.ModTime().Equal(after.ModTime())
 }

@@ -362,6 +362,27 @@ func TestConfigFileVersionDetectsPermissionChangeWithSameContentAndMtime(t *test
 	}
 }
 
+func TestSameFileSnapshotDetectsChangedSize(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "inventory.yaml")
+	if err := os.WriteFile(path, []byte("first inventory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("second inventory with a changed size"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sameFileSnapshot(before, after) {
+		t.Fatal("accepted inventory metadata that changed while being read")
+	}
+}
+
 func TestProcessModeDefaultsToCombinedAndRejectsUnknownModes(t *testing.T) {
 	for input, want := range map[string]string{"": "all", "all": "all", "api": "api", "poller": "poller"} {
 		got, err := processMode(input)
