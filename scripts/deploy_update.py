@@ -150,7 +150,7 @@ def _preflight(binary, config_path, data_dir):
 
 def _private_data_directory(path):
     if not path:
-        return True
+        return False
     directory = Path(path)
     try:
         info = directory.lstat()
@@ -206,6 +206,8 @@ def update_release(root, candidate, service, health_url, status_url, timeout=30,
     if not _loopback_http_url(status_url):
         raise ValueError("status endpoint must use HTTP on loopback")
     root, _, current, previous, candidate = _validated_paths(root, candidate)
+    if not config_path or not data_dir:
+        raise ValueError("config and data directory are required for update preflight")
     runner = runner or subprocess.run
     health_check = health_check or _health
     status_check = status_check or _runtime_status
@@ -259,8 +261,8 @@ def main():
     parser.add_argument("--service", required=True, help="systemd service unit to restart")
     parser.add_argument("--health-url", required=True, help="HTTP loopback /healthz endpoint")
     parser.add_argument("--status-url", required=True, help="HTTP loopback /api/v1/status endpoint")
-    parser.add_argument("--config", default=os.environ.get("HOMEMONITOR_CONFIG", ""), help="external collector inventory for offline preflight")
-    parser.add_argument("--data-dir", default=os.environ.get("HOMEMONITOR_DATA_DIR", ""), help="persistent data directory required when alert rules are configured")
+    parser.add_argument("--config", required=True, help="external collector inventory for offline preflight")
+    parser.add_argument("--data-dir", required=True, help="private persistent data directory for queue and scheduler state")
     parser.add_argument("--timeout", type=float, default=30, help="candidate health-check budget in seconds")
     parser.add_argument("--minimum-free-bytes", type=int, default=2 << 30, help="minimum free filesystem space required before activation")
     args = parser.parse_args()

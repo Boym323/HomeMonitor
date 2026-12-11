@@ -67,6 +67,21 @@ class UpdateReleaseTest(unittest.TestCase):
         ])
         self.status_check.assert_called_with("http://127.0.0.1:8080/api/v1/status")
 
+    def test_requires_explicit_active_config_and_data_directory(self):
+        for config_path, data_dir in (("", str(self.data_dir)), ("synthetic-config.yaml", "")):
+            with self.subTest(config_path=config_path, data_dir=data_dir):
+                with self.assertRaisesRegex(ValueError, "config and data directory are required"):
+                    update_release(
+                        self.root, self.candidate, "homemonitor.service",
+                        "http://127.0.0.1:8080/healthz", "http://127.0.0.1:8080/api/v1/status",
+                        config_path=config_path, data_dir=data_dir,
+                        runner=self.runner, health_check=self.health, status_check=self.status_check,
+                        candidate_check=self.candidate_check,
+                    )
+                self.assertEqual((self.root / "current").resolve(), self.previous)
+                self.runner.assert_not_called()
+                self.candidate_check.assert_not_called()
+
     def test_unhealthy_candidate_restores_previous_release(self):
         self.health.side_effect = lambda _url: (self.root / "current").resolve() == self.previous
         self.status_check.side_effect = lambda _url: (self.root / "current").resolve() == self.previous

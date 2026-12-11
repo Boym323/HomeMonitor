@@ -81,7 +81,11 @@ sudo python3 scripts/deploy_update.py \
   --status-url http://127.0.0.1:8080/api/v1/status
 ```
 
-The helper only accepts an existing direct child of `releases/` containing an
+The helper requires explicit `--config` and `--data-dir` paths so its offline
+preflight checks the actual external inventory and persistent queue/checkpoint
+directory instead of an empty default. Both are required even when updating
+only the API service, because the poller continues to use that shared state.
+It only accepts an existing direct child of `releases/` containing an
 executable `homemonitor`, a `web/` directory, a valid `COMPATIBILITY.json`,
 and a valid `SHA256SUMS.json`
 whose file set and digests match the complete release, a valid previous `current`
