@@ -128,48 +128,9 @@ func runAll() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	registry := &engine.Registry{}
-	if err := registry.Register("self", self.New()); err != nil {
-		log.Fatal(err)
-	}
-	httpCollector, err := httpjson.FromInventory(inventory.Collectors)
+	tasks, err := buildInitialTasks(inventory)
 	if err != nil {
 		log.Fatal(err)
-	}
-	if err := registry.Register("http_json", httpCollector); err != nil {
-		log.Fatal(err)
-	}
-	if err := registry.Register("http_html", httpCollector); err != nil {
-		log.Fatal(err)
-	}
-	gpsdCollector, err := gpsd.FromInventory(inventory.Collectors)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if err := registry.Register("gpsd", gpsdCollector); err != nil {
-		log.Fatal(err)
-	}
-	snmpCollector, err := snmp.FromInventory(inventory.Collectors)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if err := registry.Register("snmp_v2c", snmpCollector); err != nil {
-		log.Fatal(err)
-	}
-	chronyCollector, err := chrony.FromInventory(inventory.Collectors)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if err := registry.Register("chrony", chronyCollector); err != nil {
-		log.Fatal(err)
-	}
-	tasks := make([]engine.Task, 0, len(inventory.Collectors))
-	for _, definition := range inventory.Collectors {
-		collector, ok := registry.Lookup(definition.Module)
-		if !ok {
-			log.Fatal(fmt.Errorf("collector module %q is unavailable", definition.Module))
-		}
-		tasks = append(tasks, engine.Task{ID: definition.ID, Target: definition.Target, Interval: time.Duration(definition.Interval), Timeout: time.Duration(definition.Timeout), Collector: collector})
 	}
 	metricQueue, err := metricqueue.Open(filepath.Join(dataDir, "metric-queue"), 64<<20, victoria.Client{BaseURL: vmURL})
 	if err != nil {
@@ -413,7 +374,7 @@ func newPoller(vmURL string) (*engine.Scheduler, *alerts.Processor, *metricqueue
 	if err != nil {
 		return nil, nil, nil, [32]byte{}, err
 	}
-	tasks, err := buildTasks(inventory)
+	tasks, err := buildInitialTasks(inventory)
 	if err != nil {
 		return nil, nil, nil, [32]byte{}, err
 	}
@@ -524,6 +485,12 @@ func buildTasks(inventory config.Inventory) ([]engine.Task, error) {
 		tasks = append(tasks, engine.Task{ID: definition.ID, Target: definition.Target, Interval: time.Duration(definition.Interval), Timeout: time.Duration(definition.Timeout), Collector: collector, ConfigFingerprint: fmt.Sprintf("%x", fingerprint)})
 	}
 	return tasks, nil
+}
+
+// buildInitialTasks shares the reload builder so unchanged collectors retain
+// the same fingerprint and scheduler deadlines across the first reload.
+func buildInitialTasks(inventory config.Inventory) ([]engine.Task, error) {
+	return buildTasks(inventory)
 }
 
 func reloadPollerConfig(ctx context.Context, path string, scheduler *engine.Scheduler, processor *alerts.Processor) error {

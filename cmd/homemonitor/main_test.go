@@ -306,6 +306,24 @@ func TestBuildTasksFingerprintsEffectiveCollectorConfiguration(t *testing.T) {
 	}
 }
 
+func TestInitialAndReloadTasksKeepUnchangedFingerprint(t *testing.T) {
+	inventory := config.Inventory{Collectors: []config.Collector{{
+		ID: "self", Module: "self", Target: "monitor",
+		Interval: config.Duration(30 * time.Second), Timeout: config.Duration(5 * time.Second),
+	}}}
+	initial, err := buildInitialTasks(inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := buildTasks(inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(initial) != 1 || len(reloaded) != 1 || initial[0].ConfigFingerprint == "" || initial[0].ConfigFingerprint != reloaded[0].ConfigFingerprint {
+		t.Fatalf("unchanged startup task would be replaced on reload: initial=%+v reloaded=%+v", initial, reloaded)
+	}
+}
+
 func TestWatchConfigRetriesWhenFailedFileChangesAndStopsOnContext(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "inventory.yaml")
 	if err := os.WriteFile(path, []byte("first"), 0600); err != nil {
