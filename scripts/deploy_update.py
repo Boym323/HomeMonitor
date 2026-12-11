@@ -136,6 +136,30 @@ def _health(url):
         return False
 
 
+def _valid_collector_status(status):
+    integer_fields = ("queue_lag_ms", "failures", "sample_count", "missed_runs", "queue_saturated")
+    boolean_fields = ("running", "collector_error", "storage_error")
+    if not isinstance(status, dict):
+        return False
+    if any(type(status.get(key)) is not int or status[key] < 0 for key in integer_fields):
+        return False
+    if any(type(status.get(key)) is not bool for key in boolean_fields):
+        return False
+    for key in ("last_run", "last_success"):
+        value = status.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            return False
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return False
+    return True
+
+
 def _runtime_status(url):
     try:
         with _loopback_urlopen(url, timeout=1) as response:
@@ -149,7 +173,7 @@ def _runtime_status(url):
             isinstance(status, dict)
             and isinstance(status.get("collectors"), dict)
             and bool(status["collectors"])
-            and all(isinstance(collector, dict) for collector in status["collectors"].values())
+            and all(_valid_collector_status(collector) for collector in status["collectors"].values())
             and status.get("incident_journal_error") is False
             and isinstance(status.get("metric_queue"), dict)
             and status["metric_queue"].get("uncertain") is False

@@ -178,7 +178,11 @@ class UpdateReleaseTest(unittest.TestCase):
         response = MagicMock(status=200)
         response.__enter__.return_value = response
         response.read.return_value = json.dumps({
-            "collectors": {"synthetic": {"running": False}},
+            "collectors": {"synthetic": {
+                "queue_lag_ms": 0, "failures": 2, "running": False,
+                "collector_error": False, "storage_error": False,
+                "sample_count": 0, "missed_runs": 0, "queue_saturated": 0,
+            }},
             "metric_queue": {"uncertain": False},
             "incident_journal_error": False,
         }).encode()
@@ -193,15 +197,18 @@ class UpdateReleaseTest(unittest.TestCase):
             self.assertFalse(deploy_update._runtime_status("http://127.0.0.1/api/v1/status"))
 
     def test_runtime_status_rejects_malformed_collector_entries(self):
-        response = MagicMock(status=200)
-        response.__enter__.return_value = response
-        response.read.return_value = json.dumps({
-            "collectors": {"synthetic": None},
-            "metric_queue": {"uncertain": False},
-            "incident_journal_error": False,
-        }).encode()
-        with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
-            self.assertFalse(deploy_update._runtime_status("http://127.0.0.1/api/v1/status"))
+        invalid_entries = [None, {}, {"running": "false"}]
+        for entry in invalid_entries:
+            with self.subTest(entry=entry):
+                response = MagicMock(status=200)
+                response.__enter__.return_value = response
+                response.read.return_value = json.dumps({
+                    "collectors": {"synthetic": entry},
+                    "metric_queue": {"uncertain": False},
+                    "incident_journal_error": False,
+                }).encode()
+                with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
+                    self.assertFalse(deploy_update._runtime_status("http://127.0.0.1/api/v1/status"))
 
     def test_restart_failure_restores_previous_release(self):
         self.runner.side_effect = [RuntimeError("synthetic restart failure"), SimpleNamespace(returncode=0)]
