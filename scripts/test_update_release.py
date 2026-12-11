@@ -90,12 +90,31 @@ class UpdateReleaseTest(unittest.TestCase):
     def test_scheduler_checkpoint_freshness_is_bounded_and_validated(self):
         now = datetime.now(timezone.utc)
         checkpoint = self.data_dir / "scheduler-state.json"
-        checkpoint.write_text(json.dumps({"version": 1, "saved_at": now.isoformat(), "tasks": []}))
+        task = {
+            "id": "self",
+            "config_fingerprint": "synthetic-fingerprint",
+            "next_run": (now + timedelta(seconds=30)).isoformat(),
+            "backoff_ns": 30_000_000_000,
+            "status": {},
+        }
+        checkpoint.write_text(json.dumps({"version": 1, "saved_at": now.isoformat(), "tasks": [task]}))
         checkpoint.chmod(0o600)
         self.assertTrue(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now - timedelta(seconds=1)))
+        checkpoint.write_text(json.dumps({"version": 1, "saved_at": now.isoformat(), "tasks": []}))
+        self.assertFalse(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now - timedelta(seconds=1)))
+        checkpoint.write_text(json.dumps({"version": 1, "saved_at": now.isoformat(), "tasks": [{}]}))
+        self.assertFalse(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now - timedelta(seconds=1)))
+        invalid_tasks = [
+            [task, task],
+            [{**task, "backoff_ns": True}],
+            [{**task, "status": {"unexpected": 1}}],
+        ]
+        for tasks in invalid_tasks:
+            checkpoint.write_text(json.dumps({"version": 1, "saved_at": now.isoformat(), "tasks": tasks}))
+            self.assertFalse(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now - timedelta(seconds=1)))
         self.assertFalse(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now + timedelta(seconds=1)))
-        checkpoint.write_text(json.dumps({"version": 2, "saved_at": now.isoformat(), "tasks": []}))
-        self.assertTrue(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now - timedelta(seconds=1)))
+        checkpoint.write_text(json.dumps({"version": 2, "saved_at": now.isoformat(), "tasks": [task]}))
+        self.assertFalse(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now - timedelta(seconds=1)))
         checkpoint.write_text("not-json")
         self.assertFalse(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now - timedelta(seconds=1)))
         checkpoint.write_text(json.dumps({"version": True, "saved_at": now.isoformat(), "tasks": []}))

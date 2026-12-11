@@ -20,12 +20,14 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 
 SERVICE_NAME = re.compile(r"^[A-Za-z0-9_.@-]+\.service$")
+TASK_ID = re.compile(r"^[a-z][a-z0-9_-]{0,62}$")
 HOME_MONITOR_SERVICES = frozenset({
     "homemonitor.service",
     "homemonitor-poller.service",
     "homemonitor-api.service",
 })
 MAX_SCHEDULER_CHECKPOINT_BYTES = 256 << 10
+SCHEDULER_CHECKPOINT_VERSION = 1
 SYSTEMCTL_PATH = "/usr/bin/systemctl"
 
 
@@ -179,8 +181,9 @@ def _fresh_scheduler_checkpoint(data_dir, not_before):
         if (
             not isinstance(checkpoint, dict)
             or type(checkpoint.get("version")) is not int
-            or checkpoint.get("version") < 1
+            or checkpoint.get("version") != SCHEDULER_CHECKPOINT_VERSION
             or not isinstance(checkpoint.get("tasks"), list)
+            or not checkpoint["tasks"]
             or len(checkpoint["tasks"]) > 512
             or not isinstance(checkpoint.get("saved_at"), str)
         ):
@@ -189,6 +192,49 @@ def _fresh_scheduler_checkpoint(data_dir, not_before):
         if saved_at.tzinfo is None or saved_at.utcoffset() is None:
             return False
         saved_at = saved_at.astimezone(timezone.utc)
+        seen = set()
+        for task in checkpoint["tasks"]:
+            if not isinstance(task, dict):
+                return False
+            task_id = task.get("id")
+            fingerprint = task.get("config_fingerprint", "")
+            next_run_raw = task.get("next_run")
+            backoff = task.get("backoff_ns")
+            status = task.get("status", {})
+            if (
+                not isinstance(task_id, str)
+                or not TASK_ID.fullmatch(task_id)
+                or task_id in seen
+                or not isinstance(fingerprint, str)
+                or len(fingerprint) > 128
+                or not isinstance(next_run_raw, str)
+                or type(backoff) is not int
+                or not 1_000_000_000 <= backoff <= 86_400_000_000_000
+                or not isinstance(status, dict)
+            ):
+                return False
+            seen.add(task_id)
+            next_run = datetime.fromisoformat(next_run_raw.replace("Z", "+00:00"))
+            if next_run.tzinfo is None or next_run.utcoffset() is None:
+                return False
+            delta = next_run.astimezone(timezone.utc) - saved_at
+            if delta < -timedelta(hours=24) or delta > timedelta(hours=25):
+                return False
+            for key, value in status.items():
+                if key in {"last_run", "last_success"}:
+                    if not isinstance(value, str):
+                        return False
+                    timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                    if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+                        return False
+                elif key in {"queue_lag_ms", "failures", "sample_count", "missed_runs", "queue_saturated"}:
+                    if type(value) is not int or value < 0:
+                        return False
+                elif key in {"running", "collector_error", "storage_error"}:
+                    if type(value) is not bool:
+                        return False
+                else:
+                    return False
         return not_before <= saved_at <= datetime.now(timezone.utc) + timedelta(seconds=5)
     except (OSError, ValueError, TypeError, OverflowError):
         return False
