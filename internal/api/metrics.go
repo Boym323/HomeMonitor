@@ -206,15 +206,27 @@ func hasCompleteAvgCoverage(series map[string]*graphSeries, from, to time.Time, 
 	if step <= 0 || to.Before(from) {
 		return false
 	}
-	want := int(to.Sub(from)/step) + 1
 	found := false
 	for _, item := range series {
 		if len(item.Avg) == 0 {
 			continue
 		}
 		found = true
-		if len(item.Avg) < want {
-			return false
+		points := make(map[int64]json.RawMessage, len(item.Avg))
+		for _, point := range item.Avg {
+			if len(point) < 2 {
+				continue
+			}
+			var timestamp float64
+			if json.Unmarshal(point[0], &timestamp) == nil {
+				points[int64(math.Round(timestamp*float64(time.Second)))] = point[1]
+			}
+		}
+		for at := from; !at.After(to); at = at.Add(step) {
+			value, ok := points[at.UnixNano()]
+			if !ok || string(value) == "null" {
+				return false
+			}
 		}
 	}
 	return found
@@ -368,7 +380,7 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "storage query failed", http.StatusBadGateway)
 		return
 	}
-	if kind != "state" && to.Sub(from) >= 10*time.Minute && !hasCompleteAvgCoverage(combined, queryFrom, to, step) {
+	if kind != "state" && to.Sub(from) >= 10*time.Minute && !hasCompleteAvgCoverage(combined, queryFrom, queryTo, step) {
 		stepSeconds = (rangeNanos + stepDenominator - 1) / stepDenominator
 		step = time.Duration(stepSeconds) * time.Second
 		if step < time.Second {

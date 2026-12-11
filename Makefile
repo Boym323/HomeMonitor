@@ -7,7 +7,7 @@ check-go:
 	go vet ./...
 
 check-web:
-	cd web && npm ci --ignore-scripts && npm run check && npm run build
+	cd web && npm ci --ignore-scripts && npm run check && npm test && npm run build
 
 check-python:
 	python3 -m unittest discover -s scripts -p 'test_*.py'

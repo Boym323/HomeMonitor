@@ -60,6 +60,43 @@ func TestMetricsDoesNotTrustPartialRollupCoverage(t *testing.T) {
 	t.Fatalf("partially populated rollup hid raw samples; queries=%v", store.queries)
 }
 
+type missingInteriorRollupQuery struct{ rawFallback bool }
+
+func (q *missingInteriorRollupQuery) QueryRange(_ context.Context, query string, from, to time.Time, step time.Duration) ([]byte, error) {
+	if strings.HasPrefix(query, "min_over_time({__name__=\"temperature_celsius\",") {
+		q.rawFallback = true
+	}
+	name := "temperature_celsius:5m_sum_samples"
+	if strings.HasPrefix(query, "min_over_time") {
+		name = "temperature_celsius:5m_min"
+	} else if strings.HasPrefix(query, "max_over_time") {
+		name = "temperature_celsius:5m_max"
+	}
+	values := make([][]any, 0)
+	for i, at := 0, from; !at.After(to); i, at = i+1, at.Add(step) {
+		// A future aligned endpoint can make a simple point count look complete
+		// even though a closed bucket inside the requested range is missing.
+		if i == 1 {
+			continue
+		}
+		values = append(values, []any{float64(at.Unix()), "7"})
+	}
+	body, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{map[string]any{"metric": map[string]string{"__name__": name, "device": "dev-1", "homemonitor_kind": "gauge"}, "values": values}}}})
+	return body, nil
+}
+
+func TestMetricsFallsBackWhenInteriorRollupBucketIsMissing(t *testing.T) {
+	store := &missingInteriorRollupQuery{}
+	now := time.Date(2026, 1, 1, 12, 2, 0, 0, time.UTC)
+	h := Handler{Store: store, Now: func() time.Time { return now }}
+	r := httptest.NewRequest("GET", "/api/v1/metrics?metric=temperature_celsius&device=dev-1&from="+now.Add(-61*time.Minute).Format(time.RFC3339)+"&to="+now.Format(time.RFC3339)+"&width=20", nil)
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusOK || !store.rawFallback {
+		t.Fatalf("missing interior bucket was accepted as complete: status=%d rawFallback=%v body=%s", w.Code, store.rawFallback, w.Body.String())
+	}
+}
+
 type splitRollupQuery struct{}
 
 func (splitRollupQuery) QueryRange(_ context.Context, q string, from, to time.Time, step time.Duration) ([]byte, error) {
