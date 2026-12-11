@@ -176,7 +176,7 @@ func runAll() {
 			log.Printf("metric queue stopped: %v", err)
 		}
 	}()
-	workersDone := combineWorkerResults(schedulerDone, queueDone)
+	workerFailure, workersDone := superviseWorkers(runCtx, schedulerDone, queueDone)
 	if configPath != "" {
 		go watchConfigFromVersion(runCtx, configPath, 2*time.Second, configVersion, func() error {
 			return reloadPollerConfig(runCtx, configPath, scheduler, alertProcessor)
@@ -223,13 +223,20 @@ func runAll() {
 	}()
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	<-stop
+	workerErr := waitForStopOrWorkerFailure(stop, workerFailure)
 	quiesceScheduler(scheduler)
-	if err := shutdownService(server, cancelRun, workersDone, 10*time.Second); err != nil {
-		log.Printf("graceful shutdown failed: %v", err)
+	shutdownErr := shutdownService(server, cancelRun, workersDone, 10*time.Second)
+	if shutdownErr != nil {
+		log.Printf("graceful shutdown failed: %v", shutdownErr)
 	}
 	if err := metricQueue.Close(); err != nil {
 		log.Printf("metric queue close failed: %v", err)
+	}
+	if workerErr != nil {
+		log.Fatalf("background worker failed; service stopped for systemd recovery: %v", workerErr)
+	}
+	if shutdownErr != nil {
+		log.Fatal("service shutdown was incomplete")
 	}
 }
 
@@ -248,6 +255,7 @@ func runSeparated(mode string) {
 	var workersDone <-chan error
 	var metricQueue *metricqueue.Queue
 	var cancelRun context.CancelFunc
+	var workerFailure <-chan error
 	var controlServer *http.Server
 	var server *http.Server
 	if mode == "poller" {
@@ -275,7 +283,7 @@ func runSeparated(mode string) {
 				log.Printf("metric queue stopped: %v", err)
 			}
 		}()
-		workersDone = combineWorkerResults(schedulerDone, queueDone)
+		workerFailure, workersDone = superviseWorkers(runCtx, schedulerDone, queueDone)
 		configPath := os.Getenv("HOMEMONITOR_CONFIG")
 		if configPath != "" {
 			go watchConfigFromVersion(runCtx, configPath, 2*time.Second, configVersion, func() error {
@@ -340,15 +348,22 @@ func runSeparated(mode string) {
 	}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	<-stop
+	workerErr := waitForStopOrWorkerFailure(stop, workerFailure)
 	quiesceScheduler(scheduler)
-	if err := shutdownProcesses(server, controlServer, cancelRun, workersDone, 10*time.Second); err != nil {
-		log.Printf("graceful shutdown failed: %v", err)
+	shutdownErr := shutdownProcesses(server, controlServer, cancelRun, workersDone, 10*time.Second)
+	if shutdownErr != nil {
+		log.Printf("graceful shutdown failed: %v", shutdownErr)
 	}
 	if metricQueue != nil {
 		if err := metricQueue.Close(); err != nil {
 			log.Printf("metric queue close failed: %v", err)
 		}
+	}
+	if workerErr != nil {
+		log.Fatalf("background worker failed; service stopped for systemd recovery: %v", workerErr)
+	}
+	if shutdownErr != nil {
+		log.Fatal("service shutdown was incomplete")
 	}
 }
 
@@ -421,18 +436,54 @@ func quiesceScheduler(scheduler *engine.Scheduler) {
 	}
 }
 
-func combineWorkerResults(workers ...<-chan error) <-chan error {
+func superviseWorkers(ctx context.Context, workers ...<-chan error) (<-chan error, <-chan error) {
+	active := make([]<-chan error, 0, len(workers))
+	for _, worker := range workers {
+		if worker != nil {
+			active = append(active, worker)
+		}
+	}
+	if len(active) == 0 {
+		return nil, nil
+	}
+	failure := make(chan error, 1)
 	done := make(chan error, 1)
 	go func() {
 		var first error
-		for _, worker := range workers {
-			if err := <-worker; err != nil && first == nil {
-				first = err
+		results := make(chan error, len(active))
+		for _, worker := range active {
+			go func(worker <-chan error) {
+				err, ok := <-worker
+				if !ok {
+					err = errors.New("worker result channel closed")
+				} else if err == nil && ctx.Err() == nil {
+					err = errors.New("worker stopped unexpectedly")
+				}
+				results <- err
+			}(worker)
+		}
+		for range active {
+			err := <-results
+			if err != nil && first == nil {
+				first = fmt.Errorf("background worker failed: %w", err)
+				failure <- first
 			}
 		}
 		done <- first
 	}()
-	return done
+	return failure, done
+}
+
+func waitForStopOrWorkerFailure(stop <-chan os.Signal, workerFailure <-chan error) error {
+	select {
+	case <-stop:
+		return nil
+	case err := <-workerFailure:
+		if err == nil {
+			return errors.New("background worker stopped unexpectedly")
+		}
+		return err
+	}
 }
 
 func buildTasks(inventory config.Inventory) ([]engine.Task, error) {

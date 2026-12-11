@@ -126,6 +126,50 @@ func TestCompatibilityMetadataListsPersistentFormats(t *testing.T) {
 	}
 }
 
+func TestBackgroundWorkerFailureIsReportedBeforeOtherWorkersStop(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	schedulerDone := make(chan error, 1)
+	queueDone := make(chan error, 1)
+	failure, allDone := superviseWorkers(ctx, schedulerDone, queueDone)
+	queueErr := errors.New("synthetic queue read failure")
+	queueDone <- queueErr
+	got := waitForStopOrWorkerFailure(nil, failure)
+	if !errors.Is(got, queueErr) {
+		t.Fatalf("reported worker failure=%v, want %v", got, queueErr)
+	}
+	cancel()
+	schedulerDone <- nil
+	select {
+	case got := <-allDone:
+		if !errors.Is(got, queueErr) {
+			t.Fatalf("combined worker result=%v, want %v", got, queueErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("worker supervisor did not finish after shutdown")
+	}
+}
+
+func TestUnexpectedCleanWorkerExitIsReported(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	workerDone := make(chan error, 1)
+	failure, allDone := superviseWorkers(ctx, workerDone)
+	workerDone <- nil
+	select {
+	case err := <-failure:
+		if err == nil {
+			t.Fatal("unexpected clean worker exit was reported as healthy")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("unexpected clean worker exit was not reported")
+	}
+	select {
+	case <-allDone:
+	case <-time.After(time.Second):
+		t.Fatal("worker supervisor did not finish")
+	}
+}
+
 func TestShutdownDoesNotReturnBeforeSchedulerStops(t *testing.T) {
 	server := &http.Server{}
 	stopCtx, stop := context.WithCancel(context.Background())
