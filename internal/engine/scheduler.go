@@ -24,6 +24,8 @@ type Task struct {
 	Interval  time.Duration
 	Timeout   time.Duration
 	Collector Collector
+	// ConfigFingerprint changes when the effective collector configuration changes.
+	ConfigFingerprint string
 }
 type Status struct {
 	LastRun        time.Time `json:"last_run,omitempty"`
@@ -79,10 +81,15 @@ type Scheduler struct {
 	OnResult func(Task, time.Time, bool)
 	mu       sync.RWMutex
 	status   map[string]Status
+	runMu    sync.Mutex
+	reload   chan reloadRequest
+	runDone  chan struct{}
 }
 
 type result struct {
-	index        int
+	id           string
+	generation   uint64
+	task         Task
 	scheduled    time.Time
 	err          error
 	at           time.Time
@@ -91,8 +98,14 @@ type result struct {
 	storageError bool
 }
 type job struct {
-	index     int
-	scheduled time.Time
+	id         string
+	generation uint64
+	task       Task
+	scheduled  time.Time
+}
+type reloadRequest struct {
+	tasks    []Task
+	response chan error
 }
 
 var moduleName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
@@ -192,18 +205,43 @@ func (s *Scheduler) DeviceStatuses(now time.Time) map[string]DeviceStatus {
 	return out
 }
 
-func (s *Scheduler) Run(ctx context.Context) error {
-	if s.Sink == nil || len(s.Tasks) == 0 || len(s.Tasks) > 512 {
-		return errors.New("scheduler needs 1..512 tasks and a sink")
+// Reload atomically replaces the task set after validating it. The scheduler
+// keeps unchanged schedules and waits for an in-flight task with the same ID
+// to finish before starting its replacement.
+func (s *Scheduler) Reload(ctx context.Context, tasks []Task) error {
+	if err := s.validateTasks(tasks); err != nil {
+		return err
 	}
-	if s.Workers < 1 || s.Workers > 128 {
-		return errors.New("worker count must be 1..128")
+	s.runMu.Lock()
+	ch, done := s.reload, s.runDone
+	s.runMu.Unlock()
+	if ch == nil || done == nil {
+		return errors.New("scheduler is not running")
 	}
-	if s.Jitter < 0 || s.Jitter > time.Minute {
-		return errors.New("jitter must be between zero and one minute")
+	req := reloadRequest{tasks: append([]Task(nil), tasks...), response: make(chan error, 1)}
+	select {
+	case ch <- req:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-done:
+		return errors.New("scheduler is not running")
 	}
-	seen := make(map[string]struct{}, len(s.Tasks))
-	for _, t := range s.Tasks {
+	select {
+	case err := <-req.response:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-done:
+		return errors.New("scheduler stopped")
+	}
+}
+
+func (s *Scheduler) validateTasks(tasks []Task) error {
+	if len(tasks) == 0 || len(tasks) > 512 {
+		return errors.New("scheduler needs 1..512 tasks")
+	}
+	seen := make(map[string]struct{}, len(tasks))
+	for _, t := range tasks {
 		if t.ID == "" || t.Target == "" || t.Collector == nil || t.Interval < time.Second || t.Timeout <= 0 || t.Timeout > t.Interval {
 			return errors.New("invalid scheduler task")
 		}
@@ -215,6 +253,31 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		}
 		seen[t.ID] = struct{}{}
 	}
+	return nil
+}
+
+func (s *Scheduler) Run(ctx context.Context) error {
+	if s.Sink == nil {
+		return errors.New("scheduler needs 1..512 tasks and a sink")
+	}
+	if s.Workers < 1 || s.Workers > 128 {
+		return errors.New("worker count must be 1..128")
+	}
+	if s.Jitter < 0 || s.Jitter > time.Minute {
+		return errors.New("jitter must be between zero and one minute")
+	}
+	if err := s.validateTasks(s.Tasks); err != nil {
+		return err
+	}
+	s.runMu.Lock()
+	if s.runDone != nil {
+		s.runMu.Unlock()
+		return errors.New("scheduler already running")
+	}
+	s.reload, s.runDone = make(chan reloadRequest), make(chan struct{})
+	reloadCh, runDone := s.reload, s.runDone
+	s.runMu.Unlock()
+	defer func() { s.runMu.Lock(); s.reload = nil; s.runDone = nil; close(runDone); s.runMu.Unlock() }()
 	s.mu.Lock()
 	if s.status == nil {
 		s.status = make(map[string]Status)
@@ -245,7 +308,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 				if ctx.Err() != nil {
 					return
 				}
-				t := s.Tasks[j.index]
+				t := j.task
 				started := clock.Now()
 				callCtx, cancel := context.WithTimeout(ctx, t.Timeout)
 				samples, err := t.Collector.Collect(callCtx, t.Target)
@@ -261,7 +324,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 				}
 				cancel()
 				select {
-				case done <- result{index: j.index, scheduled: j.scheduled, err: err, at: started, sampleCount: len(samples), collectionOK: collectionOK, storageError: storageError}:
+				case done <- result{id: j.id, generation: j.generation, task: t, scheduled: j.scheduled, err: err, at: started, sampleCount: len(samples), collectionOK: collectionOK, storageError: storageError}:
 				case <-ctx.Done():
 					return
 				}
@@ -269,13 +332,31 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		}()
 	}
 	defer func() { close(jobs); workers.Wait() }()
-	busy := make([]bool, len(s.Tasks))
-	next := make([]time.Time, len(s.Tasks))
-	backoff := make([]time.Duration, len(s.Tasks))
+	type taskState struct {
+		task       Task
+		generation uint64
+		busy       bool
+		next       time.Time
+		backoff    time.Duration
+		retired    bool
+	}
+	states := make(map[string]*taskState, len(s.Tasks))
+	order := make([]string, 0, len(s.Tasks))
+	pending := make(map[string]*taskState)
 	now := clock.Now()
-	for n, t := range s.Tasks {
-		next[n] = now.Add(durationJitter(s.Jitter))
-		backoff[n] = t.Interval
+	for _, t := range s.Tasks {
+		states[t.ID] = &taskState{task: t, generation: 1, next: now.Add(durationJitter(s.Jitter)), backoff: t.Interval}
+		order = append(order, t.ID)
+	}
+	updateTasks := func() {
+		s.mu.Lock()
+		s.Tasks = make([]Task, 0, len(order))
+		for _, id := range order {
+			if st := states[id]; st != nil && !st.retired {
+				s.Tasks = append(s.Tasks, st.task)
+			}
+		}
+		s.mu.Unlock()
 	}
 	ticker := clock.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -283,9 +364,60 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case req := <-reloadCh:
+			newStates := make(map[string]*taskState, len(req.tasks))
+			newOrder := make([]string, 0, len(req.tasks))
+			now := clock.Now()
+			for _, t := range req.tasks {
+				newOrder = append(newOrder, t.ID)
+				old := states[t.ID]
+				if old != nil && old.task.ConfigFingerprint == t.ConfigFingerprint {
+					old.task = t
+					old.retired = false
+					newStates[t.ID] = old
+				} else {
+					ns := &taskState{task: t, generation: 1, next: now.Add(durationJitter(s.Jitter)), backoff: t.Interval}
+					if old != nil {
+						ns.generation = old.generation + 1
+						if old.busy {
+							old.retired = true
+							newStates[t.ID] = old
+							states[t.ID] = old
+							old.task = old.task
+							pending[t.ID] = ns
+							continue
+						}
+					}
+					newStates[t.ID] = ns
+				}
+			}
+			for id, old := range states {
+				if _, ok := newStates[id]; !ok && old.busy {
+					old.retired = true
+					pending[id] = nil
+					newStates[id] = old
+				}
+			}
+			states = newStates
+			order = newOrder
+			updateTasks()
+			req.response <- nil
 		case r := <-done:
-			busy[r.index] = false
-			t := s.Tasks[r.index]
+			st := states[r.id]
+			if st == nil || st.generation != r.generation {
+				if p, ok := pending[r.id]; ok {
+					if p == nil {
+						delete(states, r.id)
+					} else {
+						states[r.id] = p
+					}
+					delete(pending, r.id)
+					updateTasks()
+				}
+				continue
+			}
+			st.busy = false
+			t := r.task
 			now := clock.Now()
 			s.mu.Lock()
 			state := s.status[t.ID]
@@ -294,18 +426,18 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			state.Running = false
 			if r.err != nil {
 				state.Failures++
-				backoff[r.index] = min(backoff[r.index]*2, 15*time.Minute)
-				next[r.index] = now.Add(backoff[r.index])
+				st.backoff = min(st.backoff*2, 15*time.Minute)
+				st.next = now.Add(st.backoff)
 			} else {
-				backoff[r.index] = t.Interval
-				next[r.index] = r.scheduled.Add(t.Interval)
-				if !next[r.index].After(now) {
-					missed := uint64(now.Sub(next[r.index])/t.Interval) + 1
+				st.backoff = t.Interval
+				st.next = r.scheduled.Add(t.Interval)
+				if !st.next.After(now) {
+					missed := uint64(now.Sub(st.next)/t.Interval) + 1
 					state.MissedRuns += missed
-					next[r.index] = next[r.index].Add(time.Duration(missed) * t.Interval)
+					st.next = st.next.Add(time.Duration(missed) * t.Interval)
 				}
 			}
-			next[r.index] = next[r.index].Add(durationJitter(s.Jitter))
+			st.next = st.next.Add(durationJitter(s.Jitter))
 			state.CollectorError = !r.collectionOK
 			state.StorageError = r.storageError
 			if r.collectionOK {
@@ -317,16 +449,29 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			if s.OnResult != nil {
 				s.OnResult(t, r.at, r.collectionOK)
 			}
+			if p, ok := pending[r.id]; ok {
+				if p == nil {
+					delete(states, r.id)
+				} else {
+					states[r.id] = p
+				}
+				delete(pending, r.id)
+				updateTasks()
+			}
 		case <-ticker.C():
 			now = clock.Now()
-			for n := range s.Tasks {
-				if busy[n] || now.Before(next[n]) {
+			for _, id := range order {
+				st := states[id]
+				if st == nil || st.retired {
+					continue
+				}
+				if st.busy || now.Before(st.next) {
 					continue
 				}
 				select {
-				case jobs <- job{index: n, scheduled: next[n]}:
-					busy[n] = true
-					t := s.Tasks[n]
+				case jobs <- job{id: id, generation: st.generation, task: st.task, scheduled: st.next}:
+					st.busy = true
+					t := st.task
 					s.mu.Lock()
 					state := s.status[t.ID]
 					state.Running = true
@@ -334,9 +479,9 @@ func (s *Scheduler) Run(ctx context.Context) error {
 					s.mu.Unlock()
 				default:
 					s.mu.Lock()
-					state := s.status[s.Tasks[n].ID]
+					state := s.status[st.task.ID]
 					state.QueueSaturated++
-					s.status[s.Tasks[n].ID] = state
+					s.status[st.task.ID] = state
 					s.mu.Unlock()
 				}
 			}

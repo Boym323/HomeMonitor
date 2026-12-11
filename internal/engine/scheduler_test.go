@@ -574,3 +574,125 @@ func waitFor(t *testing.T, condition func() bool) {
 		}
 	}
 }
+
+func TestSchedulerReloadPreservesUnchangedNextRunAndRejectsInvalidTasks(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)}
+	steady := &testCollector{}
+	added := &testCollector{}
+	first := Task{ID: "steady", Target: "synthetic", Interval: time.Second, Timeout: 500 * time.Millisecond, Collector: steady, ConfigFingerprint: "steady-v1"}
+	s := &Scheduler{Tasks: []Task{first}, Sink: &testSink{}, Workers: 1, Clock: clock}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("scheduler did not stop")
+		}
+	}()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
+	clock.Advance(0)
+	waitFor(t, func() bool { return steady.calls.Load() == 1 })
+
+	invalid := first
+	invalid.Interval = 0
+	if err := s.Reload(ctx, []Task{invalid}); err == nil {
+		t.Fatal("accepted an invalid configuration")
+	}
+	if err := s.Reload(ctx, []Task{first, {ID: "added", Target: "synthetic", Interval: time.Second, Timeout: 500 * time.Millisecond, Collector: added, ConfigFingerprint: "added-v1"}}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(0)
+	waitFor(t, func() bool { return added.calls.Load() == 1 })
+	if got := steady.calls.Load(); got != 1 {
+		t.Fatalf("unchanged collector ran again immediately after reload: calls=%d", got)
+	}
+	clock.Advance(time.Second - time.Nanosecond)
+	time.Sleep(20 * time.Millisecond)
+	if got := steady.calls.Load(); got != 1 {
+		t.Fatalf("unchanged collector lost its original schedule: calls=%d", got)
+	}
+	clock.Advance(time.Nanosecond)
+	waitFor(t, func() bool { return steady.calls.Load() == 2 })
+}
+
+type gateCollector struct {
+	calls     atomic.Int32
+	active    atomic.Int32
+	maxActive atomic.Int32
+	started   chan int
+	release   <-chan struct{}
+}
+
+func (c *gateCollector) Collect(context.Context, string) ([]series.Sample, error) {
+	call := c.calls.Add(1)
+	active := c.active.Add(1)
+	for maximum := c.maxActive.Load(); active > maximum && !c.maxActive.CompareAndSwap(maximum, active); maximum = c.maxActive.Load() {
+	}
+	if c.started != nil {
+		c.started <- call
+	}
+	if call == 1 && c.release != nil {
+		<-c.release // deliberately ignores cancellation until the test releases it
+	}
+	c.active.Add(-1)
+	return []series.Sample{{Metric: "synthetic_value", Unit: "count", Kind: series.Gauge, Labels: map[string]string{"source": "test"}, Time: time.Now(), Value: 1}}, nil
+}
+
+func TestSchedulerReloadWaitsForChangedCollectorBeforeStartingReplacement(t *testing.T) {
+	clock := &fakeClock{now: time.Now()}
+	started := make(chan int, 4)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseOld := func() { releaseOnce.Do(func() { close(release) }) }
+	oldCollector := &gateCollector{started: started, release: release}
+	newCollector := &gateCollector{started: started}
+	oldTask := Task{ID: "reloadable", Target: "synthetic", Interval: time.Second, Timeout: time.Second, Collector: oldCollector, ConfigFingerprint: "v1"}
+	s := &Scheduler{Tasks: []Task{oldTask}, Sink: &testSink{}, Workers: 1, Clock: clock}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	defer func() {
+		cancel()
+		releaseOld()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("scheduler did not stop")
+		}
+	}()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
+	clock.Advance(0)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("old collector did not start")
+	}
+	newTask := oldTask
+	newTask.Collector = newCollector
+	newTask.ConfigFingerprint = "v2"
+	if err := s.Reload(ctx, []Task{newTask}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(0)
+	time.Sleep(20 * time.Millisecond)
+	if got := newCollector.calls.Load(); got != 0 {
+		t.Fatalf("replacement overlapped the old collector: calls=%d", got)
+	}
+	releaseOld()
+	waitFor(t, func() bool { return oldCollector.active.Load() == 0 })
+	clock.Advance(0)
+	select {
+	case call := <-started:
+		if call != 1 {
+			t.Fatalf("unexpected replacement call number: %d", call)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("replacement collector did not run after the old call ended")
+	}
+	if got := oldCollector.maxActive.Load(); got > 1 {
+		t.Fatalf("old collector overlapped itself: maximum active=%d", got)
+	}
+}
