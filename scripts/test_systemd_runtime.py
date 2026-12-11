@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import pwd
 import shutil
 import socket
 import subprocess
@@ -86,15 +87,20 @@ class SystemdRuntimeTest(unittest.TestCase):
                 port = listener.getsockname()[1]
 
             unit = f"homemonitor-runtime-{uuid.uuid4().hex}.service"
+            state_name = f"homemonitor-runtime-{uuid.uuid4().hex}"
+            state_dir = Path("/var/lib") / state_name
+            self.assertFalse(state_dir.exists(), "randomized transient StateDirectory already exists")
             url = f"http://127.0.0.1:{port}/healthz"
             command = [
                 "systemd-run", "--quiet", f"--unit={unit}", "--collect",
                 f"--setenv=HOMEMONITOR_LISTEN_ADDR=127.0.0.1:{port}",
-                "--setenv=HOMEMONITOR_CONFIG=", "--setenv=HOMEMONITOR_DATA_DIR=",
+                "--setenv=HOMEMONITOR_CONFIG=", f"--setenv=HOMEMONITOR_DATA_DIR={state_dir}",
                 "--setenv=HOMEMONITOR_VICTORIA_URL=http://127.0.0.1:8428",
                 f"--setenv=HOMEMONITOR_WEB_DIR={root / 'web'}",
                 "--property=Type=simple", "--property=User=nobody", "--property=Group=nogroup",
                 "--property=MemoryMax=256M", "--property=CPUQuota=50%",
+                f"--property=StateDirectory={state_name}", "--property=StateDirectoryMode=0700",
+                f"--property=ReadWritePaths={state_dir}",
                 "--property=Restart=on-failure", "--property=RestartSec=1s", "--property=TimeoutStopSec=15s",
                 "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes", "--property=PrivateDevices=yes",
                 "--property=ProtectSystem=strict", "--property=ProtectHome=yes",
@@ -103,9 +109,12 @@ class SystemdRuntimeTest(unittest.TestCase):
                 "--property=RestrictSUIDSGID=yes", "--property=RestrictRealtime=yes",
                 "--property=CapabilityBoundingSet=", "--property=UMask=0077", str(binary),
             ]
-            self.run_system(*command)
             try:
+                self.run_system(*command)
                 self.wait_ready(unit, url)
+                state = state_dir.stat()
+                self.assertEqual(state.st_uid, pwd.getpwnam("nobody").pw_uid)
+                self.assertEqual(state.st_mode & 0o777, 0o700)
                 first_invocation = self.show(unit, "InvocationID")
                 cgroup = self.show(unit, "ControlGroup")
                 cgroup_root = Path("/sys/fs/cgroup") / cgroup.lstrip("/")
@@ -125,6 +134,9 @@ class SystemdRuntimeTest(unittest.TestCase):
                 self.assertEqual(self.show(unit, "ExecMainStatus"), "0")
             finally:
                 self.run_system("systemctl", "stop", unit, check=False, capture_output=True)
+                if state_dir.exists():
+                    shutil.rmtree(state_dir)
+                self.assertFalse(state_dir.exists(), "temporary systemd StateDirectory was not cleaned")
 
 
 if __name__ == "__main__":
