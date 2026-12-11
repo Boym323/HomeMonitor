@@ -4,11 +4,11 @@
 import argparse
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
-import socket
 import shutil
 import stat
 import subprocess
@@ -16,7 +16,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener
 
 
 SERVICE_NAME = re.compile(r"^[A-Za-z0-9_.@-]+\.service$")
@@ -95,7 +95,7 @@ def _schemas_compatible(previous, candidate):
 
 def _health(url):
     try:
-        with urlopen(url, timeout=1) as response:
+        with _loopback_urlopen(url, timeout=1) as response:
             return response.status == 200 and response.read(64).strip() == b"ok"
     except Exception:
         return False
@@ -103,7 +103,7 @@ def _health(url):
 
 def _runtime_status(url):
     try:
-        with urlopen(url, timeout=1) as response:
+        with _loopback_urlopen(url, timeout=1) as response:
             if response.status != 200:
                 return False
             data = response.read((1 << 20) + 1)
@@ -120,6 +120,11 @@ def _runtime_status(url):
         )
     except Exception:
         return False
+
+
+def _loopback_urlopen(url, timeout):
+    # Do not let HTTP_PROXY/HTTPS_PROXY send local readiness data elsewhere.
+    return build_opener(ProxyHandler({})).open(url, timeout=timeout)
 
 
 def _fresh_scheduler_checkpoint(data_dir, not_before):
@@ -163,10 +168,11 @@ def _loopback_http_url(url):
     if parsed.scheme != "http" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
         return False
     try:
-        addresses = {item[4][0] for item in socket.getaddrinfo(parsed.hostname, parsed.port or 80, type=socket.SOCK_STREAM)}
-    except (OSError, ValueError):
+        address = ipaddress.ip_address(parsed.hostname)
+        _ = parsed.port
+    except ValueError:
         return False
-    return bool(addresses) and all(ip.startswith("127.") or ip == "::1" for ip in addresses)
+    return address.is_loopback
 
 
 def _wait_ready(health_url, status_url, timeout, health_check, status_check, readiness_check=None):

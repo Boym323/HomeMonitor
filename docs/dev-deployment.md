@@ -109,7 +109,10 @@ and a valid `SHA256SUMS.json`
 whose file set and digests match the complete release, a valid previous `current`
 symlink, one of the HomeMonitor service units (`homemonitor.service`,
 `homemonitor-poller.service`, or `homemonitor-api.service`), and loopback HTTP
-health/status URLs. VictoriaMetrics must be upgraded separately. It changes
+health/status URLs using numeric loopback addresses (`127.0.0.1` or `::1`).
+The helper bypasses proxy environment variables for these probes and rejects
+hostnames, avoiding proxy forwarding and DNS rebinding between validation and
+connection. VictoriaMetrics must be upgraded separately. It changes
 the symlink only after the candidate binary successfully runs
 `validate-config` against the supplied external inventory and at least 2 GiB
 remain free on the filesystem. Configuration preflight constructs collectors

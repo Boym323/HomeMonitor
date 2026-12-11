@@ -156,14 +156,14 @@ class UpdateReleaseTest(unittest.TestCase):
             "metric_queue": {"uncertain": False},
             "incident_journal_error": False,
         }).encode()
-        with patch.object(deploy_update, "urlopen", return_value=response):
+        with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
             self.assertTrue(deploy_update._runtime_status("http://127.0.0.1/api/v1/status"))
         response.read.return_value = json.dumps({
             "collectors": {"synthetic": {}},
             "metric_queue": {"uncertain": True},
             "incident_journal_error": False,
         }).encode()
-        with patch.object(deploy_update, "urlopen", return_value=response):
+        with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
             self.assertFalse(deploy_update._runtime_status("http://127.0.0.1/api/v1/status"))
 
     def test_restart_failure_restores_previous_release(self):
@@ -191,6 +191,26 @@ class UpdateReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "status endpoint"):
             update_release(self.root, self.candidate, "homemonitor.service", "http://127.0.0.1/healthz", "https://example.com/api/v1/status", runner=self.runner, health_check=self.health)
         self.runner.assert_not_called()
+
+    def test_loopback_urls_require_literal_loopback_addresses(self):
+        self.assertTrue(deploy_update._loopback_http_url("http://127.0.0.1:8080/healthz"))
+        self.assertTrue(deploy_update._loopback_http_url("http://[::1]:8080/healthz"))
+        self.assertFalse(deploy_update._loopback_http_url("http://localhost:8080/healthz"))
+        self.assertFalse(deploy_update._loopback_http_url("http://rebindable.example/healthz"))
+
+    def test_health_probe_uses_proxy_free_opener(self):
+        response = MagicMock(status=200)
+        response.__enter__.return_value = response
+        response.read.return_value = b"ok\n"
+        proxy_handler = Mock()
+        with (
+            patch.object(deploy_update, "ProxyHandler", return_value=proxy_handler) as make_proxy,
+            patch.object(deploy_update, "build_opener") as make_opener,
+        ):
+            make_opener.return_value.open.return_value = response
+            self.assertTrue(deploy_update._health("http://127.0.0.1/healthz"))
+        make_proxy.assert_called_once_with({})
+        make_opener.assert_called_once_with(proxy_handler)
 
     def test_rejects_release_with_changed_file_after_manifest_creation(self):
         (self.candidate / "web" / "index.html").write_text("changed\n")
