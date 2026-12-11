@@ -1,0 +1,83 @@
+import shutil
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+REPO = Path(__file__).resolve().parents[1]
+UNITS = {
+    "homemonitor.service": {
+        "path": REPO / "deploy/homemonitor.service.example",
+        "user": "homemonitor",
+        "state": "homemonitor",
+        "memory": "256M",
+        "readwrite": "/var/lib/homemonitor",
+    },
+    "victoriametrics.service": {
+        "path": REPO / "deploy/victoriametrics.service.example",
+        "user": "victoriametrics",
+        "state": "victoria-metrics",
+        "memory": "512M",
+        "readwrite": "/var/lib/victoria-metrics",
+    },
+}
+HARDENING = (
+    "NoNewPrivileges=true",
+    "PrivateTmp=true",
+    "PrivateDevices=true",
+    "ProtectSystem=strict",
+    "ProtectHome=true",
+    "ProtectKernelTunables=true",
+    "ProtectKernelModules=true",
+    "ProtectControlGroups=true",
+    "LockPersonality=true",
+    "RestrictSUIDSGID=true",
+    "RestrictRealtime=true",
+    "CapabilityBoundingSet=",
+)
+
+
+class SystemdUnitTemplateTest(unittest.TestCase):
+    def test_service_templates_keep_hardening_resource_limits_and_separation(self):
+        for unit_name, expected in UNITS.items():
+            with self.subTest(unit=unit_name):
+                content = expected["path"].read_text()
+                for directive in HARDENING:
+                    self.assertIn(directive, content)
+                self.assertIn(f"User={expected['user']}", content)
+                self.assertIn(f"Group={expected['user']}", content)
+                self.assertIn(f"StateDirectory={expected['state']}", content)
+                self.assertIn(f"MemoryMax={expected['memory']}", content)
+                self.assertIn("CPUQuota=50%", content)
+                self.assertIn(f"ReadWritePaths={expected['readwrite']}", content)
+                self.assertIn("StateDirectoryMode=0700", content)
+                self.assertIn("UMask=0077", content)
+
+    def test_systemd_analyzer_accepts_templates_in_temporary_directory(self):
+        analyzer = shutil.which("systemd-analyze")
+        self.assertIsNotNone(analyzer, "systemd-analyze is required by the Linux deployment-check job")
+        with tempfile.TemporaryDirectory(prefix="homemonitor-systemd-check-") as temp:
+            temp_root = Path(temp)
+            unit_paths = []
+            for name, expected in UNITS.items():
+                content = expected["path"].read_text()
+                content = content.replace("EnvironmentFile=/etc/homemonitor/homemonitor.env", "EnvironmentFile=/dev/null")
+                content = content.replace("EnvironmentFile=/etc/homemonitor/victoriametrics.env", "EnvironmentFile=/dev/null")
+                content = content.replace("WorkingDirectory=/opt/homemonitor", f"WorkingDirectory={temp_root}")
+                content = content.replace("ExecStart=/opt/homemonitor/homemonitor", "ExecStart=/usr/bin/true")
+                content = content.replace(
+                    "ExecStart=/usr/local/bin/victoria-metrics-prod $VM_ARGS", "ExecStart=/usr/bin/true"
+                )
+                content = content.replace("ReadWritePaths=/var/lib/homemonitor", f"ReadWritePaths={temp_root}")
+                content = content.replace("ReadWritePaths=/var/lib/victoria-metrics", f"ReadWritePaths={temp_root}")
+                path = temp_root / name
+                path.write_text(content)
+                unit_paths.append(str(path))
+
+            result = subprocess.run([analyzer, "verify", *unit_paths], text=True, capture_output=True, check=False)
+            self.assertEqual(result.returncode, 0, f"systemd-analyze verify failed:\n{result.stdout}{result.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()

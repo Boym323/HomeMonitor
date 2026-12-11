@@ -31,6 +31,12 @@ argument file. Its sample retention is one day for DEV only; set a deliberate
 retention period after capacity planning. It binds to loopback, uses its own
 state directory, and has independent 512 MiB/50% CPU caps.
 
+`python3 -m unittest discover -s scripts -p 'test_*.py'` checks both service
+templates with `systemd-analyze verify` against temporary copies and asserts
+their isolation and resource-limit directives. It does not install or start
+systemd services or verify live cgroup enforcement; those remain DEV runtime
+checks before accepting the service deployment.
+
 `deploy/aggregation.yaml.example` configures 5-minute, 1-hour, and 1-day gauge
 levels (`min`, `max`, `sum_samples`, `count_samples`) and reset-aware counter
 increases. `-streamAggr.keepInput` retains raw samples as well. The Go writer
