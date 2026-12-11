@@ -127,7 +127,7 @@ production instance or its data.
 
 ## Bounded query response and concurrency probe
 
-Against a disposable, loopback-only instance configured with the
+Against a DEV, loopback-only instance configured with the
 VictoriaMetrics systemd template's 512 MiB `MemoryMax` and query budgets, this
 probe inserts 300,000 synthetic samples and issues three rounds of four
 simultaneous range queries. Each response is checked for 200 series and 1,500
