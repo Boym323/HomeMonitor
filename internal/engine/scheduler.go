@@ -33,6 +33,8 @@ type Status struct {
 	CollectorError bool      `json:"collector_error"`
 	StorageError   bool      `json:"storage_error"`
 	SampleCount    int       `json:"sample_count"`
+	MissedRuns     uint64    `json:"missed_runs"`
+	QueueSaturated uint64    `json:"queue_saturated"`
 }
 
 type DeviceState string
@@ -80,13 +82,17 @@ type Scheduler struct {
 
 type result struct {
 	index        int
+	scheduled    time.Time
 	err          error
 	at           time.Time
 	sampleCount  int
 	collectionOK bool
 	storageError bool
 }
-type job struct{ index int }
+type job struct {
+	index     int
+	scheduled time.Time
+}
 
 var moduleName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
 
@@ -254,7 +260,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 				}
 				cancel()
 				select {
-				case done <- result{index: j.index, err: err, at: started, sampleCount: len(samples), collectionOK: collectionOK, storageError: storageError}:
+				case done <- result{index: j.index, scheduled: j.scheduled, err: err, at: started, sampleCount: len(samples), collectionOK: collectionOK, storageError: storageError}:
 				case <-ctx.Done():
 					return
 				}
@@ -279,7 +285,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		case r := <-done:
 			busy[r.index] = false
 			t := s.Tasks[r.index]
-			next[r.index] = clock.Now().Add(backoff[r.index]).Add(durationJitter(s.Jitter))
+			now := clock.Now()
 			s.mu.Lock()
 			state := s.status[t.ID]
 			state.LastRun = r.at
@@ -287,9 +293,17 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			if r.err != nil {
 				state.Failures++
 				backoff[r.index] = min(backoff[r.index]*2, 15*time.Minute)
+				next[r.index] = now.Add(backoff[r.index])
 			} else {
 				backoff[r.index] = t.Interval
+				next[r.index] = r.scheduled.Add(t.Interval)
+				if !next[r.index].After(now) {
+					missed := uint64(now.Sub(next[r.index])/t.Interval) + 1
+					state.MissedRuns += missed
+					next[r.index] = next[r.index].Add(time.Duration(missed) * t.Interval)
+				}
 			}
+			next[r.index] = next[r.index].Add(durationJitter(s.Jitter))
 			state.CollectorError = !r.collectionOK
 			state.StorageError = r.storageError
 			if r.collectionOK {
@@ -308,7 +322,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 					continue
 				}
 				select {
-				case jobs <- job{index: n}:
+				case jobs <- job{index: n, scheduled: next[n]}:
 					busy[n] = true
 					t := s.Tasks[n]
 					s.mu.Lock()
@@ -317,6 +331,11 @@ func (s *Scheduler) Run(ctx context.Context) error {
 					s.status[t.ID] = state
 					s.mu.Unlock()
 				default:
+					s.mu.Lock()
+					state := s.status[s.Tasks[n].ID]
+					state.QueueSaturated++
+					s.status[s.Tasks[n].ID] = state
+					s.mu.Unlock()
 				}
 			}
 		}

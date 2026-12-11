@@ -400,6 +400,101 @@ func TestSchedulerUsesFakeClockForIntervals(t *testing.T) {
 	<-done
 }
 
+func TestSchedulerBackoffAppliesToImmediateRetry(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	collector := &testCollector{fail: true}
+	s := &Scheduler{Tasks: []Task{{ID: "retry", Target: "synthetic", Interval: time.Second, Timeout: 500 * time.Millisecond, Collector: collector}}, Sink: &testSink{}, Workers: 1, Clock: clock}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
+	clock.Advance(0)
+	waitFor(t, func() bool { return s.Status()["retry"].Failures == 1 })
+	clock.Advance(time.Second)
+	time.Sleep(20 * time.Millisecond)
+	if got := collector.calls.Load(); got != 1 {
+		cancel()
+		<-done
+		t.Fatalf("retry ignored exponential backoff: calls=%d after 1s", got)
+	}
+	clock.Advance(time.Second)
+	waitFor(t, func() bool { return collector.calls.Load() == 2 })
+	cancel()
+	<-done
+}
+
+func TestSchedulerSkipsMissedIntervalsInsteadOfBursting(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	c := collectorFunc(func(ctx context.Context, _ string) ([]series.Sample, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return []series.Sample{{Metric: "synthetic_value", Unit: "count", Kind: series.Gauge, Time: clock.Now(), Value: 1}}, nil
+	})
+	s := &Scheduler{Tasks: []Task{{ID: "slow", Target: "synthetic", Interval: time.Second, Timeout: time.Second, Collector: c}}, Sink: &testSink{}, Workers: 1, Clock: clock}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
+	clock.Advance(0)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("collector did not start")
+	}
+	clock.Advance(5 * time.Second)
+	close(release)
+	waitFor(t, func() bool { return !s.Status()["slow"].Running && s.Status()["slow"].LastRun.After(time.Time{}) })
+	if got := s.Status()["slow"].MissedRuns; got != 5 {
+		t.Fatalf("missed intervals not accounted: %d", got)
+	}
+	clock.Advance(time.Second)
+	waitFor(t, func() bool { return calls.Load() == 2 })
+	cancel()
+	<-done
+}
+
+func TestSchedulerReportsFullQueue(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	first := collectorFunc(func(ctx context.Context, _ string) ([]series.Sample, error) {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("released")
+	})
+	quick := &testCollector{}
+	tasks := []Task{{ID: "first", Target: "synthetic", Interval: time.Second, Timeout: time.Second, Collector: first}, {ID: "queued", Target: "synthetic", Interval: time.Second, Timeout: time.Second, Collector: quick}, {ID: "saturated", Target: "synthetic", Interval: time.Second, Timeout: time.Second, Collector: quick}}
+	s := &Scheduler{Tasks: tasks, Sink: &testSink{}, Workers: 1, Clock: clock}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
+	clock.Advance(0)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first task did not start")
+	}
+	waitFor(t, func() bool { return s.Status()["saturated"].QueueSaturated > 0 })
+	cancel()
+	close(release)
+	<-done
+}
+
 func waitFor(t *testing.T, condition func() bool) {
 	t.Helper()
 	deadline := time.After(time.Second)

@@ -8,8 +8,13 @@ are rejected.
 
 The engine exposes a duplicate-safe module registry and bounded worker pool.
 Each collection gets a context timeout. A task cannot overlap itself; queue
-pressure skips dispatch until a worker is available. Failures back off up to
-15 minutes and successful runs restore the configured interval. Shutdown
+pressure skips dispatch until a worker is available. Failures double the retry
+delay from the completed failure, capped at 15 minutes; the first retry uses
+the increased delay. Successful runs retain the interval schedule anchored at
+the scheduled dispatch time. If a run misses intervals, the engine skips
+forward to the next future slot instead of bursting catch-up jobs.
+`missed_runs` and `queue_saturated` in collector status expose skipped
+dispatches and a full bounded queue. Shutdown
 cancels active work and waits for workers; collector implementations must
 honor context cancellation.
 
