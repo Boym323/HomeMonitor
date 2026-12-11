@@ -308,6 +308,34 @@ func TestConfigFileVersionDetectsContentChangeWithSameSizeAndMtime(t *testing.T)
 	}
 }
 
+func TestConfigFileVersionDetectsPermissionChangeWithSameContentAndMtime(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "inventory.yaml")
+	if err := os.WriteFile(path, []byte("synthetic config"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := configFileVersion(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	after, err := configFileVersion(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before == after {
+		t.Fatal("permission-only config change was not detected")
+	}
+}
+
 func TestProcessModeDefaultsToCombinedAndRejectsUnknownModes(t *testing.T) {
 	for input, want := range map[string]string{"": "all", "all": "all", "api": "api", "poller": "poller"} {
 		got, err := processMode(input)

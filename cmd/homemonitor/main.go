@@ -589,20 +589,38 @@ func watchConfigWithReady(ctx context.Context, path string, interval time.Durati
 }
 
 func configFileVersion(path string) ([32]byte, error) {
+	pathInfo, err := os.Lstat(path)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	metadata := []byte(fmt.Sprintf("%d:%d:%d:", pathInfo.Mode(), pathInfo.Size(), pathInfo.ModTime().UnixNano()))
+	if pathInfo.Mode()&os.ModeSymlink != 0 {
+		link, err := os.Readlink(path)
+		if err != nil {
+			return [32]byte{}, err
+		}
+		return sha256.Sum256(append(metadata, []byte(link)...)), nil
+	}
+	if !pathInfo.Mode().IsRegular() {
+		return sha256.Sum256(metadata), nil
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return [32]byte{}, err
 	}
 	defer file.Close()
 	info, err := file.Stat()
-	if err != nil {
+	if err != nil || !os.SameFile(pathInfo, info) {
+		if err == nil {
+			err = errors.New("inventory changed while being inspected")
+		}
 		return [32]byte{}, err
 	}
 	data, err := io.ReadAll(io.LimitReader(file, (1<<20)+1))
 	if err != nil {
 		return [32]byte{}, err
 	}
-	metadata := []byte(fmt.Sprintf("%d:%d:", info.Size(), info.ModTime().UnixNano()))
+	metadata = append(metadata, []byte(fmt.Sprintf("%d:%d:", info.Size(), info.ModTime().UnixNano()))...)
 	return sha256.Sum256(append(metadata, data...)), nil
 }
 
