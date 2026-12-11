@@ -13,7 +13,11 @@ import (
 )
 
 func TestUnixControlRoundTripAndSocketPermissions(t *testing.T) {
-	socket := filepath.Join(t.TempDir(), "control.sock")
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(dir, "control.sock")
 	wantStatus := api.RuntimeStatus{
 		Collectors: map[string]any{"synthetic": map[string]any{"running": true}},
 		Devices:    map[string]any{"fixture": map[string]string{"state": "available"}},
@@ -69,7 +73,11 @@ func TestUnixControlRoundTripAndSocketPermissions(t *testing.T) {
 }
 
 func TestNewServerDoesNotReplaceExistingPath(t *testing.T) {
-	socket := filepath.Join(t.TempDir(), "control.sock")
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(dir, "control.sock")
 	if err := os.WriteFile(socket, []byte("preserve"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +103,11 @@ func TestNewServerRequiresPrivateDirectory(t *testing.T) {
 }
 
 func TestControlEndpointsRejectInvalidRequests(t *testing.T) {
-	socket := filepath.Join(t.TempDir(), "control.sock")
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(dir, "control.sock")
 	server, listener, err := NewServer(socket, func() (api.RuntimeStatus, error) {
 		return api.RuntimeStatus{}, nil
 	}, func(limit int) (any, error) { return nil, nil })

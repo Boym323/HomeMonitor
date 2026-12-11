@@ -117,7 +117,7 @@ class SystemdUnitTemplateTest(unittest.TestCase):
         self.assertIn("RuntimeDirectory=homemonitor-control", poller)
         self.assertIn("RuntimeDirectoryMode=0700", poller)
         self.assertIn("HOMEMONITOR_PROCESS_MODE=api", api)
-        self.assertIn("Wants=homemonitor-poller.service", api)
+        self.assertIn("homemonitor-poller.service", api.partition("Wants=")[2].splitlines()[0])
         self.assertIn("After=network.target victoriametrics.service homemonitor-poller.service", api)
         self.assertNotIn("HOMEMONITOR_CONFIG", api)
         self.assertNotIn("HOMEMONITOR_DATA_DIR", api)
