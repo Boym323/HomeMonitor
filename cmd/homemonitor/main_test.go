@@ -483,6 +483,51 @@ func TestConfigFileVersionDetectsContentChangeWithSameSizeAndMtime(t *testing.T)
 	}
 }
 
+func TestPollerOwnershipLockIsExclusiveAndReleased(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := os.Chmod(dataDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	first, err := acquirePollerOwnership(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acquirePollerOwnership(dataDir); err == nil {
+		t.Fatal("second poller acquired the same persistent data directory")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := acquirePollerOwnership(dataDir)
+	if err != nil {
+		t.Fatalf("ownership lock remained held after close: %v", err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPollerOwnershipRejectsUnsafePathAndLockFile(t *testing.T) {
+	unsafeDir := t.TempDir()
+	if err := os.Chmod(unsafeDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acquirePollerOwnership(unsafeDir); err == nil {
+		t.Fatal("poller accepted a group-accessible data directory")
+	}
+
+	dataDir := t.TempDir()
+	if err := os.Chmod(dataDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("outside", filepath.Join(dataDir, ".poller.lock")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acquirePollerOwnership(dataDir); err == nil {
+		t.Fatal("poller followed a symlink ownership lock")
+	}
+}
+
 func TestConfigFileVersionDetectsPermissionChangeWithSameContentAndMtime(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "inventory.yaml")
 	if err := os.WriteFile(path, []byte("synthetic config"), 0600); err != nil {

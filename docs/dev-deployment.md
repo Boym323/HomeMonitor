@@ -81,6 +81,16 @@ own runtime DEV acceptance before replacing the running combined unit.
 Templates and sanitized environment examples are included in build artifacts;
 review and install them only in a separately approved DEV change.
 
+Combined and poller-only processes acquire a nonblocking exclusive lock at
+`.poller.lock` in the private persistent data directory before opening the
+incident journal, metric queue, or scheduler checkpoint. A second poller using
+that directory exits instead of sharing writable state. The API-only process
+does not acquire this lock. The lock file is owned by the service identity and
+must remain a regular mode-0600 file in a mode-0700 data directory; the kernel
+releases the lock when the process exits. Unit and CI coverage does not replace
+checking the installed directory ownership and lock behavior during DEV runtime
+acceptance.
+
 ## Explicit update with automatic rollback
 
 Build each artifact into a new, immutable directory under

@@ -116,6 +116,11 @@ func runAll() {
 	if dataDir == "" {
 		log.Fatal("HOMEMONITOR_DATA_DIR is required for the persistent metric queue")
 	}
+	ownership, err := acquirePollerOwnership(dataDir)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer ownership.Close()
 	var incidentJournal alerts.Journal
 	if dataDir != "" {
 		journal, err := alerts.NewFileJournal(filepath.Join(dataDir, "incidents.jsonl"))
@@ -258,9 +263,15 @@ func runSeparated(mode string) {
 	var workerFailure <-chan error
 	var controlServer *http.Server
 	var server *http.Server
+	var pollerOwnership *os.File
 	if mode == "poller" {
 		var err error
 		var configVersion [32]byte
+		pollerOwnership, err = acquirePollerOwnership(os.Getenv("HOMEMONITOR_DATA_DIR"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer pollerOwnership.Close()
 		scheduler, alertProcessor, metricQueue, configVersion, err = newPoller(vmURL)
 		if err != nil {
 			log.Fatal(err)
