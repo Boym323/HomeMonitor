@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -85,7 +86,7 @@ class UpdateReleaseTest(unittest.TestCase):
     def test_rejects_special_file_in_release(self):
         fifo = self.candidate / "web" / "unexpected-pipe"
         fifo.parent.mkdir(exist_ok=True)
-        fifo.mkfifo()
+        os.mkfifo(fifo)
         with self.assertRaisesRegex(ValueError, "candidate"):
             self.update()
         self.runner.assert_not_called()
