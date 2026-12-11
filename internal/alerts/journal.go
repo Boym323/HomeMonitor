@@ -24,6 +24,7 @@ type FileJournal struct {
 
 type journalReadFile interface {
 	io.Reader
+	io.ReaderAt
 	io.Closer
 	Stat() (os.FileInfo, error)
 }
@@ -92,9 +93,16 @@ func (j *FileJournal) readRecent(limit int) ([]Event, error) {
 	snapshotSize := info.Size()
 	j.mu.Unlock()
 	defer f.Close()
+	start := int64(0)
+	if limit > 0 {
+		start, err = recentJournalStart(f, snapshotSize, limit)
+		if err != nil {
+			return nil, err
+		}
+	}
 	out := make([]Event, 0)
 	next, seen := 0, 0
-	scan := bufio.NewScanner(io.LimitReader(f, snapshotSize))
+	scan := bufio.NewScanner(io.NewSectionReader(f, start, snapshotSize-start))
 	scan.Buffer(make([]byte, 4096), 1<<20)
 	for scan.Scan() {
 		var e Event
@@ -119,6 +127,37 @@ func (j *FileJournal) readRecent(limit int) ([]Event, error) {
 		out = append(out[next:], out[:next]...)
 	}
 	return out, nil
+}
+
+func recentJournalStart(file io.ReaderAt, size int64, limit int) (int64, error) {
+	if size <= 0 || limit <= 0 {
+		return 0, nil
+	}
+	const scanBlock = 32 * 1024
+	remaining := limit
+	for end := size; end > 0; {
+		start := end - scanBlock
+		if start < 0 {
+			start = 0
+		}
+		chunk := make([]byte, end-start)
+		n, err := file.ReadAt(chunk, start)
+		if err != nil && err != io.EOF {
+			return 0, err
+		}
+		chunk = chunk[:n]
+		for i := len(chunk) - 1; i >= 0; i-- {
+			if chunk[i] != '\n' || start+int64(i) == size-1 {
+				continue
+			}
+			remaining--
+			if remaining == 0 {
+				return start + int64(i) + 1, nil
+			}
+		}
+		end = start
+	}
+	return 0, nil
 }
 
 func (j *FileJournal) Append(e Event) error {
