@@ -33,6 +33,22 @@ class BenchmarkHelpersTest(unittest.TestCase):
         self.assertIsNotNone(elapsed)
         self.assertEqual(result, (1, 1))
 
+    def test_daily_window_benchmark_uses_next_utc_boundary(self):
+        now = 1_796_986_356
+        self.assertEqual(benchmark.next_utc_day_boundary(now), 1_797_033_600)
+
+    def test_benchmark_data_path_must_match_process_storage_path(self):
+        configured = benchmark.configured_storage_dir(["victoria-metrics", "-storageDataPath=/var/lib/vm-bench"])
+        self.assertEqual(configured, Path("/var/lib/vm-bench"))
+        self.assertIsNone(benchmark.configured_storage_dir(["victoria-metrics", "-httpListenAddr=127.0.0.1:8428"]))
+
+    def test_stream_aggregation_output_samples_are_read_by_rule_position(self):
+        exposition = '\n'.join([
+            'vm_streamaggr_output_samples_total{outputs="increase_prometheus",name="none",path="/etc/homemonitor/aggregation.yaml",url="global",position="4"} 48',
+            'vm_streamaggr_output_samples_total{outputs="sum_samples,count_samples,min,max",name="none",path="/etc/homemonitor/aggregation.yaml",url="global",position="3"} 192',
+        ])
+        self.assertEqual(benchmark.stream_aggregation_output_samples(exposition), {"4": 48.0, "3": 192.0})
+
     def test_concurrent_writer_measurement_overlaps_all_workers(self):
         lock = threading.Lock()
         active = 0

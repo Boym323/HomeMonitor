@@ -153,6 +153,32 @@ bytes are not host physical I/O. It does not measure 1-hour or 24-hour rollup
 cost or long-term retention sizing. Keep the synthetic data for inspection;
 do not clear an existing data directory to prepare the probe.
 
+## Live UTC rollup-boundary probe
+
+To observe real 1-hour and 24-hour stream-window flushes without changing the
+machine clock, run this only against an isolated loopback DEV instance with
+the example six-rule config and a 512 MiB cgroup memory limit. It writes one
+synthetic 24-device sample (9,600 gauge and counter rows) per minute until the
+next UTC midnight, then waits up to 60 seconds for the hourly and daily count
+rollups. Depending on the start time, this runs for several hours. It measures
+the remainder of the current UTC day's 24-hour bucket, not a full-day input
+period. The script checks the VM storage path, disk-backed filesystem, and
+2 GiB free-space reserve before writing. Synthetic rows remain in the VM data
+directory; do not delete or clear existing data.
+
+```sh
+python3 scripts/benchmark-vm-rollups.py \
+  --url http://127.0.0.1:18429 \
+  --pid "$VM_PID" \
+  --data-dir /absolute/path/on/dev-disk/vm-window-bench-data \
+  --daily-window-only
+```
+
+The probe reports import latency, sampled VM CPU/RSS/write bytes, cgroup
+memory, data-directory growth, inserted rows, and output-sample counts for
+each configured stream rule. Host physical I/O and long-term retention remain
+outside this measurement.
+
 ## Offline DEV backup and restore
 
 For a consistent archive, stop both HomeMonitor and VictoriaMetrics first.

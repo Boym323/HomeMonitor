@@ -33,6 +33,9 @@ QUERY_LIMIT_CHUNK_SAMPLES = 5000
 QUERY_LIMIT_RESPONSE_BYTES = 16 << 20
 QUERY_LIMIT_MEMORY_BYTES = 512 << 20
 QUERY_LIMIT_WARMUP_TIMEOUT_SECONDS = 30
+DAILY_WINDOW_SAMPLE_PERIOD_SECONDS = 60
+DAILY_WINDOW_DEVICES = 24
+DAILY_WINDOW_SERIES_PER_KIND = 200
 
 
 def local_origin(raw: str) -> str:
@@ -77,6 +80,26 @@ def query_response_summary(data: bytes, max_series: int, max_points_per_series: 
             raise ValueError("VictoriaMetrics query point limit exceeded")
         points += len(values)
     return len(result), points, len(data)
+
+
+def next_utc_day_boundary(unix_seconds: int) -> int:
+    return (unix_seconds // 86400 + 1) * 86400
+
+
+def stream_aggregation_output_samples(exposition: str) -> dict[str, float]:
+    samples = {}
+    for line in exposition.splitlines():
+        if not line.startswith("vm_streamaggr_output_samples_total{"):
+            continue
+        sample, separator, raw_value = line.rpartition(" ")
+        match = re.search(r'(?:\{|,)position="([1-6])"(?:,|\})', sample)
+        if not separator or match is None:
+            continue
+        try:
+            samples[match.group(1)] = float(raw_value)
+        except ValueError:
+            continue
+    return samples
 
 
 def wait_for_query_response(fetch, expected_series: int, expected_points: int, timeout: float, interval: float = 1.0):
@@ -218,6 +241,20 @@ def process_sample(pid: int) -> dict[str, int]:
     return {"cpu_ticks": ticks, "rss_kib": rss_kib, "write_bytes": int(io.get("write_bytes", "0"))}
 
 
+def configured_storage_dir(command: list[str]) -> Path | None:
+    for argument in command:
+        if argument.startswith("-storageDataPath="):
+            return Path(argument.partition("=")[2])
+    return None
+
+
+def require_process_data_dir(pid: int, data_dir: Path) -> None:
+    command = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
+    configured = configured_storage_dir(command)
+    if configured is None or configured.resolve() != data_dir.resolve():
+        raise ValueError("--data-dir must match the selected VictoriaMetrics process storage path")
+
+
 def directory_bytes(path: str | None) -> int | None:
     if path is None:
         return None
@@ -316,6 +353,7 @@ def query_limit_history(metric: str, start_ms: int):
 
 
 def run_query_limit_probe(base: str, pid: int, data_dir: Path) -> dict[str, object]:
+    require_process_data_dir(pid, data_dir)
     disk_before = validate_data_dir(data_dir)
     memory_max, memory_before, memory_peak_before = query_cgroup(pid)
     process_before = process_sample(pid)
@@ -415,6 +453,99 @@ def run_query_limit_probe(base: str, pid: int, data_dir: Path) -> dict[str, obje
     }
 
 
+def run_daily_window_probe(base: str, pid: int, data_dir: Path) -> dict[str, object]:
+    require_process_data_dir(pid, data_dir)
+    disk_before = validate_data_dir(data_dir)
+    memory_max, memory_before, memory_peak_before = query_cgroup(pid)
+    process_before = process_sample(pid)
+    size_before = directory_bytes(str(data_dir))
+    rows_before = storage_inserted_rows(base)
+    metrics_before = stream_aggregation_output_samples(request(base, "/metrics").decode("utf-8", errors="replace"))
+    suffix = f"{os.getpid():x}{time.time_ns() & 0xFFFFFF:x}"
+    gauge = f"hm_a4_window_gauge_{suffix}"
+    counter = f"hm_a4_window_counter_total_{suffix}"
+    next_sample = (int(time.time()) // DAILY_WINDOW_SAMPLE_PERIOD_SECONDS + 1) * DAILY_WINDOW_SAMPLE_PERIOD_SECONDS
+    boundary = next_utc_day_boundary(int(time.time()))
+    if boundary - next_sample < 2 * DAILY_WINDOW_SAMPLE_PERIOD_SECONDS:
+        raise ValueError("daily-window probe needs at least two minutes before the next UTC day boundary")
+    latencies: list[float] = []
+    rss_samples: list[int] = []
+    samples_written = 0
+    sample_index = 0
+    print(json.dumps({"status": "daily_window_started", "series_per_kind": DAILY_WINDOW_DEVICES * DAILY_WINDOW_SERIES_PER_KIND, "first_sample_utc": next_sample, "close_boundary_utc": boundary, "end_in_seconds": boundary - int(time.time())}, sort_keys=True), flush=True)
+    while next_sample <= boundary:
+        delay = next_sample - time.time()
+        if delay > 0:
+            time.sleep(delay)
+        if time.time() - next_sample > DAILY_WINDOW_SAMPLE_PERIOD_SECONDS // 2:
+            raise RuntimeError("daily-window probe missed a sample deadline by more than 30 seconds")
+        lines = make_lines(gauge, counter, next_sample * 1000, sample_index % len(SAMPLE_VALUES))
+        for offset in range(0, len(lines), CHUNK_SAMPLES):
+            disk = validate_data_dir(data_dir)
+            if disk["available_bytes"] < MIN_FREE_BYTES + BENCHMARK_HEADROOM_BYTES:
+                raise RuntimeError("daily-window probe stopped to preserve the 2 GiB free-space reserve")
+            payload = b"".join(lines[offset:offset + CHUNK_SAMPLES])
+            started = time.perf_counter()
+            request(base, "/api/v1/import/prometheus", body=payload)
+            latencies.append(time.perf_counter() - started)
+            samples_written += len(lines[offset:offset + CHUNK_SAMPLES])
+            rss_samples.append(process_sample(pid)["rss_kib"])
+        sample_index += 1
+        if sample_index % 15 == 0:
+            print(json.dumps({"status": "daily_window_progress", "samples": samples_written, "sample_minutes": sample_index, "utc": int(time.time()), "free_bytes": validate_data_dir(data_dir)["available_bytes"]}, sort_keys=True), flush=True)
+        next_sample += DAILY_WINDOW_SAMPLE_PERIOD_SECONDS
+
+    deadline = time.monotonic() + 60
+    gauge_1h = []
+    gauge_24h = []
+    while time.monotonic() < deadline:
+        gauge_1h = exported_values(base, gauge + ":1h_count_samples", "synthetic-00", "000")
+        gauge_24h = exported_values(base, gauge + ":24h_count_samples", "synthetic-00", "000")
+        if gauge_1h and gauge_24h:
+            break
+        time.sleep(2)
+    if not gauge_1h or not gauge_24h:
+        raise ValueError(f"UTC boundary closed without both gauge count rollups: 1h={gauge_1h}, 24h={gauge_24h}")
+
+    process_after = process_sample(pid)
+    memory_max_after, memory_after, memory_peak_after = query_cgroup(pid)
+    disk_after = validate_data_dir(data_dir)
+    size_after = directory_bytes(str(data_dir))
+    rows_after = storage_inserted_rows(base)
+    metrics_after = stream_aggregation_output_samples(request(base, "/metrics").decode("utf-8", errors="replace"))
+    output_delta = {position: metrics_after.get(position, 0) - metrics_before.get(position, 0) for position in ("1", "2", "3", "4", "5", "6")}
+    tick_rate = os.sysconf("SC_CLK_TCK")
+    return {
+        "status": "pass",
+        "synthetic": True,
+        "devices": DAILY_WINDOW_DEVICES,
+        "series_per_device_per_kind": DAILY_WINDOW_SERIES_PER_KIND,
+        "sample_period_seconds": DAILY_WINDOW_SAMPLE_PERIOD_SECONDS,
+        "sample_minutes": sample_index,
+        "samples_written": samples_written,
+        "utc_close_boundary": boundary,
+        "import_latency_s": {"p50": statistics.median(latencies), "p95": percentile(latencies, 0.95)},
+        "rollup_output_samples_delta_by_rule_position": output_delta,
+        "verified_single_series_count_rollups": {"1h": gauge_1h, "24h": gauge_24h},
+        "victoriametrics": {
+            "cpu_seconds_delta": (process_after["cpu_ticks"] - process_before["cpu_ticks"]) / tick_rate,
+            "rss_kib_sampled_max": max(rss_samples + [process_before["rss_kib"], process_after["rss_kib"]]),
+            "process_write_bytes_delta": process_after["write_bytes"] - process_before["write_bytes"],
+            "vm_rows_inserted_prometheus_delta": rows_after - rows_before if rows_before is not None and rows_after is not None else None,
+            "data_dir_bytes_delta": size_after - size_before if size_before is not None and size_after is not None else None,
+            "memory_max_bytes": memory_max_after,
+            "memory_current_before_bytes": memory_before,
+            "memory_current_after_bytes": memory_after,
+            "memory_peak_before_bytes": memory_peak_before,
+            "memory_peak_after_bytes": memory_peak_after,
+            "free_bytes_before": disk_before["available_bytes"],
+            "free_bytes_after": disk_after["available_bytes"],
+            "filesystem_type": disk_before["filesystem_type"],
+        },
+        "limitations": ["The 24h bucket spans the remainder of the current UTC day in this bounded run; the VM's full-day wall-clock interval itself is not accelerated."],
+    }
+
+
 def exported_values(base: str, metric: str, device: str, series: str) -> list[float]:
     selector = f'{{__name__="{metric}",device="{device}",series="{series}"}}'
     data = request(base, "/api/v1/export", [("match[]", selector)])
@@ -442,6 +573,7 @@ def main() -> None:
     parser.add_argument("--max-wait-seconds", type=int, default=900)
     parser.add_argument("--concurrency-only", action="store_true", help="run only the bounded four-writer DEV disk probe")
     parser.add_argument("--query-limit-only", action="store_true", help="profile four concurrent 200-series x 1500-point queries under the VM cgroup limit")
+    parser.add_argument("--daily-window-only", action="store_true", help="write synthetic 24-device samples until the next UTC day boundary to measure 1h/24h rollup flushes")
     args = parser.parse_args()
     if args.pid < 2 or not 1 <= args.max_wait_seconds <= 1800:
         parser.error("pid or max-wait-seconds is outside the allowed range")
@@ -464,6 +596,13 @@ def main() -> None:
             print(json.dumps(run_query_limit_probe(base, args.pid, args.data_dir), sort_keys=True))
         except (OSError, RuntimeError, ValueError) as exc:
             raise SystemExit(f"query-limit probe failed: {exc}") from exc
+        return
+
+    if args.daily_window_only:
+        try:
+            print(json.dumps(run_daily_window_probe(base, args.pid, args.data_dir), sort_keys=True))
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise SystemExit(f"daily-window probe failed: {exc}") from exc
         return
 
     suffix = f"{os.getpid():x}{time.time_ns() & 0xFFFFFF:x}"
