@@ -397,7 +397,7 @@ def _open_update_lock(path):
 
 
 def update_release(
-    root, candidate, service, health_url, status_url, timeout=30, *, config_path="", data_dir="",
+    root, candidate, service, health_url, status_url, timeout=120, *, config_path="", data_dir="",
     minimum_free_bytes=2 << 30, runner=None, health_check=None, status_check=None,
     candidate_check=None, checkpoint_check=None, collection_check=None,
 ):
@@ -483,7 +483,7 @@ def main():
     parser.add_argument("--status-url", required=True, help="HTTP loopback /api/v1/status endpoint")
     parser.add_argument("--config", required=True, help="external collector inventory for offline preflight")
     parser.add_argument("--data-dir", required=True, help="private persistent data directory for queue and scheduler state")
-    parser.add_argument("--timeout", type=float, default=30, help="candidate readiness-check budget in seconds")
+    parser.add_argument("--timeout", type=float, default=120, help="candidate readiness-check budget in seconds; maximum 300")
     parser.add_argument("--minimum-free-bytes", type=int, default=2 << 30, help="minimum free filesystem space required before activation")
     args = parser.parse_args()
     update_release(args.root, args.candidate, args.service, args.health_url, args.status_url, args.timeout, config_path=args.config, data_dir=args.data_dir, minimum_free_bytes=args.minimum_free_bytes)

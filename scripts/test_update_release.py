@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -74,6 +75,16 @@ class UpdateReleaseTest(unittest.TestCase):
         self.status_check.assert_called_with("http://127.0.0.1:8080/api/v1/status")
         self.checkpoint_check.assert_called_once()
         self.collection_check.assert_called_once()
+
+    def test_cli_default_readiness_budget_exceeds_common_poll_intervals(self):
+        with patch.object(sys, "argv", [
+            "deploy_update.py", "--root", "/synthetic/install", "--candidate", "/synthetic/release",
+            "--service", "homemonitor-poller.service", "--health-url", "http://127.0.0.1/healthz",
+            "--status-url", "http://127.0.0.1/status", "--config", "/synthetic/config.yaml",
+            "--data-dir", "/synthetic/data",
+        ]), patch.object(deploy_update, "update_release") as update:
+            deploy_update.main()
+        self.assertEqual(update.call_args.args[5], 120)
 
     def test_api_update_does_not_require_poller_handoff_checkpoint(self):
         self.checkpoint_check.return_value = False
