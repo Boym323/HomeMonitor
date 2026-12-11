@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -105,7 +106,8 @@ func runAll() {
 	if err := api.ValidateStorageURL(vmURL); err != nil {
 		log.Fatal(err)
 	}
-	inventory, err := loadInventory(os.Getenv("HOMEMONITOR_CONFIG"))
+	configPath := os.Getenv("HOMEMONITOR_CONFIG")
+	inventory, configVersion, err := loadInventorySnapshot(configPath)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -214,9 +216,8 @@ func runAll() {
 		}
 	}()
 	workersDone := combineWorkerResults(schedulerDone, queueDone)
-	configPath := os.Getenv("HOMEMONITOR_CONFIG")
 	if configPath != "" {
-		go watchConfig(runCtx, configPath, 2*time.Second, func() error {
+		go watchConfigFromVersion(runCtx, configPath, 2*time.Second, configVersion, func() error {
 			return reloadPollerConfig(runCtx, configPath, scheduler, alertProcessor)
 		})
 	}
@@ -290,7 +291,8 @@ func runSeparated(mode string) {
 	var server *http.Server
 	if mode == "poller" {
 		var err error
-		scheduler, alertProcessor, metricQueue, err = newPoller(vmURL)
+		var configVersion [32]byte
+		scheduler, alertProcessor, metricQueue, configVersion, err = newPoller(vmURL)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -315,7 +317,7 @@ func runSeparated(mode string) {
 		workersDone = combineWorkerResults(schedulerDone, queueDone)
 		configPath := os.Getenv("HOMEMONITOR_CONFIG")
 		if configPath != "" {
-			go watchConfig(runCtx, configPath, 2*time.Second, func() error {
+			go watchConfigFromVersion(runCtx, configPath, 2*time.Second, configVersion, func() error {
 				return reloadPollerConfig(runCtx, configPath, scheduler, alertProcessor)
 			})
 		}
@@ -389,39 +391,40 @@ func runSeparated(mode string) {
 	}
 }
 
-func newPoller(vmURL string) (*engine.Scheduler, *alerts.Processor, *metricqueue.Queue, error) {
-	inventory, err := loadInventory(os.Getenv("HOMEMONITOR_CONFIG"))
+func newPoller(vmURL string) (*engine.Scheduler, *alerts.Processor, *metricqueue.Queue, [32]byte, error) {
+	configPath := os.Getenv("HOMEMONITOR_CONFIG")
+	inventory, configVersion, err := loadInventorySnapshot(configPath)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, [32]byte{}, err
 	}
 	dataDir := os.Getenv("HOMEMONITOR_DATA_DIR")
 	if dataDir == "" {
-		return nil, nil, nil, errors.New("HOMEMONITOR_DATA_DIR is required for the persistent metric queue")
+		return nil, nil, nil, [32]byte{}, errors.New("HOMEMONITOR_DATA_DIR is required for the persistent metric queue")
 	}
 	var incidentJournal alerts.Journal
 	if dataDir != "" {
 		journal, err := alerts.NewFileJournal(filepath.Join(dataDir, "incidents.jsonl"))
 		if err != nil {
-			return nil, nil, nil, errors.New("incident journal unavailable")
+			return nil, nil, nil, [32]byte{}, errors.New("incident journal unavailable")
 		}
 		incidentJournal = journal
 	}
 	alertProcessor, err := alerts.New(inventory.AlertRules, incidentJournal)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, [32]byte{}, err
 	}
 	tasks, err := buildTasks(inventory)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, [32]byte{}, err
 	}
 	metricQueue, err := metricqueue.Open(filepath.Join(dataDir, "metric-queue"), 64<<20, victoria.Client{BaseURL: vmURL})
 	if err != nil {
-		return nil, nil, nil, errors.New("persistent metric queue unavailable")
+		return nil, nil, nil, [32]byte{}, errors.New("persistent metric queue unavailable")
 	}
 	stateStore, err := engine.NewFileStateStore(filepath.Join(dataDir, "scheduler-state.json"))
 	if err != nil {
 		_ = metricQueue.Close()
-		return nil, nil, nil, errors.New("scheduler state store unavailable")
+		return nil, nil, nil, [32]byte{}, errors.New("scheduler state store unavailable")
 	}
 	var scheduler *engine.Scheduler
 	metricSink := engine.Sink(metricQueue)
@@ -443,7 +446,7 @@ func newPoller(vmURL string) (*engine.Scheduler, *alerts.Processor, *metricqueue
 			}
 		},
 	}
-	return scheduler, alertProcessor, metricQueue, nil
+	return scheduler, alertProcessor, metricQueue, configVersion, nil
 }
 
 func quiesceScheduler(scheduler *engine.Scheduler) {
@@ -545,10 +548,6 @@ func reloadPollerConfig(ctx context.Context, path string, scheduler *engine.Sche
 	return nil
 }
 
-func watchConfig(ctx context.Context, path string, interval time.Duration, reload func() error) {
-	watchConfigWithReady(ctx, path, interval, reload, nil)
-}
-
 func watchConfigWithReady(ctx context.Context, path string, interval time.Duration, reload func() error, ready chan<- struct{}) {
 	if interval <= 0 {
 		return
@@ -556,6 +555,17 @@ func watchConfigWithReady(ctx context.Context, path string, interval time.Durati
 	observed, err := configFileVersion(path)
 	if err != nil {
 		log.Print("configuration watcher cannot stat inventory")
+		return
+	}
+	watchConfigLoop(ctx, path, interval, observed, reload, ready)
+}
+
+func watchConfigFromVersion(ctx context.Context, path string, interval time.Duration, initialVersion [32]byte, reload func() error) {
+	watchConfigLoop(ctx, path, interval, initialVersion, reload, nil)
+}
+
+func watchConfigLoop(ctx context.Context, path string, interval time.Duration, observed [32]byte, reload func() error, ready chan<- struct{}) {
+	if interval <= 0 {
 		return
 	}
 	if ready != nil {
@@ -627,8 +637,13 @@ func configFileVersion(path string) ([32]byte, error) {
 		}
 		return [32]byte{}, err
 	}
-	metadata = append(metadata, []byte(fmt.Sprintf("%d:%d:", info.Size(), info.ModTime().UnixNano()))...)
-	return sha256.Sum256(append(metadata, data...)), nil
+	return inventoryFileVersion(pathInfo, info, data), nil
+}
+
+func inventoryFileVersion(pathInfo, fileInfo os.FileInfo, data []byte) [32]byte {
+	metadata := []byte(fmt.Sprintf("%d:%d:%d:", pathInfo.Mode(), pathInfo.Size(), pathInfo.ModTime().UnixNano()))
+	metadata = append(metadata, []byte(fmt.Sprintf("%d:%d:", fileInfo.Size(), fileInfo.ModTime().UnixNano()))...)
+	return sha256.Sum256(append(metadata, data...))
 }
 
 func shutdownService(server *http.Server, cancelScheduler context.CancelFunc, schedulerDone <-chan error, timeout time.Duration) error {
@@ -685,29 +700,40 @@ func shutdownProcesses(server, controlServer *http.Server, cancelScheduler conte
 }
 
 func loadInventory(path string) (config.Inventory, error) {
+	inventory, _, err := loadInventorySnapshot(path)
+	return inventory, err
+}
+
+func loadInventorySnapshot(path string) (config.Inventory, [32]byte, error) {
 	var inventory config.Inventory
+	var version [32]byte
 	if path != "" {
 		info, err := os.Lstat(path)
 		if err != nil || !privateRegularInventory(info) {
-			return inventory, fmt.Errorf("collector inventory unavailable")
+			return inventory, version, fmt.Errorf("collector inventory unavailable")
 		}
 		file, err := os.Open(path)
 		if err != nil {
-			return inventory, fmt.Errorf("collector inventory unavailable")
+			return inventory, version, fmt.Errorf("collector inventory unavailable")
 		}
 		defer file.Close()
 		openedInfo, err := file.Stat()
 		if err != nil || !samePrivateInventoryFile(info, openedInfo) || !sameFileSnapshot(info, openedInfo) {
-			return inventory, fmt.Errorf("collector inventory unavailable")
+			return inventory, version, fmt.Errorf("collector inventory unavailable")
 		}
-		inventory, err = config.Load(file)
+		data, err := io.ReadAll(io.LimitReader(file, (1<<20)+1))
 		if err != nil {
-			return inventory, fmt.Errorf("collector inventory is invalid")
+			return inventory, version, fmt.Errorf("collector inventory unavailable")
 		}
 		afterInfo, err := file.Stat()
 		if err != nil || !samePrivateInventoryFile(openedInfo, afterInfo) || !sameFileSnapshot(openedInfo, afterInfo) {
-			return inventory, fmt.Errorf("collector inventory changed while being read")
+			return inventory, version, fmt.Errorf("collector inventory changed while being read")
 		}
+		inventory, err = config.Load(bytes.NewReader(data))
+		if err != nil {
+			return inventory, version, fmt.Errorf("collector inventory is invalid")
+		}
+		version = inventoryFileVersion(info, openedInfo, data)
 	} else {
 		inventory = config.Inventory{Collectors: []config.Collector{{ID: "self-process", Module: "self", Target: "home-monitor", Interval: config.Duration(30 * time.Second), Timeout: config.Duration(5 * time.Second)}}}
 	}
@@ -721,9 +747,9 @@ func loadInventory(path string) (config.Inventory, error) {
 		inventory.Collectors = append(inventory.Collectors, config.Collector{ID: "self-process", Module: "self", Target: "home-monitor", Interval: config.Duration(30 * time.Second), Timeout: config.Duration(5 * time.Second)})
 	}
 	if err := inventory.Validate(); err != nil {
-		return inventory, fmt.Errorf("collector inventory is invalid")
+		return inventory, version, fmt.Errorf("collector inventory is invalid")
 	}
-	return inventory, nil
+	return inventory, version, nil
 }
 
 func privateRegularInventory(info os.FileInfo) bool {

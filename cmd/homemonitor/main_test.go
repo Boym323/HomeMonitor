@@ -243,6 +243,51 @@ func TestLoadInventoryAddsSelfAlongsideHTTPJSON(t *testing.T) {
 	}
 }
 
+func TestLoadInventorySnapshotReturnsWatcherBaseline(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "inventory.yaml")
+	data := []byte("collectors:\n  - id: self\n    module: self\n    target: monitor\n    interval: 30s\n    timeout: 5s\n")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	inventory, loadedVersion, err := loadInventorySnapshot(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentVersion, err := configFileVersion(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inventory.Collectors) == 0 || loadedVersion != currentVersion {
+		t.Fatalf("loaded inventory and watcher baseline disagree: collectors=%d loaded=%x current=%x", len(inventory.Collectors), loadedVersion, currentVersion)
+	}
+}
+
+func TestConfigWatcherDetectsChangeAfterInventoryWasLoaded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "inventory.yaml")
+	if err := os.WriteFile(path, []byte("loaded configuration"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loadedVersion, err := configFileVersion(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("configuration changed before watcher start"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reloaded := make(chan struct{})
+	go watchConfigFromVersion(ctx, path, 10*time.Millisecond, loadedVersion, func() error {
+		close(reloaded)
+		return nil
+	})
+	select {
+	case <-reloaded:
+	case <-time.After(time.Second):
+		t.Fatal("watcher ignored a change made after the initial inventory load")
+	}
+}
+
 func TestBuildTasksFingerprintsEffectiveCollectorConfiguration(t *testing.T) {
 	base := config.Inventory{Collectors: []config.Collector{{ID: "self", Module: "self", Target: "monitor", Interval: config.Duration(30 * time.Second), Timeout: config.Duration(5 * time.Second)}}}
 	first, err := buildTasks(base)
