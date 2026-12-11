@@ -34,6 +34,16 @@ class ExportedPointsTest(unittest.TestCase):
             ACCEPTANCE.parse_exported_points(response, "synthetic")
 
 
+class APIFallbackResponseTest(unittest.TestCase):
+    def test_graph_parser_finds_expected_maximum_and_skips_gaps(self):
+        response = b'{"status":"success","data":{"resultType":"homemonitor","result":[{"max":[[1,null],[2,"999"]]}]}}'
+        self.assertTrue(ACCEPTANCE.graph_contains_max(response, 999))
+
+    def test_graph_parser_does_not_accept_missing_maximum(self):
+        response = b'{"status":"success","data":{"resultType":"homemonitor","result":[{"max":[[1,"1"]]}]}}'
+        self.assertFalse(ACCEPTANCE.graph_contains_max(response, 999))
+
+
 class LateWindowScheduleTest(unittest.TestCase):
     def test_interval_milliseconds_bounds_supported_units(self):
         for raw, expected in (("250ms", 250), ("5s", 5000), ("5m", 300000), ("1h", 3600000)):

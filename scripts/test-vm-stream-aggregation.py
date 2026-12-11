@@ -2,6 +2,7 @@
 """Verify gauge rollups and counter resets on an isolated vmsingle instance."""
 
 import argparse
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -14,7 +15,7 @@ from urllib.request import Request, urlopen
 def local_origin(raw: str) -> str:
     parsed = urlsplit(raw)
     if parsed.scheme != "http" or parsed.username or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
-        raise ValueError("VictoriaMetrics URL must be a plain local HTTP origin")
+        raise ValueError("URL must be a plain local HTTP origin")
     if parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
         raise ValueError("synthetic aggregation test is restricted to loopback")
     return raw.rstrip("/")
@@ -77,6 +78,39 @@ def parse_exported_points(data: bytes, device: str) -> list[tuple[int, float]]:
     return points
 
 
+def graph_contains_max(data: bytes, expected: float) -> bool:
+    response = json.loads(data)
+    if not isinstance(response, dict) or response.get("status") != "success":
+        raise ValueError("HomeMonitor API returned an unsuccessful graph response")
+    result = response.get("data", {}).get("result")
+    if not isinstance(result, list):
+        raise ValueError("HomeMonitor API returned an invalid graph result")
+    for series in result:
+        if not isinstance(series, dict) or not isinstance(series.get("max"), list):
+            continue
+        for point in series["max"]:
+            if not isinstance(point, list) or len(point) < 2 or point[1] is None:
+                continue
+            try:
+                value = float(point[1])
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value) and math.isclose(value, expected, rel_tol=1e-9, abs_tol=1e-9):
+                return True
+    return False
+
+
+def api_contains_max(base: str, metric: str, device: str, from_ms: int, to_ms: int, expected: float) -> bool:
+    from_time = datetime.fromtimestamp(from_ms / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
+    to_time = datetime.fromtimestamp(to_ms / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
+    query = urlencode({"metric": metric, "device": device, "from": from_time, "to": to_time, "width": "1500", "kind": "gauge"})
+    with urlopen(Request(base + "/api/v1/metrics?" + query), timeout=5) as response:
+        data = response.read((2 << 20) + 1)
+        if response.status != 200 or len(data) > 2 << 20:
+            raise RuntimeError("HomeMonitor API returned an invalid response")
+    return graph_contains_max(data, expected)
+
+
 def exported_points(base: str, metric: str, device: str) -> list[tuple[int, float]]:
     data = request(base, "/api/v1/export", {"match[]": metric, "extra_label": f"device={device}"})
     return parse_exported_points(data, device)
@@ -93,11 +127,16 @@ def close(actual: float, expected: float) -> bool:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default=os.environ.get("HOMEMONITOR_VICTORIA_URL", "http://127.0.0.1:8428"))
+    parser.add_argument("--api-url", help="loopback HomeMonitor API origin for optional raw-fallback verification")
     parser.add_argument("--interval", default="5m", help="interval used by the loaded stream aggregation config")
     parser.add_argument("--wait-seconds", type=int, default=600)
     parser.add_argument(
         "--check-late-window", action="store_true",
         help="verify on an isolated VM that a sample from a closed window does not enter a later rollup",
+    )
+    parser.add_argument(
+        "--check-api-fallback", action="store_true",
+        help="verify the HomeMonitor API returns a retained late raw sample omitted from its rollup",
     )
     args = parser.parse_args()
     try:
@@ -108,7 +147,12 @@ def main() -> None:
         parser.error("interval or wait-seconds is outside the allowed range")
     if args.check_late_window and interval_ms > 5 * 60 * 1000:
         parser.error("late-window check supports intervals up to 5m; use a throwaway VM with a shorter matching rule")
+    if args.check_api_fallback and not args.api_url:
+        parser.error("--check-api-fallback requires --api-url")
+    if args.check_api_fallback and interval_ms > 5 * 60 * 1000:
+        parser.error("API fallback check supports intervals up to 5m")
     base = local_origin(args.url)
+    api_base = local_origin(args.api_url) if args.api_url else None
     suffix = f"{os.getpid():x}{time.time_ns() & 0xFFFFFF:x}"
     device = "synthetic-" + suffix
     gauge = "homemonitor_test_gauge_" + suffix
@@ -171,11 +215,22 @@ def main() -> None:
         errors.append(f"raw samples were not kept: gauge={raw_gauge} counter={raw_counter}")
 
     late_observation = None
-    if args.check_late_window:
+    if args.check_late_window or args.check_api_fallback:
         late_metric = gauge + "_late"
         now_ms = int(time.time() * 1000)
         current_window_start = next_window_start_ms(now_ms, interval_ms)
-        late_timestamp = current_window_start - 1
+        current_window_start -= interval_ms
+        elapsed_in_window = now_ms - current_window_start
+        minimum_elapsed = max(2, min(1000, interval_ms // 10))
+        if elapsed_in_window < minimum_elapsed:
+            wait_for = minimum_elapsed - elapsed_in_window
+            time.sleep(wait_for / 1000)
+            now_ms = int(time.time() * 1000)
+            current_window_start = now_ms - now_ms % interval_ms
+        baseline_timestamp = now_ms - 1
+        late_timestamp = current_window_start + 1
+        baseline_line = f'{late_metric}{{device="{device}",homemonitor_kind="gauge"}} 1 {baseline_timestamp}\n'
+        request(base, "/api/v1/import/prometheus", body=baseline_line.encode())
         wait_until = late_sample_after_closed_window_ms(now_ms, interval_ms)
         while int(time.time() * 1000) < wait_until:
             time.sleep(min(0.25, max(0.01, (wait_until - int(time.time() * 1000)) / 1000)))
@@ -200,9 +255,21 @@ def main() -> None:
             time.sleep(1)
         if not rolled_values:
             errors.append("late-window acceptance produced no count rollup before timeout")
-        elif any(value > 0 for value in rolled_values):
-            errors.append(f"late sample from a closed window entered stream aggregation: {rolled_values}")
-        late_observation = {"raw_original_timestamp_retained": raw_late, "count_rollup": rolled_values}
+        elif not close(sum(rolled_values), 1):
+            errors.append(f"closed-window late sample changed the on-time count rollup: {rolled_values}")
+        api_fallback = None
+        if args.check_api_fallback and api_base:
+            api_fallback = api_contains_max(
+                api_base, late_metric, device,
+                late_timestamp - 20 * 60 * 1000, int(time.time() * 1000), 999,
+            )
+            if not api_fallback:
+                errors.append("HomeMonitor API did not return the retained late raw sample through fallback")
+        late_observation = {
+            "raw_original_timestamp_retained": raw_late,
+            "on_time_count_rollup": rolled_values,
+            "api_raw_fallback_includes_late_max": api_fallback,
+        }
     if errors:
         raise SystemExit("stream aggregation check failed: " + "; ".join(errors))
     print(json.dumps({"status": "pass", "device": device, "outputs": observed, "late_window": late_observation}, sort_keys=True))
