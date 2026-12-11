@@ -160,16 +160,20 @@ func aggregatedGraphQueries(selector func(string) string, metric, kind, interval
 	window := step.String()
 	if kind == "counter" {
 		counterDelta := selector(metric + ":" + interval + "_increase_prometheus")
-		return map[string]string{"avg": "sum_over_time(" + counterDelta + "[" + window + "])"}
+		return map[string]string{
+			"avg":      "sum_over_time(" + counterDelta + "[" + window + "])",
+			"coverage": "count_over_time(" + counterDelta + "[" + window + "])",
+		}
 	}
 	minimum := selector(metric + ":" + interval + "_min")
 	maximum := selector(metric + ":" + interval + "_max")
 	sum := selector(metric + ":" + interval + "_sum_samples")
 	count := selector(metric + ":" + interval + "_count_samples")
 	return map[string]string{
-		"min": "min_over_time(" + minimum + "[" + window + "])",
-		"avg": "sum_over_time(" + sum + "[" + window + "]) / sum_over_time(" + count + "[" + window + "])",
-		"max": "max_over_time(" + maximum + "[" + window + "])",
+		"min":      "min_over_time(" + minimum + "[" + window + "])",
+		"avg":      "sum_over_time(" + sum + "[" + window + "]) / sum_over_time(" + count + "[" + window + "])",
+		"max":      "max_over_time(" + maximum + "[" + window + "])",
+		"coverage": "count_over_time(" + count + "[" + window + "])",
 	}
 }
 
@@ -202,30 +206,46 @@ func alignQueryStart(from, to time.Time, step time.Duration) time.Time {
 	return start
 }
 
-func hasCompleteAvgCoverage(series map[string]*graphSeries, from, to time.Time, step time.Duration) bool {
-	if step <= 0 || to.Before(from) {
+func hasCompleteRollupCoverage(series map[string]*graphSeries, from, to time.Time, step, bucket time.Duration, kind string) bool {
+	if step <= 0 || bucket <= 0 || step%bucket != 0 || to.Before(from) {
 		return false
 	}
 	found := false
 	for _, item := range series {
-		if len(item.Avg) == 0 {
-			continue
-		}
 		found = true
-		points := make(map[int64]json.RawMessage, len(item.Avg))
-		for _, point := range item.Avg {
-			if len(point) < 2 {
-				continue
-			}
-			var timestamp float64
-			if json.Unmarshal(point[0], &timestamp) == nil {
-				points[int64(math.Round(timestamp*float64(time.Second)))] = point[1]
-			}
+		statistics := [][][]json.RawMessage{item.Avg, item.Coverage}
+		if kind != "counter" {
+			statistics = append(statistics, item.Min, item.Max)
 		}
-		for at := from; !at.After(to); at = at.Add(step) {
-			value, ok := points[at.UnixNano()]
-			if !ok || string(value) == "null" {
-				return false
+		for index, stat := range statistics {
+			points := make(map[int64]json.RawMessage, len(stat))
+			for _, point := range stat {
+				if len(point) < 2 {
+					continue
+				}
+				var timestamp float64
+				if json.Unmarshal(point[0], &timestamp) == nil {
+					points[int64(math.Round(timestamp*float64(time.Second)))] = point[1]
+				}
+			}
+			for at := from; !at.After(to); at = at.Add(step) {
+				value, ok := points[at.UnixNano()]
+				if !ok || string(value) == "null" {
+					return false
+				}
+				if index == 1 {
+					var count float64
+					if json.Unmarshal(value, &count) != nil {
+						var text string
+						if json.Unmarshal(value, &text) != nil {
+							return false
+						}
+						count, _ = strconv.ParseFloat(text, 64)
+					}
+					if count != float64(step/bucket) {
+						return false
+					}
+				}
 			}
 		}
 	}
@@ -373,6 +393,8 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 					series.Avg = row.Values
 				case "max":
 					series.Max = row.Values
+				case "coverage":
+					series.Coverage = row.Values
 				}
 			}
 		}
@@ -383,23 +405,26 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "storage query failed", http.StatusBadGateway)
 		return
 	}
-	if kind != "state" && to.Sub(from) >= 10*time.Minute && !hasCompleteAvgCoverage(combined, queryFrom, queryTo, step) {
-		stepSeconds = (rangeNanos + stepDenominator - 1) / stepDenominator
-		step = time.Duration(stepSeconds) * time.Second
-		if step < time.Second {
-			step = time.Second
-		}
-		if step > 24*time.Hour {
-			step = 24 * time.Hour
-		}
-		if kind == "counter" && step < 5*time.Minute {
-			step = 5 * time.Minute
-		}
-		queryFrom, queryTo, step = alignRollupRange(from, to, step, "5m")
-		combined, err = fetch(rawGraphQueries(selector(metric), kind, step))
-		if err != nil {
-			http.Error(w, "storage query failed", http.StatusBadGateway)
-			return
+	if kind != "state" && to.Sub(from) >= 10*time.Minute {
+		bucket := map[string]time.Duration{"5m": 5 * time.Minute, "1h": time.Hour, "24h": 24 * time.Hour}[rollupInterval(step)]
+		if !hasCompleteRollupCoverage(combined, queryFrom, queryTo, step, bucket, kind) {
+			stepSeconds = (rangeNanos + stepDenominator - 1) / stepDenominator
+			step = time.Duration(stepSeconds) * time.Second
+			if step < time.Second {
+				step = time.Second
+			}
+			if step > 24*time.Hour {
+				step = 24 * time.Hour
+			}
+			if kind == "counter" && step < 5*time.Minute {
+				step = 5 * time.Minute
+			}
+			queryFrom, queryTo, step = alignRollupRange(from, to, step, "5m")
+			combined, err = fetch(rawGraphQueries(selector(metric), kind, step))
+			if err != nil {
+				http.Error(w, "storage query failed", http.StatusBadGateway)
+				return
+			}
 		}
 	}
 	for _, item := range combined {
@@ -467,10 +492,11 @@ type queryMatrix struct {
 	} `json:"data"`
 }
 type graphSeries struct {
-	Metric map[string]string   `json:"metric"`
-	Min    [][]json.RawMessage `json:"min"`
-	Avg    [][]json.RawMessage `json:"avg"`
-	Max    [][]json.RawMessage `json:"max"`
+	Metric   map[string]string   `json:"metric"`
+	Min      [][]json.RawMessage `json:"min"`
+	Avg      [][]json.RawMessage `json:"avg"`
+	Max      [][]json.RawMessage `json:"max"`
+	Coverage [][]json.RawMessage `json:"-"`
 }
 type graphData struct {
 	ResultType string        `json:"resultType"`
