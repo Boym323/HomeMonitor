@@ -13,7 +13,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -284,34 +283,30 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 		queries = aggregatedGraphQueries(selector, metric, kind, interval, step)
 	}
 	fetch := func(requests map[string]string) (map[string]*graphSeries, error) {
-		type result struct {
-			stat string
-			data []byte
-			err  error
-		}
-		results := make(chan result, len(requests))
-		var wg sync.WaitGroup
-		for stat, query := range requests {
-			wg.Add(1)
-			go func(stat, query string) {
-				defer wg.Done()
-				data, err := h.Store.QueryRange(ctx, query, queryFrom.UTC(), queryTo.UTC(), step)
-				results <- result{stat, data, err}
-			}(stat, query)
-		}
-		go func() { wg.Wait(); close(results) }()
 		combined := make(map[string]*graphSeries)
-		for res := range results {
-			if res.err != nil {
+		decodedPoints := 0
+		for stat, query := range requests {
+			data, err := h.Store.QueryRange(ctx, query, queryFrom.UTC(), queryTo.UTC(), step)
+			if err != nil {
 				cancel()
-				return nil, res.err
+				return nil, err
 			}
 			var matrix queryMatrix
-			if err := json.Unmarshal(res.data, &matrix); err != nil || matrix.Status != "success" {
+			if err := json.Unmarshal(data, &matrix); err != nil || matrix.Status != "success" {
 				cancel()
 				return nil, fmt.Errorf("invalid storage response")
 			}
+			if len(matrix.Data.Result) > 64 {
+				return nil, fmt.Errorf("graph series limit exceeded")
+			}
 			for _, row := range matrix.Data.Result {
+				if len(row.Values) > 1502 {
+					return nil, fmt.Errorf("graph point limit exceeded")
+				}
+				decodedPoints += len(row.Values)
+				if decodedPoints > 10000 {
+					return nil, fmt.Errorf("graph response point limit exceeded")
+				}
 				labels := make(map[string]string, len(row.Metric))
 				for name, value := range row.Metric {
 					if name != "__name__" {
@@ -322,10 +317,13 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 				key := string(keyBytes)
 				series := combined[key]
 				if series == nil {
+					if len(combined) >= 64 {
+						return nil, fmt.Errorf("graph series limit exceeded")
+					}
 					series = &graphSeries{Metric: labels}
 					combined[key] = series
 				}
-				switch res.stat {
+				switch stat {
 				case "min":
 					series.Min = row.Values
 				case "avg":

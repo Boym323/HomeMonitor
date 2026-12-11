@@ -35,7 +35,7 @@ def sha256_file(path: Path) -> str:
 
 
 def create(data: Path, config: Path, output: Path, victoria_data: Path | None = None) -> None:
-    if data.is_symlink() or config.is_symlink():
+    if data.is_symlink() or config.is_symlink() or (victoria_data is not None and victoria_data.is_symlink()):
         raise ValueError("backup input root cannot be a symlink")
     if victoria_data is None:
         raise ValueError("VictoriaMetrics data directory is required for a complete backup")
@@ -99,51 +99,60 @@ def restore(archive_path: Path, destination: Path) -> None:
         raise ValueError("archive must be a regular file")
     if archive_path.stat().st_size > MAX_ARCHIVE_BYTES:
         raise ValueError("archive size limit exceeded")
-    if destination.is_symlink() or destination.exists():
+    if destination.is_symlink() or destination.exists() or destination.parent.is_symlink():
         raise ValueError("restore destination must not already exist")
-    with tarfile.open(archive_path, "r:gz") as source:
-        members = source.getmembers()
-        if len(members) > MAX_MEMBERS:
-            raise ValueError("archive member limit exceeded")
-        total = 0
-        names = set()
-        roots = {}
-        for member in members:
-            path = PurePosixPath(member.name)
-            if path.is_absolute() or any(part in ("", ".", "..") for part in path.parts):
-                raise ValueError("archive contains an unsafe path")
-            if len(member.name) > 4096:
-                raise ValueError("archive path limit exceeded")
-            if member.name != path.as_posix():
-                raise ValueError("archive path is not canonical")
-            if path.parts[0] not in ("data", "victoriametrics", "config", "manifest.json"):
-                raise ValueError("archive contains an unexpected root")
-            if len(path.parts) == 1 and path.parts[0] != "manifest.json":
-                roots[path.parts[0]] = member.isdir()
-            if member.name in names:
-                raise ValueError("archive contains a duplicate path")
-            names.add(member.name)
-            if not (member.isdir() or member.isfile()):
-                raise ValueError("archive contains a link or special file")
-            total += member.size
-            if total > MAX_ARCHIVE_BYTES:
-                raise ValueError("uncompressed backup size limit exceeded")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    disk = os.statvfs(destination.parent)
+    free_at_start = disk.f_bavail * disk.f_frsize
+    staging = Path(tempfile.mkdtemp(prefix=".homemonitor-restore-", dir=destination.parent))
+    manifest = None
+    try:
+        with tarfile.open(archive_path, "r|gz") as source:
+            total, count = 0, 0
+            names, roots = set(), {}
+            for member in source:
+                count += 1
+                if count > MAX_MEMBERS:
+                    raise ValueError("archive member limit exceeded")
+                path = PurePosixPath(member.name)
+                if path.is_absolute() or any(part in ("", ".", "..") for part in path.parts):
+                    raise ValueError("archive contains an unsafe path")
+                if len(member.name) > 4096:
+                    raise ValueError("archive path limit exceeded")
+                if member.name != path.as_posix():
+                    raise ValueError("archive path is not canonical")
+                if path.parts[0] not in ("data", "victoriametrics", "config", "manifest.json"):
+                    raise ValueError("archive contains an unexpected root")
+                if member.name in names:
+                    raise ValueError("archive contains a duplicate path")
+                names.add(member.name)
+                if not (member.isdir() or member.isfile()):
+                    raise ValueError("archive contains a link or special file")
+                total += member.size
+                if total > MAX_ARCHIVE_BYTES:
+                    raise ValueError("uncompressed backup size limit exceeded")
+                if total + MIN_FREE_BYTES > free_at_start:
+                    raise ValueError("insufficient free disk for restore while preserving a 2 GiB reserve")
+                if len(path.parts) == 1 and path.parts[0] != "manifest.json":
+                    roots[path.parts[0]] = member.isdir()
+                if member.name == "manifest.json":
+                    if not member.isfile() or member.size > 16 * 1024 * 1024:
+                        raise ValueError("invalid or oversized backup manifest")
+                    stream = source.extractfile(member)
+                    if stream is None:
+                        raise ValueError("backup manifest is unreadable")
+                    manifest = json.loads(stream.read(member.size + 1))
+                    continue
+                source.extract(member, staging, filter="data")
         if roots != {"data": True, "victoriametrics": True, "config": True}:
             raise ValueError("archive must contain data/, victoriametrics/, and config/ directories")
-        manifest_member = next((m for m in members if m.name == "manifest.json"), None)
-        if manifest_member is None or not manifest_member.isfile():
+        if manifest is None:
             raise ValueError("backup manifest is missing")
-        manifest = json.load(source.extractfile(manifest_member))
         if manifest.get("version") != 1 or not isinstance(manifest.get("files"), list):
             raise ValueError("invalid backup manifest")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        disk = os.statvfs(destination.parent)
-        if total + MIN_FREE_BYTES > disk.f_bavail * disk.f_frsize:
-            raise ValueError("insufficient free disk for restore while preserving a 2 GiB reserve")
-        staging = Path(tempfile.mkdtemp(prefix=".homemonitor-restore-", dir=destination.parent))
-        source.extractall(staging, members=members, filter="data")
-    try:
         listed = {item.get("path"): item for item in manifest["files"] if isinstance(item, dict)}
+        if len(listed) != len(manifest["files"]):
+            raise ValueError("backup manifest contains duplicate or invalid entries")
         actual = {p.relative_to(staging).as_posix(): p for p in staging.rglob("*") if p.is_file() and p.name != "manifest.json"}
         if set(listed) != set(actual):
             raise ValueError("backup manifest file set does not match archive")

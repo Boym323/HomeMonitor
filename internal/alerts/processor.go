@@ -28,6 +28,8 @@ type Processor struct {
 	journalFailed       atomic.Bool
 }
 
+type recentJournal interface{ ReadRecent(int) ([]Event, error) }
+
 func New(rules []Rule, journal Journal) (*Processor, error) {
 	if len(rules) > 256 {
 		return nil, errors.New("too many alert rules")
@@ -255,7 +257,13 @@ func (p *Processor) History(limit int) ([]Event, error) {
 	if p.journal == nil {
 		return []Event{}, nil
 	}
-	events, err := p.journal.Read()
+	var events []Event
+	var err error
+	if recent, ok := p.journal.(recentJournal); ok {
+		events, err = recent.ReadRecent(limit)
+	} else {
+		events, err = p.journal.Read()
+	}
 	if err != nil {
 		return nil, err
 	}

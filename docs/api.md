@@ -65,3 +65,10 @@ The default listen address is `127.0.0.1:8080`. `HOMEMONITOR_LISTEN_ADDR`
 rejects non-loopback addresses. `HOMEMONITOR_VICTORIA_URL` defaults to
 `http://127.0.0.1:8428` and accepts only a local HTTP origin. The current
 VictoriaMetrics adapter has no authentication; keep it on loopback.
+
+Each graph request runs one VictoriaMetrics query at a time and is limited to
+64 series, 1,502 points per returned series, and 10,000 decoded points across
+all query results. Responses larger than 8 MiB are rejected. Missing evaluation
+slots are returned as JSON `null` values to preserve visible gaps. `/status`
+includes `incident_journal_error` when an incident could not be persisted;
+incident history applies its requested limit while scanning the bounded journal.

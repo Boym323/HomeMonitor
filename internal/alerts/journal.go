@@ -40,6 +40,17 @@ func NewFileJournal(path string) (*FileJournal, error) {
 }
 
 func (j *FileJournal) Read() ([]Event, error) {
+	return j.readRecent(0)
+}
+
+func (j *FileJournal) ReadRecent(limit int) ([]Event, error) {
+	if limit < 1 || limit > 1000 {
+		return nil, errors.New("journal recent limit must be 1..1000")
+	}
+	return j.readRecent(limit)
+}
+
+func (j *FileJournal) readRecent(limit int) ([]Event, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	f, err := os.Open(j.path)
@@ -58,6 +69,7 @@ func (j *FileJournal) Read() ([]Event, error) {
 		return nil, errors.New("invalid or oversized incident journal")
 	}
 	out := make([]Event, 0)
+	next, seen := 0, 0
 	scan := bufio.NewScanner(io.LimitReader(f, j.maxBytes+1))
 	scan.Buffer(make([]byte, 4096), 1<<20)
 	for scan.Scan() {
@@ -65,13 +77,22 @@ func (j *FileJournal) Read() ([]Event, error) {
 		if err := json.Unmarshal(scan.Bytes(), &e); err != nil {
 			return nil, errors.New("invalid incident journal record")
 		}
-		out = append(out, e)
-		if len(out) > 100000 {
+		seen++
+		if limit > 0 && len(out) == limit {
+			out[next] = e
+			next = (next + 1) % limit
+		} else {
+			out = append(out, e)
+		}
+		if seen > 100000 {
 			return nil, errors.New("incident journal event limit exceeded")
 		}
 	}
 	if err := scan.Err(); err != nil {
 		return nil, err
+	}
+	if limit > 0 && len(out) == limit && next > 0 {
+		out = append(out[next:], out[:next]...)
 	}
 	return out, nil
 }

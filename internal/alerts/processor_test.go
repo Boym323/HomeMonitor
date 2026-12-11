@@ -3,6 +3,7 @@ package alerts
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -113,6 +114,26 @@ func TestJournalCompactsAtLimitAndReplaysActiveIncident(t *testing.T) {
 	active := p.Active()
 	if len(active) != 1 || active[0].ID != "b" {
 		t.Fatalf("active incidents did not replay after compaction: %+v", active)
+	}
+}
+
+func TestJournalReadRecentKeepsOnlyNewestEvents(t *testing.T) {
+	j, err := NewFileJournal(filepath.Join(t.TempDir(), "incidents.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		incident := Incident{ID: fmt.Sprint(i), State: "open"}
+		if err := j.Append(Event{Action: "opened", At: time.Unix(int64(i), 0), Incident: incident}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events, err := j.ReadRecent(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || events[0].Incident.ID != "3" || events[1].Incident.ID != "4" {
+		t.Fatalf("unexpected recent journal events: %+v", events)
 	}
 }
 

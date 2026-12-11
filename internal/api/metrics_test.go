@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -107,6 +108,36 @@ func TestMetricsUnifiesRollupStatsAndEmitsMissingSlots(t *testing.T) {
 	}
 	if string(got.Avg[2][1]) != "null" {
 		t.Fatalf("missing observation should remain a gap, got %s", got.Avg[2][1])
+	}
+}
+
+type concurrencyQuery struct{ active, peak atomic.Int32 }
+
+func (f *concurrencyQuery) QueryRange(_ context.Context, _ string, from, to time.Time, _ time.Duration) ([]byte, error) {
+	n := f.active.Add(1)
+	for {
+		p := f.peak.Load()
+		if n <= p || f.peak.CompareAndSwap(p, n) {
+			break
+		}
+	}
+	defer f.active.Add(-1)
+	time.Sleep(10 * time.Millisecond)
+	b, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{map[string]any{"metric": map[string]string{"device": "dev-1"}, "values": [][]any{{float64(to.Unix()), "1"}}}}}})
+	return b, nil
+}
+func TestMetricsBoundsInFlightStorageResponses(t *testing.T) {
+	store := &concurrencyQuery{}
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	h := Handler{Store: store, Now: func() time.Time { return now }}
+	r := httptest.NewRequest("GET", "/api/v1/metrics?metric=temperature_celsius&device=dev-1&from="+now.Add(-time.Hour).Format(time.RFC3339)+"&to="+now.Format(time.RFC3339)+"&width=20", nil)
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("request failed: %d %s", w.Code, w.Body.String())
+	}
+	if got := store.peak.Load(); got > 1 {
+		t.Fatalf("storage query fanout exceeded one response buffer: peak=%d", got)
 	}
 }
 
