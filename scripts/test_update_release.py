@@ -31,6 +31,7 @@ class UpdateReleaseTest(unittest.TestCase):
         self.status_check = Mock(side_effect=lambda _url: (self.root / "current").resolve() == self.candidate)
         self.candidate_check = Mock(return_value=True)
         self.checkpoint_check = Mock(return_value=True)
+        self.collection_check = Mock(return_value=True)
 
     def make_release(self, name):
         release = self.releases / name
@@ -57,7 +58,7 @@ class UpdateReleaseTest(unittest.TestCase):
             "http://127.0.0.1:8080/healthz", "http://127.0.0.1:8080/api/v1/status", timeout=0.01,
             config_path="synthetic-config.yaml", data_dir=str(self.data_dir), minimum_free_bytes=0,
             runner=self.runner, health_check=self.health, status_check=self.status_check, candidate_check=self.candidate_check,
-            checkpoint_check=self.checkpoint_check,
+            checkpoint_check=self.checkpoint_check, collection_check=self.collection_check,
         )
 
     def test_success_switches_current_and_restarts_once(self):
@@ -72,11 +73,22 @@ class UpdateReleaseTest(unittest.TestCase):
         ])
         self.status_check.assert_called_with("http://127.0.0.1:8080/api/v1/status")
         self.checkpoint_check.assert_called_once()
+        self.collection_check.assert_called_once()
 
     def test_api_update_does_not_require_poller_handoff_checkpoint(self):
         self.checkpoint_check.return_value = False
         self.assertEqual(self.update("homemonitor-api.service"), self.candidate)
         self.checkpoint_check.assert_not_called()
+        self.collection_check.assert_not_called()
+
+    def test_poller_update_rolls_back_without_post_handoff_collection(self):
+        self.health.side_effect = lambda _url: True
+        self.status_check.side_effect = lambda _url: True
+        self.collection_check.side_effect = lambda _url, _started_at: (self.root / "current").resolve() == self.previous
+        with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
+            self.update("homemonitor-poller.service")
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.assertEqual(self.runner.call_count, 2)
 
     def test_stale_scheduler_checkpoint_rolls_back_poller_update(self):
         self.health.side_effect = lambda _url: True
@@ -209,6 +221,28 @@ class UpdateReleaseTest(unittest.TestCase):
                 }).encode()
                 with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
                     self.assertFalse(deploy_update._runtime_status("http://127.0.0.1/api/v1/status"))
+
+    def test_runtime_status_requires_new_successful_collection_after_handoff(self):
+        started = datetime.now(timezone.utc)
+        response = MagicMock(status=200)
+        response.__enter__.return_value = response
+        status = {
+            "collectors": {"synthetic": {
+                "last_run": (started + timedelta(seconds=1)).isoformat(),
+                "last_success": (started + timedelta(seconds=1)).isoformat(),
+                "queue_lag_ms": 0, "failures": 0, "running": False,
+                "collector_error": False, "storage_error": False,
+                "sample_count": 1, "missed_runs": 0, "queue_saturated": 0,
+            }},
+            "metric_queue": {"uncertain": False},
+            "incident_journal_error": False,
+        }
+        response.read.return_value = json.dumps(status).encode()
+        with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
+            self.assertTrue(deploy_update._runtime_status("http://127.0.0.1/api/v1/status", started))
+            status["collectors"]["synthetic"]["last_success"] = (started - timedelta(seconds=1)).isoformat()
+            response.read.return_value = json.dumps(status).encode()
+            self.assertFalse(deploy_update._runtime_status("http://127.0.0.1/api/v1/status", started))
 
     def test_restart_failure_restores_previous_release(self):
         self.runner.side_effect = [RuntimeError("synthetic restart failure"), SimpleNamespace(returncode=0)]

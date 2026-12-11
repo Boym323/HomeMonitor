@@ -160,7 +160,7 @@ def _valid_collector_status(status):
     return True
 
 
-def _runtime_status(url):
+def _runtime_status(url, collection_not_before=None):
     try:
         with _loopback_urlopen(url, timeout=1) as response:
             if response.status != 200:
@@ -169,7 +169,7 @@ def _runtime_status(url):
         if len(data) > 1 << 20:
             return False
         status = json.loads(data)
-        return (
+        ready = (
             isinstance(status, dict)
             and isinstance(status.get("collectors"), dict)
             and bool(status["collectors"])
@@ -178,6 +178,25 @@ def _runtime_status(url):
             and isinstance(status.get("metric_queue"), dict)
             and status["metric_queue"].get("uncertain") is False
         )
+        if not ready:
+            return False
+        if collection_not_before is None:
+            return True
+        if collection_not_before.tzinfo is None or collection_not_before.utcoffset() is None:
+            return False
+        for collector in status["collectors"].values():
+            last_run = collector.get("last_run")
+            last_success = collector.get("last_success")
+            if not last_run or not last_success or collector["sample_count"] < 1:
+                continue
+            if collector["collector_error"] or collector["storage_error"]:
+                continue
+            if (
+                datetime.fromisoformat(last_run.replace("Z", "+00:00")) >= collection_not_before
+                and datetime.fromisoformat(last_success.replace("Z", "+00:00")) >= collection_not_before
+            ):
+                return True
+        return False
     except Exception:
         return False
 
@@ -380,7 +399,7 @@ def _open_update_lock(path):
 def update_release(
     root, candidate, service, health_url, status_url, timeout=30, *, config_path="", data_dir="",
     minimum_free_bytes=2 << 30, runner=None, health_check=None, status_check=None,
-    candidate_check=None, checkpoint_check=None,
+    candidate_check=None, checkpoint_check=None, collection_check=None,
 ):
     """Activate candidate, then restore and restart the previous release on failure."""
     if not SERVICE_NAME.fullmatch(service) or service not in HOME_MONITOR_SERVICES:
@@ -401,6 +420,7 @@ def update_release(
     status_check = status_check or _runtime_status
     candidate_check = candidate_check or _preflight
     checkpoint_check = checkpoint_check or _fresh_scheduler_checkpoint
+    collection_check = collection_check or _runtime_status
     handoff_required = service in {"homemonitor.service", "homemonitor-poller.service"}
     lock_path = root / ".update.lock"
     lock_fd = _open_update_lock(lock_path)
@@ -427,7 +447,7 @@ def update_release(
         def readiness_check():
             if not handoff_required:
                 return True
-            return checkpoint_check(data_dir, handoff_started_at)
+            return checkpoint_check(data_dir, handoff_started_at) and collection_check(status_url, handoff_started_at)
 
         try:
             _switch(current, candidate)
