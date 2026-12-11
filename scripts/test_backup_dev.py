@@ -73,11 +73,18 @@ class BackupTest(unittest.TestCase):
             root = Path(temp)
             data, config, vm = root / "data", root / "config", root / "vm"
             data.mkdir(); config.mkdir(); vm.mkdir()
+            (data / "sample.txt").write_text("synthetic data\n")
+            (config / "example.yaml").write_text("key: example\n")
+            (vm / "series.db").write_text("synthetic metrics\n")
             backup_dev.create(data, config, root / "backup.tar.gz", vm)
             with tarfile.open(root / "backup.tar.gz", "r:gz") as archive:
                 actual_count = len(archive.getmembers())
             with mock.patch.object(backup_dev, "MAX_MEMBERS", actual_count):
                 backup_dev.create(data, config, root / "exact-limit.tar.gz", vm)
+            with mock.patch.object(backup_dev, "MAX_MEMBERS", actual_count - 1):
+                with self.assertRaisesRegex(ValueError, "member limit"):
+                    backup_dev.create(data, config, root / "below-limit.tar.gz", vm)
+            self.assertFalse((root / "below-limit.tar.gz").exists())
 
     def test_restore_rejects_path_traversal(self):
         with tempfile.TemporaryDirectory() as temp:
