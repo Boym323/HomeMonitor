@@ -46,14 +46,15 @@ class UpdateReleaseTest(unittest.TestCase):
 
     def test_unhealthy_candidate_restores_previous_release(self):
         self.health.side_effect = lambda _url: (self.root / "current").resolve() == self.previous
-        with self.assertRaisesRegex(RuntimeError, "rolled back"):
+        with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
             self.update()
         self.assertEqual((self.root / "current").resolve(), self.previous)
         self.assertEqual(self.runner.call_count, 2)
 
     def test_restart_failure_restores_previous_release(self):
         self.runner.side_effect = [RuntimeError("synthetic restart failure"), SimpleNamespace(returncode=0)]
-        with self.assertRaisesRegex(RuntimeError, "rolled back"):
+        self.health.side_effect = lambda _url: (self.root / "current").resolve() == self.previous
+        with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
             self.update()
         self.assertEqual((self.root / "current").resolve(), self.previous)
         self.assertEqual(self.runner.call_count, 2)
