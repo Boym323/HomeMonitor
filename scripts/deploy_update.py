@@ -28,6 +28,8 @@ HOME_MONITOR_SERVICES = frozenset({
 })
 MAX_SCHEDULER_CHECKPOINT_BYTES = 256 << 10
 SCHEDULER_CHECKPOINT_VERSION = 1
+MAX_CHECKPOINT_INT = (1 << 63) - 1
+MAX_CHECKPOINT_UINT = (1 << 64) - 1
 SYSTEMCTL_PATH = "/usr/bin/systemctl"
 
 
@@ -228,7 +230,8 @@ def _fresh_scheduler_checkpoint(data_dir, not_before):
                     if timestamp.tzinfo is None or timestamp.utcoffset() is None:
                         return False
                 elif key in {"queue_lag_ms", "failures", "sample_count", "missed_runs", "queue_saturated"}:
-                    if type(value) is not int or value < 0:
+                    maximum = MAX_CHECKPOINT_INT if key in {"queue_lag_ms", "sample_count"} else MAX_CHECKPOINT_UINT
+                    if type(value) is not int or value < 0 or value > maximum:
                         return False
                 elif key in {"running", "collector_error", "storage_error"}:
                     if type(value) is not bool:

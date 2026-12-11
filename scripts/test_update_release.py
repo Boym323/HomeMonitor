@@ -108,6 +108,8 @@ class UpdateReleaseTest(unittest.TestCase):
             [task, task],
             [{**task, "backoff_ns": True}],
             [{**task, "status": {"unexpected": 1}}],
+            [{**task, "status": {"queue_lag_ms": 1 << 63}}],
+            [{**task, "status": {"failures": 1 << 64}}],
         ]
         for tasks in invalid_tasks:
             checkpoint.write_text(json.dumps({"version": 1, "saved_at": now.isoformat(), "tasks": tasks}))
