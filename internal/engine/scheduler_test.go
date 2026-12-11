@@ -698,6 +698,11 @@ func TestSchedulerReloadWaitsForChangedCollectorBeforeStartingReplacement(t *tes
 	}
 	releaseOld()
 	waitFor(t, func() bool { return oldCollector.active.Load() == 0 })
+	waitFor(t, func() bool {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return len(s.Tasks) == 1 && s.Tasks[0].ConfigFingerprint == "v2"
+	})
 	clock.Advance(0)
 	select {
 	case call := <-started:
