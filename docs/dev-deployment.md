@@ -140,7 +140,8 @@ only restart skips this handoff gate and leaves the poller running. If the
 previous release cannot be restarted and checked, it reports that recovery
 needs attention. A private regular mode-0600 lock file prevents overlapping
 helper invocations; symlinked and group/world-accessible lock files are
-rejected.
+rejected. Service restarts call `/usr/bin/systemctl` directly and do not
+resolve the command through the caller's `PATH`.
 
 This operation is not run by the build, CI, or application. It has not been
 validated against the live DEV units; actual restart, timeout, rollback, poller

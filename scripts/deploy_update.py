@@ -26,6 +26,7 @@ HOME_MONITOR_SERVICES = frozenset({
     "homemonitor-api.service",
 })
 MAX_SCHEDULER_CHECKPOINT_BYTES = 256 << 10
+SYSTEMCTL_PATH = "/usr/bin/systemctl"
 
 
 def _secure_directory(path):
@@ -350,7 +351,7 @@ def update_release(
 
         try:
             _switch(current, candidate)
-            result = runner(["systemctl", "restart", service], check=False, timeout=30)
+            result = runner([SYSTEMCTL_PATH, "restart", service], check=False, timeout=30)
             if result.returncode != 0:
                 raise RuntimeError("systemd restart returned failure")
             if _wait_ready(health_url, status_url, timeout, health_check, status_check, readiness_check):
@@ -359,7 +360,7 @@ def update_release(
         except Exception as update_error:
             try:
                 _switch(current, previous)
-                rollback = runner(["systemctl", "restart", service], check=False, timeout=30)
+                rollback = runner([SYSTEMCTL_PATH, "restart", service], check=False, timeout=30)
                 if rollback.returncode != 0 or not _wait_ready(health_url, status_url, timeout, health_check, status_check, readiness_check):
                     raise RuntimeError("previous release did not pass rollback health check")
             except Exception as rollback_error:

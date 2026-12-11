@@ -63,7 +63,9 @@ class UpdateReleaseTest(unittest.TestCase):
     def test_success_switches_current_and_restarts_once(self):
         self.assertEqual(self.update(), self.candidate)
         self.assertEqual((self.root / "current").resolve(), self.candidate)
-        self.runner.assert_called_once_with(["systemctl", "restart", "homemonitor.service"], check=False, timeout=30)
+        self.runner.assert_called_once_with(
+            ["/usr/bin/systemctl", "restart", "homemonitor.service"], check=False, timeout=30
+        )
         self.assertEqual(self.candidate_check.call_args_list, [
             call(self.previous / "homemonitor", "synthetic-config.yaml", str(self.data_dir)),
             call(self.candidate / "homemonitor", "synthetic-config.yaml", str(self.data_dir)),
