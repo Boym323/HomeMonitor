@@ -32,17 +32,35 @@ def request(base: str, path: str, query: dict[str, str] | None = None, body: byt
         return data
 
 
-def exported_values(base: str, metric: str, device: str) -> list[float]:
-    data = request(base, "/api/v1/export", {"match[]": metric, "extra_label": f"device={device}"})
-    values = []
+def parse_exported_points(data: bytes, device: str) -> list[tuple[int, float]]:
+    points = []
     for line in data.splitlines():
         if not line:
             continue
         record = json.loads(line)
         if record.get("metric", {}).get("device") != device:
             continue
-        values.extend(float(value) for value in record.get("values", []))
-    return values
+        timestamps = record.get("timestamps")
+        values = record.get("values")
+        if not isinstance(timestamps, list) or not isinstance(values, list) or len(timestamps) != len(values):
+            raise ValueError("VictoriaMetrics export returned mismatched values and timestamps")
+        for timestamp, value in zip(timestamps, values, strict=True):
+            if type(timestamp) is not int:
+                raise ValueError("VictoriaMetrics export returned an invalid timestamp")
+            numeric_value = float(value)
+            if not math.isfinite(numeric_value):
+                raise ValueError("VictoriaMetrics export returned a non-finite value")
+            points.append((timestamp, numeric_value))
+    return points
+
+
+def exported_points(base: str, metric: str, device: str) -> list[tuple[int, float]]:
+    data = request(base, "/api/v1/export", {"match[]": metric, "extra_label": f"device={device}"})
+    return parse_exported_points(data, device)
+
+
+def exported_values(base: str, metric: str, device: str) -> list[float]:
+    return [value for _, value in exported_points(base, metric, device)]
 
 
 def close(actual: float, expected: float) -> bool:
@@ -105,9 +123,18 @@ def main() -> None:
         actual = sum(values) if name in ("sum", "count", "counter_delta") else (min(values) if name == "minimum" and values else max(values) if values else math.nan)
         if not close(actual, wanted):
             errors.append(f"{name}: expected {wanted}, got {values}")
-    raw_gauge = exported_values(base, gauge, device)
-    raw_counter = exported_values(base, counter, device)
-    if sorted(raw_gauge) != [5.0, 10.0, 10.0, 15.0, 20.0] or sorted(raw_counter) != [5.0, 8.0, 100.0, 110.0, 110.0]:
+    raw_gauge = exported_points(base, gauge, device)
+    raw_counter = exported_points(base, counter, device)
+    expected_gauge = sorted([
+        (base_timestamp, 10.0), (base_timestamp, 10.0),
+        (base_timestamp + 100, 20.0), (base_timestamp + 200, 5.0), (base_timestamp + 300, 15.0),
+    ])
+    expected_counter = sorted([
+        (base_timestamp + 1000, 100.0),
+        (counter_replayed_at, 110.0), (counter_replayed_at, 110.0),
+        (base_timestamp + 1200, 5.0), (base_timestamp + 1300, 8.0),
+    ])
+    if sorted(raw_gauge) != expected_gauge or sorted(raw_counter) != expected_counter:
         errors.append(f"raw samples were not kept: gauge={raw_gauge} counter={raw_counter}")
     if errors:
         raise SystemExit("stream aggregation check failed: " + "; ".join(errors))
