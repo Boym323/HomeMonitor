@@ -68,6 +68,54 @@ class BackupTest(unittest.TestCase):
                 backup_dev.restore(archive, root / "restore")
             self.assertFalse((root / "escape").exists())
 
+    def test_restore_cleans_staging_after_injected_disk_write_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data, config, vm = root / "data", root / "config", root / "vm"
+            data.mkdir(); config.mkdir(); vm.mkdir()
+            (data / "synthetic.txt").write_text("synthetic payload\n")
+            archive = root / "backup.tar.gz"
+            backup_dev.create(data, config, archive, vm)
+            destination = root / "restore"
+            with mock.patch.object(tarfile, "copyfileobj", side_effect=OSError("synthetic disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    backup_dev.restore(archive, destination)
+            self.assertFalse(destination.exists())
+            self.assertEqual(list(root.glob(".homemonitor-restore-*")), [])
+
+    def test_restore_rejects_uncompressed_limit_and_cleans_staging(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            archive = root / "oversized.tar.gz"
+            with tarfile.open(archive, "w:gz") as output:
+                for name in ("data", "victoriametrics", "config"):
+                    info = tarfile.TarInfo(name)
+                    info.type = tarfile.DIRTYPE
+                    output.addfile(info)
+                info = tarfile.TarInfo("data/large.bin")
+                info.size = 4096
+                import io
+                output.addfile(info, io.BytesIO(b"x" * info.size))
+            destination = root / "restore"
+            with mock.patch.object(backup_dev, "MAX_ARCHIVE_BYTES", 1024):
+                with self.assertRaisesRegex(ValueError, "uncompressed"):
+                    backup_dev.restore(archive, destination)
+            self.assertFalse(destination.exists())
+            self.assertEqual(list(root.glob(".homemonitor-restore-*")), [])
+
+    def test_create_cleans_temporary_archive_after_publish_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data, config, vm = root / "data", root / "config", root / "vm"
+            data.mkdir(); config.mkdir(); vm.mkdir()
+            (data / "synthetic.txt").write_text("synthetic payload\n")
+            output = root / "backup.tar.gz"
+            with mock.patch.object(backup_dev.os, "link", side_effect=OSError("synthetic disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    backup_dev.create(data, config, output, vm)
+            self.assertFalse(output.exists())
+            self.assertEqual(list(root.glob(".homemonitor-backup-*")), [])
+
     def test_create_rejects_symlink(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
