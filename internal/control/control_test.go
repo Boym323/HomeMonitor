@@ -22,6 +22,7 @@ func TestUnixControlRoundTripAndSocketPermissions(t *testing.T) {
 		Collectors: map[string]any{"synthetic": map[string]any{"running": true}},
 		Devices:    map[string]any{"fixture": map[string]any{"state": "available"}},
 		Incidents:  []any{"open"}, IncidentJournalError: true,
+		MetricQueue: map[string]any{"pending_batches": float64(1), "pending_bytes": float64(64)},
 	}
 	server, listener, err := NewServer(socket, func() (api.RuntimeStatus, error) {
 		return wantStatus, nil

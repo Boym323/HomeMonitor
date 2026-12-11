@@ -24,6 +24,7 @@ type RuntimeStatus struct {
 	Collectors           any  `json:"collectors"`
 	Devices              any  `json:"devices"`
 	Incidents            any  `json:"incidents"`
+	MetricQueue          any  `json:"metric_queue,omitempty"`
 	IncidentJournalError bool `json:"incident_journal_error"`
 }
 
@@ -41,6 +42,7 @@ type Handler struct {
 	IncidentStatus       func() any
 	IncidentHistory      func(int) (any, error)
 	IncidentJournalError func() bool
+	MetricQueueStatus    func() any
 	querySem             chan struct{}
 }
 
@@ -109,7 +111,11 @@ func (h Handler) Routes() http.Handler {
 		if h.IncidentJournalError != nil {
 			journalError = h.IncidentJournalError()
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"collectors": status, "devices": devices, "incidents": incidents, "incident_journal_error": journalError})
+		payload := map[string]any{"collectors": status, "devices": devices, "incidents": incidents, "incident_journal_error": journalError}
+		if h.MetricQueueStatus != nil {
+			payload["metric_queue"] = h.MetricQueueStatus()
+		}
+		writeJSON(w, http.StatusOK, payload)
 	})
 	mux.HandleFunc("GET /api/v1/incidents", func(w http.ResponseWriter, r *http.Request) {
 		for key, values := range r.URL.Query() {

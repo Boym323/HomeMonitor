@@ -563,6 +563,17 @@ func TestStatusExposesIncidentJournalFailure(t *testing.T) {
 	}
 }
 
+func TestStatusExposesMetricQueueHealth(t *testing.T) {
+	h := Handler{MetricQueueStatus: func() any {
+		return map[string]any{"pending_batches": 2, "pending_bytes": 128, "last_delivery_error": true}
+	}}
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/status", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"metric_queue":{"last_delivery_error":true,"pending_batches":2,"pending_bytes":128}`) {
+		t.Fatalf("queue health missing from status: %d %s", w.Code, w.Body.String())
+	}
+}
+
 type statusProviderStub struct {
 	status  RuntimeStatus
 	err     error

@@ -1,0 +1,147 @@
+package metricqueue
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Boym323/HomeMonitor/internal/series"
+)
+
+type recordingWriter struct {
+	mu       sync.Mutex
+	batches  [][]series.Sample
+	failures atomic.Int32
+}
+
+func (w *recordingWriter) Write(_ context.Context, samples []series.Sample) error {
+	if w.failures.Add(-1) >= 0 {
+		return errors.New("synthetic delivery failure")
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	copyBatch := append([]series.Sample(nil), samples...)
+	w.batches = append(w.batches, copyBatch)
+	return nil
+}
+
+func fixtureBatch() []series.Sample {
+	return []series.Sample{{Metric: "synthetic_temperature", Unit: "C", Kind: series.Gauge, Labels: map[string]string{"device": "test-device"}, Time: time.Date(2026, 12, 11, 12, 0, 0, 123000000, time.UTC), Value: 21.5}}
+}
+
+func waitFor(t *testing.T, condition func() bool) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for !condition() {
+		select {
+		case <-deadline:
+			t.Fatal("condition not reached")
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+func TestQueuePersistsTimestampedBatchAcrossRestartAndAcknowledgesSuccess(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "metrics")
+	q, err := Open(dir, 1<<20, &recordingWriter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := fixtureBatch()
+	if err := q.Write(context.Background(), batch); err != nil {
+		t.Fatal(err)
+	}
+	if got := q.Status(); got.PendingBatches != 1 || got.PendingBytes == 0 {
+		t.Fatalf("batch was not durably queued: %+v", got)
+	}
+	if err := q.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	writer := &recordingWriter{}
+	q, err = Open(dir, 1<<20, writer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- q.Run(ctx) }()
+	waitFor(t, func() bool { return q.Status().PendingBatches == 0 })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
+	if len(writer.batches) != 1 || len(writer.batches[0]) != 1 || !writer.batches[0][0].Time.Equal(batch[0].Time) || writer.batches[0][0].Labels["device"] != "test-device" {
+		t.Fatalf("replayed batch lost its original identity or timestamp: %+v", writer.batches)
+	}
+}
+
+func TestQueueRejectsBatchBeyondDiskLimitAndReportsDrop(t *testing.T) {
+	q, err := Open(filepath.Join(t.TempDir(), "metrics"), 1, &recordingWriter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if err := q.Write(context.Background(), fixtureBatch()); !errors.Is(err, ErrFull) {
+		t.Fatalf("expected bounded queue error, got %v", err)
+	}
+	status := q.Status()
+	if status.DroppedBatches != 1 || status.PendingBatches != 0 {
+		t.Fatalf("queue saturation was not visible: %+v", status)
+	}
+}
+
+func TestQueueRetainsBatchUntilDownstreamSucceeds(t *testing.T) {
+	writer := &recordingWriter{}
+	writer.failures.Store(1)
+	q, err := Open(filepath.Join(t.TempDir(), "metrics"), 1<<20, writer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if err := q.Write(context.Background(), fixtureBatch()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- q.Run(ctx) }()
+	waitFor(t, func() bool { return q.Status().LastDeliveryError && q.Status().PendingBatches == 1 })
+	waitFor(t, func() bool { return q.Status().PendingBatches == 0 })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestQueueDoesNotSilentlyDiscardCorruptBatch(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "metrics")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "00000000000000000001.batch"), []byte("not-json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir, 1<<20, &recordingWriter{}); err == nil {
+		t.Fatal("accepted corrupt persistent data")
+	}
+}
+
+func TestQueueHasSingleProcessOwnership(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "metrics")
+	first, err := Open(dir, 1<<20, &recordingWriter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	if _, err := Open(dir, 1<<20, &recordingWriter{}); err == nil {
+		t.Fatal("allowed a second process to own the queue")
+	}
+}

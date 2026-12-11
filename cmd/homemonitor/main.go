@@ -24,6 +24,7 @@ import (
 	"github.com/Boym323/HomeMonitor/internal/config"
 	"github.com/Boym323/HomeMonitor/internal/control"
 	"github.com/Boym323/HomeMonitor/internal/engine"
+	"github.com/Boym323/HomeMonitor/internal/engine/metricqueue"
 	"github.com/Boym323/HomeMonitor/internal/victoria"
 	"gopkg.in/yaml.v3"
 )
@@ -73,8 +74,8 @@ func runAll() {
 	}
 	var alertProcessor *alerts.Processor
 	dataDir := os.Getenv("HOMEMONITOR_DATA_DIR")
-	if len(inventory.AlertRules) > 0 && dataDir == "" {
-		log.Fatal("HOMEMONITOR_DATA_DIR is required when alert rules are configured")
+	if dataDir == "" {
+		log.Fatal("HOMEMONITOR_DATA_DIR is required for the persistent metric queue")
 	}
 	var incidentJournal alerts.Journal
 	if dataDir != "" {
@@ -131,7 +132,11 @@ func runAll() {
 		}
 		tasks = append(tasks, engine.Task{ID: definition.ID, Target: definition.Target, Interval: time.Duration(definition.Interval), Timeout: time.Duration(definition.Timeout), Collector: collector})
 	}
-	metricSink := engine.Sink(victoria.Client{BaseURL: vmURL})
+	metricQueue, err := metricqueue.Open(filepath.Join(dataDir, "metric-queue"), 64<<20, victoria.Client{BaseURL: vmURL})
+	if err != nil {
+		log.Fatal("persistent metric queue unavailable")
+	}
+	metricSink := engine.Sink(metricQueue)
 	var scheduler *engine.Scheduler
 	metricSink = alerts.Sink{Next: metricSink, Processor: alertProcessor, StaleAfterFunc: func() time.Duration {
 		if scheduler == nil {
@@ -152,6 +157,7 @@ func runAll() {
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	defer cancelRun()
 	schedulerDone := make(chan error, 1)
+	queueDone := make(chan error, 1)
 	go func() {
 		err := scheduler.Run(runCtx)
 		schedulerDone <- err
@@ -159,6 +165,14 @@ func runAll() {
 			log.Printf("collector scheduler stopped: %v", err)
 		}
 	}()
+	go func() {
+		err := metricQueue.Run(runCtx)
+		queueDone <- err
+		if err != nil {
+			log.Printf("metric queue stopped: %v", err)
+		}
+	}()
+	workersDone := combineWorkerResults(schedulerDone, queueDone)
 	configPath := os.Getenv("HOMEMONITOR_CONFIG")
 	if configPath != "" {
 		go watchConfig(runCtx, configPath, 2*time.Second, func() error {
@@ -177,9 +191,10 @@ func runAll() {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	apiHandler := api.Handler{
-		Store:           victoria.Client{BaseURL: vmURL},
-		CollectorStatus: func() any { return scheduler.Status() },
-		DeviceStatus:    func() any { return scheduler.DeviceStatuses(time.Now()) },
+		Store:             victoria.Client{BaseURL: vmURL},
+		CollectorStatus:   func() any { return scheduler.Status() },
+		DeviceStatus:      func() any { return scheduler.DeviceStatuses(time.Now()) },
+		MetricQueueStatus: func() any { return metricQueue.Status() },
 	}
 	if alertProcessor != nil {
 		apiHandler.IncidentStatus = func() any { return alertProcessor.Active() }
@@ -206,8 +221,11 @@ func runAll() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
-	if err := shutdownService(server, cancelRun, schedulerDone, 10*time.Second); err != nil {
+	if err := shutdownService(server, cancelRun, workersDone, 10*time.Second); err != nil {
 		log.Printf("graceful shutdown failed: %v", err)
+	}
+	if err := metricQueue.Close(); err != nil {
+		log.Printf("metric queue close failed: %v", err)
 	}
 }
 
@@ -223,18 +241,21 @@ func runSeparated(mode string) {
 	var scheduler *engine.Scheduler
 	var alertProcessor *alerts.Processor
 	var schedulerDone chan error
+	var workersDone <-chan error
+	var metricQueue *metricqueue.Queue
 	var cancelRun context.CancelFunc
 	var controlServer *http.Server
 	var server *http.Server
 	if mode == "poller" {
 		var err error
-		scheduler, alertProcessor, err = newPoller(vmURL)
+		scheduler, alertProcessor, metricQueue, err = newPoller(vmURL)
 		if err != nil {
 			log.Fatal(err)
 		}
 		runCtx, cancel := context.WithCancel(context.Background())
 		cancelRun = cancel
 		schedulerDone = make(chan error, 1)
+		queueDone := make(chan error, 1)
 		go func() {
 			err := scheduler.Run(runCtx)
 			schedulerDone <- err
@@ -242,6 +263,14 @@ func runSeparated(mode string) {
 				log.Printf("collector scheduler stopped: %v", err)
 			}
 		}()
+		go func() {
+			err := metricQueue.Run(runCtx)
+			queueDone <- err
+			if err != nil {
+				log.Printf("metric queue stopped: %v", err)
+			}
+		}()
+		workersDone = combineWorkerResults(schedulerDone, queueDone)
 		configPath := os.Getenv("HOMEMONITOR_CONFIG")
 		if configPath != "" {
 			go watchConfig(runCtx, configPath, 2*time.Second, func() error {
@@ -249,7 +278,7 @@ func runSeparated(mode string) {
 			})
 		}
 		controlServer, listener, err := control.NewServer(os.Getenv("HOMEMONITOR_CONTROL_SOCKET"), func() (api.RuntimeStatus, error) {
-			status := api.RuntimeStatus{Collectors: scheduler.Status(), Devices: scheduler.DeviceStatuses(time.Now()), Incidents: []string{}}
+			status := api.RuntimeStatus{Collectors: scheduler.Status(), Devices: scheduler.DeviceStatuses(time.Now()), Incidents: []string{}, MetricQueue: metricQueue.Status()}
 			if alertProcessor != nil {
 				status.Incidents = alertProcessor.Active()
 				status.IncidentJournalError = alertProcessor.JournalFailed()
@@ -307,38 +336,47 @@ func runSeparated(mode string) {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
-	if err := shutdownProcesses(server, controlServer, cancelRun, schedulerDone, 10*time.Second); err != nil {
+	if err := shutdownProcesses(server, controlServer, cancelRun, workersDone, 10*time.Second); err != nil {
 		log.Printf("graceful shutdown failed: %v", err)
+	}
+	if metricQueue != nil {
+		if err := metricQueue.Close(); err != nil {
+			log.Printf("metric queue close failed: %v", err)
+		}
 	}
 }
 
-func newPoller(vmURL string) (*engine.Scheduler, *alerts.Processor, error) {
+func newPoller(vmURL string) (*engine.Scheduler, *alerts.Processor, *metricqueue.Queue, error) {
 	inventory, err := loadInventory(os.Getenv("HOMEMONITOR_CONFIG"))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	dataDir := os.Getenv("HOMEMONITOR_DATA_DIR")
-	if len(inventory.AlertRules) > 0 && dataDir == "" {
-		return nil, nil, errors.New("HOMEMONITOR_DATA_DIR is required when alert rules are configured")
+	if dataDir == "" {
+		return nil, nil, nil, errors.New("HOMEMONITOR_DATA_DIR is required for the persistent metric queue")
 	}
 	var incidentJournal alerts.Journal
 	if dataDir != "" {
 		journal, err := alerts.NewFileJournal(filepath.Join(dataDir, "incidents.jsonl"))
 		if err != nil {
-			return nil, nil, errors.New("incident journal unavailable")
+			return nil, nil, nil, errors.New("incident journal unavailable")
 		}
 		incidentJournal = journal
 	}
 	alertProcessor, err := alerts.New(inventory.AlertRules, incidentJournal)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	tasks, err := buildTasks(inventory)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+	metricQueue, err := metricqueue.Open(filepath.Join(dataDir, "metric-queue"), 64<<20, victoria.Client{BaseURL: vmURL})
+	if err != nil {
+		return nil, nil, nil, errors.New("persistent metric queue unavailable")
 	}
 	var scheduler *engine.Scheduler
-	metricSink := engine.Sink(victoria.Client{BaseURL: vmURL})
+	metricSink := engine.Sink(metricQueue)
 	if alertProcessor != nil {
 		metricSink = alerts.Sink{Next: metricSink, Processor: alertProcessor, StaleAfterFunc: func() time.Duration {
 			if scheduler == nil {
@@ -357,7 +395,21 @@ func newPoller(vmURL string) (*engine.Scheduler, *alerts.Processor, error) {
 			}
 		},
 	}
-	return scheduler, alertProcessor, nil
+	return scheduler, alertProcessor, metricQueue, nil
+}
+
+func combineWorkerResults(workers ...<-chan error) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		var first error
+		for _, worker := range workers {
+			if err := <-worker; err != nil && first == nil {
+				first = err
+			}
+		}
+		done <- first
+	}()
+	return done
 }
 
 func buildTasks(inventory config.Inventory) ([]engine.Task, error) {

@@ -1,0 +1,390 @@
+// Package metricqueue provides a bounded, durable, at-least-once metric spool.
+package metricqueue
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/Boym323/HomeMonitor/internal/series"
+)
+
+const (
+	maxBatchBytes = 1 << 20
+	maxBatches    = 4096
+)
+
+var (
+	ErrFull          = errors.New("metric queue capacity reached")
+	ErrBatchTooLarge = errors.New("metric batch exceeds queue record limit")
+	ErrUncertain     = errors.New("metric queue state is uncertain")
+)
+
+type Writer interface {
+	Write(context.Context, []series.Sample) error
+}
+
+type Status struct {
+	PendingBatches    int       `json:"pending_batches"`
+	PendingBytes      int64     `json:"pending_bytes"`
+	CapacityBytes     int64     `json:"capacity_bytes"`
+	DroppedBatches    uint64    `json:"dropped_batches"`
+	Retries           uint64    `json:"retries"`
+	OldestAgeMS       int64     `json:"oldest_age_ms"`
+	LastDeliveryError bool      `json:"last_delivery_error"`
+	LastSuccess       time.Time `json:"last_success,omitempty"`
+	Uncertain         bool      `json:"uncertain"`
+}
+
+type record struct {
+	EnqueuedAt time.Time       `json:"enqueued_at"`
+	Samples    []series.Sample `json:"samples"`
+}
+
+type entry struct {
+	name       string
+	size       int64
+	enqueuedAt time.Time
+}
+
+type Queue struct {
+	mu           sync.Mutex
+	dir          string
+	capacity     int64
+	downstream   Writer
+	lockFile     *os.File
+	entries      []entry
+	pendingBytes int64
+	nextSequence uint64
+	dropped      uint64
+	retries      uint64
+	lastError    bool
+	lastSuccess  time.Time
+	uncertain    bool
+	running      bool
+	notify       chan struct{}
+}
+
+// Open creates or opens a private queue directory. maxBytes bounds queued data;
+// each record is individually fsynced before Write reports success.
+func Open(dir string, maxBytes int64, downstream Writer) (*Queue, error) {
+	if dir == "" || !filepath.IsAbs(dir) || strings.ContainsRune(dir, '\x00') || maxBytes < 1 || maxBytes > 1<<30 || downstream == nil {
+		return nil, errors.New("invalid metric queue settings")
+	}
+	if _, err := os.Lstat(dir); os.IsNotExist(err) {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, errors.New("metric queue directory unavailable")
+		}
+		if err := syncDirectory(filepath.Dir(dir)); err != nil {
+			return nil, errors.New("metric queue directory entry could not be synced")
+		}
+	} else if err != nil {
+		return nil, errors.New("metric queue directory unavailable")
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
+		return nil, errors.New("metric queue directory must be a non-writable-by-others directory")
+	}
+	lockPath := filepath.Join(dir, ".lock")
+	if info, err := os.Lstat(lockPath); err == nil && (!info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0) {
+		return nil, errors.New("metric queue lock file is unsafe")
+	} else if err != nil && !os.IsNotExist(err) {
+		return nil, errors.New("metric queue lock unavailable")
+	}
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, errors.New("metric queue lock unavailable")
+	}
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lockFile.Close()
+		return nil, errors.New("metric queue is already owned by another process")
+	}
+	q := &Queue{dir: dir, capacity: maxBytes, downstream: downstream, lockFile: lockFile, notify: make(chan struct{}, 1), nextSequence: 1}
+	if err := q.load(); err != nil {
+		_ = q.Close()
+		return nil, err
+	}
+	return q, nil
+}
+
+func (q *Queue) load() error {
+	items, err := os.ReadDir(q.dir)
+	if err != nil {
+		return errors.New("metric queue directory cannot be read")
+	}
+	for _, item := range items {
+		name := item.Name()
+		path := filepath.Join(q.dir, name)
+		info, err := item.Info()
+		if err != nil {
+			return errors.New("metric queue entry cannot be inspected")
+		}
+		if strings.HasPrefix(name, ".tmp-") {
+			if !info.Mode().IsRegular() {
+				return errors.New("invalid temporary metric queue entry")
+			}
+			if err := os.Remove(path); err != nil {
+				return errors.New("stale queue temporary could not be removed")
+			}
+			continue
+		}
+		if name == ".lock" {
+			continue
+		}
+		seq, parseErr := strconv.ParseUint(strings.TrimSuffix(name, ".batch"), 10, 64)
+		if !strings.HasSuffix(name, ".batch") || parseErr != nil || fmt.Sprintf("%020d.batch", seq) != name || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
+			return errors.New("unexpected metric queue entry")
+		}
+		if info.Size() < 1 || info.Size() > maxBatchBytes || q.pendingBytes+info.Size() > q.capacity {
+			return errors.New("metric queue record or capacity is invalid")
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return errors.New("metric queue record cannot be read")
+		}
+		var batch record
+		if err := json.Unmarshal(data, &batch); err != nil || batch.EnqueuedAt.IsZero() || series.ValidateSamples(batch.Samples) != nil || len(batch.Samples) == 0 {
+			return errors.New("metric queue record is corrupt")
+		}
+		q.entries = append(q.entries, entry{name: name, size: info.Size(), enqueuedAt: batch.EnqueuedAt})
+		if len(q.entries) > maxBatches {
+			return errors.New("metric queue batch count limit exceeded")
+		}
+		q.pendingBytes += info.Size()
+		if seq >= q.nextSequence {
+			q.nextSequence = seq + 1
+		}
+	}
+	sort.Slice(q.entries, func(i, j int) bool { return q.entries[i].name < q.entries[j].name })
+	if q.nextSequence == 0 {
+		return errors.New("metric queue sequence exhausted")
+	}
+	return nil
+}
+
+func (q *Queue) Write(ctx context.Context, samples []series.Sample) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := series.ValidateSamples(samples); err != nil {
+		return err
+	}
+	if len(samples) == 0 {
+		return nil
+	}
+	enqueuedAt := time.Now().UTC()
+	data, err := json.Marshal(record{EnqueuedAt: enqueuedAt, Samples: samples})
+	if err != nil {
+		return errors.New("metric batch cannot be encoded")
+	}
+	if len(data) > maxBatchBytes {
+		return ErrBatchTooLarge
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.lockFile == nil {
+		return errors.New("metric queue is closed")
+	}
+	if q.uncertain {
+		return ErrUncertain
+	}
+	if q.pendingBytes+int64(len(data)) > q.capacity || len(q.entries) >= maxBatches {
+		q.dropped++
+		return ErrFull
+	}
+	if q.nextSequence == 0 {
+		return errors.New("metric queue sequence exhausted")
+	}
+	name := fmt.Sprintf("%020d.batch", q.nextSequence)
+	q.nextSequence++
+	tmp, err := os.CreateTemp(q.dir, ".tmp-")
+	if err != nil {
+		return errors.New("metric queue record cannot be created")
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = tmp.Close(); _ = os.Remove(tmpName) }
+	if err := tmp.Chmod(0600); err != nil {
+		cleanup()
+		return errors.New("metric queue record permissions unavailable")
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return errors.New("metric queue record cannot be written")
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return errors.New("metric queue record cannot be synced")
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return errors.New("metric queue record cannot be closed")
+	}
+	path := filepath.Join(q.dir, name)
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return errors.New("metric queue record cannot be committed")
+	}
+	q.entries = append(q.entries, entry{name: name, size: int64(len(data)), enqueuedAt: enqueuedAt})
+	q.pendingBytes += int64(len(data))
+	if err := syncDirectory(q.dir); err != nil {
+		q.uncertain = true
+		select {
+		case q.notify <- struct{}{}:
+		default:
+		}
+		return errors.New("metric queue directory sync failed after enqueue")
+	}
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (q *Queue) Run(ctx context.Context) error {
+	q.mu.Lock()
+	if q.running {
+		q.mu.Unlock()
+		return errors.New("metric queue worker already running")
+	}
+	if q.lockFile == nil {
+		q.mu.Unlock()
+		return errors.New("metric queue is closed")
+	}
+	if q.uncertain {
+		q.mu.Unlock()
+		return ErrUncertain
+	}
+	q.running = true
+	q.mu.Unlock()
+	defer func() { q.mu.Lock(); q.running = false; q.mu.Unlock() }()
+	backoff := 100 * time.Millisecond
+	for {
+		batch, item, ok, err := q.peek()
+		if err != nil {
+			q.recordDeliveryError()
+			return err
+		}
+		if !ok {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-q.notify:
+				continue
+			}
+		}
+		if err := q.downstream.Write(ctx, batch); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			q.recordDeliveryError()
+			q.mu.Lock()
+			q.retries++
+			q.mu.Unlock()
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				if !timer.Stop() {
+					<-timer.C
+				}
+				return nil
+			case <-timer.C:
+			}
+			backoff = min(backoff*2, time.Minute)
+			continue
+		}
+		if err := q.ack(item); err != nil {
+			return err
+		}
+		backoff = 100 * time.Millisecond
+	}
+}
+
+func (q *Queue) peek() ([]series.Sample, entry, bool, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.uncertain {
+		return nil, entry{}, false, ErrUncertain
+	}
+	if len(q.entries) == 0 {
+		return nil, entry{}, false, nil
+	}
+	item := q.entries[0]
+	data, err := os.ReadFile(filepath.Join(q.dir, item.name))
+	if err != nil {
+		return nil, entry{}, false, errors.New("metric queue record disappeared")
+	}
+	var batch record
+	if err := json.Unmarshal(data, &batch); err != nil || batch.EnqueuedAt.IsZero() || series.ValidateSamples(batch.Samples) != nil {
+		return nil, entry{}, false, errors.New("metric queue record became corrupt")
+	}
+	return batch.Samples, item, true, nil
+}
+
+func (q *Queue) ack(item entry) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.entries) == 0 || q.entries[0].name != item.name {
+		return errors.New("metric queue order changed during acknowledgement")
+	}
+	if err := os.Remove(filepath.Join(q.dir, item.name)); err != nil {
+		q.uncertain = true
+		q.lastError = true
+		return errors.New("metric queue acknowledgement is uncertain")
+	}
+	if err := syncDirectory(q.dir); err != nil {
+		q.uncertain = true
+		q.lastError = true
+		return errors.New("metric queue acknowledgement durability is uncertain")
+	}
+	q.entries = q.entries[1:]
+	q.pendingBytes -= item.size
+	q.lastError = false
+	q.lastSuccess = time.Now().UTC()
+	return nil
+}
+
+func (q *Queue) recordDeliveryError() { q.mu.Lock(); q.lastError = true; q.mu.Unlock() }
+
+func (q *Queue) Status() Status {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	oldestAge := int64(0)
+	if len(q.entries) > 0 {
+		oldestAge = max(int64(0), time.Since(q.entries[0].enqueuedAt).Milliseconds())
+	}
+	return Status{PendingBatches: len(q.entries), PendingBytes: q.pendingBytes, CapacityBytes: q.capacity, DroppedBatches: q.dropped, Retries: q.retries, OldestAgeMS: oldestAge, LastDeliveryError: q.lastError, LastSuccess: q.lastSuccess, Uncertain: q.uncertain}
+}
+
+func (q *Queue) Close() error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.running {
+		return errors.New("metric queue worker is still running")
+	}
+	if q.lockFile == nil {
+		return nil
+	}
+	_ = syscall.Flock(int(q.lockFile.Fd()), syscall.LOCK_UN)
+	err := q.lockFile.Close()
+	q.lockFile = nil
+	return err
+}
+
+func syncDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}

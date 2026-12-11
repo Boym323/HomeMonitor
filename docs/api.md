@@ -68,6 +68,15 @@ returns for axis labeling; older series may not have unit metadata.
   restart only when `HOMEMONITOR_DATA_DIR` is configured for the incident journal.
 - Static client files are served from `web/dist` or `HOMEMONITOR_WEB_DIR`.
 
+When the poller has the persistent metric queue configured, `/api/v1/status`
+also includes `metric_queue` with pending batch/byte counts, queue capacity,
+oldest batch age, runtime retry/drop counters, the last successful delivery,
+and delivery/uncertain-state flags. The queue is bounded to 64 MiB; saturation
+returns a storage error to the collector status and does not fabricate samples.
+Retries are at-least-once: an interrupted import may have reached VictoriaMetrics
+before its response was lost, so rollup correctness after replay still requires
+the pending runtime acceptance tests.
+
 The default listen address is `127.0.0.1:8080`. `HOMEMONITOR_LISTEN_ADDR`
 rejects non-loopback addresses. `HOMEMONITOR_VICTORIA_URL` defaults to
 `http://127.0.0.1:8428` and accepts only a local HTTP origin. The current

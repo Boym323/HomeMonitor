@@ -58,12 +58,20 @@ machine-specific collector definitions, set `HOMEMONITOR_CONFIG` to
 an external YAML file based on `configs/collectors.example.yaml`. Keep actual
 endpoints outside the public repository.
 
+Set `HOMEMONITOR_DATA_DIR` to a protected directory outside the repository.
+The poller requires it for a durable metric queue capped at 64 MiB; batch files
+are mode 0600 and are removed only after VictoriaMetrics confirms a successful
+write. Delivery retries are at-least-once, so an interrupted request can be
+replayed; exactly-once behavior and stream-aggregation effects require runtime
+verification. Queue backlog, retries, age, saturation and delivery errors are
+exposed by `/api/v1/status`. Queue saturation rejects new batches and surfaces
+the storage error rather than synthesizing or silently dropping measurements.
+
 Optional `alert_rules` apply bounded threshold checks to collected samples and
 expose active incidents through `/api/v1/status` and journal history through
-`/api/v1/incidents?limit=100`. When rules are configured, set
-`HOMEMONITOR_DATA_DIR` to a protected directory outside the repository; the
-append-only incident journal is limited to 16 MiB and created with mode 0600.
-Missing or stale observations remain unknown and do not resolve incidents.
+`/api/v1/incidents?limit=100`. The append-only incident journal is limited to
+16 MiB and created with mode 0600. Missing or stale observations remain unknown
+and do not resolve incidents.
 
 For web client work:
 
