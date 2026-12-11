@@ -19,6 +19,7 @@ type Processor struct {
 	mu                  sync.Mutex
 	rules               []Rule
 	journal             Journal
+	notifier            NotificationSink
 	active              map[string]Incident
 	pending             map[string]int
 	recovering          map[string]int
@@ -31,6 +32,12 @@ type Processor struct {
 type recentJournal interface{ ReadRecent(int) ([]Event, error) }
 
 func New(rules []Rule, journal Journal) (*Processor, error) {
+	return NewWithNotificationSink(rules, journal, nil)
+}
+
+// NewWithNotificationSink adds an in-process event sink. Production startup
+// uses New; tests can inject a local recorder without enabling external delivery.
+func NewWithNotificationSink(rules []Rule, journal Journal, notifier NotificationSink) (*Processor, error) {
 	if len(rules) > 256 {
 		return nil, errors.New("too many alert rules")
 	}
@@ -44,7 +51,7 @@ func New(rules []Rule, journal Journal) (*Processor, error) {
 		}
 		seen[r.ID] = true
 	}
-	p := &Processor{rules: append([]Rule(nil), rules...), journal: journal, active: map[string]Incident{}, pending: map[string]int{}, recovering: map[string]int{}, last: map[string]time.Time{}, collectorFailures: map[string]int{}, collectorRecoveries: map[string]int{}}
+	p := &Processor{rules: append([]Rule(nil), rules...), journal: journal, notifier: notifier, active: map[string]Incident{}, pending: map[string]int{}, recovering: map[string]int{}, last: map[string]time.Time{}, collectorFailures: map[string]int{}, collectorRecoveries: map[string]int{}}
 	if journal != nil {
 		events, err := journal.Read()
 		if err != nil {
@@ -233,6 +240,9 @@ func (p *Processor) append(e Event) error {
 			p.journalFailed.Store(true)
 		}
 		return err
+	}
+	if p.notifier != nil {
+		p.notifier.Notify(e)
 	}
 	return nil
 }

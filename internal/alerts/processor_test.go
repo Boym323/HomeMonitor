@@ -64,6 +64,29 @@ func (r *recordingMetrics) Write(_ context.Context, samples []series.Sample) err
 	return nil
 }
 
+type recordingNotifications struct{ events []Event }
+
+func (r *recordingNotifications) Notify(event Event) { r.events = append(r.events, event) }
+
+func TestInProcessNotificationSinkReceivesOnlyIncidentTransitions(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	notifications := &recordingNotifications{}
+	rule := Rule{ID: "hot", Metric: "temperature_celsius", Unit: "C", Direction: Above, Threshold: 70, Hysteresis: 5, Severity: Warning, Consecutive: 2, RecoveryConsecutive: 2}
+	p, err := NewWithNotificationSink([]Rule{rule}, nil, notifications)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, value := range []float64{75, 76, 80, 64, 63} {
+		at := now.Add(time.Duration(i) * time.Second)
+		if _, err := p.Evaluate("boiler", sample(at, value), nil, at, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(notifications.events) != 2 || notifications.events[0].Action != "opened" || notifications.events[1].Action != "resolved" {
+		t.Fatalf("notification sink saw unexpected events: %+v", notifications.events)
+	}
+}
+
 func TestJournalFailureDoesNotDropMetricBatch(t *testing.T) {
 	rule := Rule{ID: "hot", Metric: "temperature_celsius", Unit: "C", Direction: Above, Threshold: 70, Severity: Warning, Consecutive: 1, RecoveryConsecutive: 1}
 	p, err := New([]Rule{rule}, failingJournal{})

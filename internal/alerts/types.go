@@ -86,6 +86,12 @@ type Journal interface {
 	Append(Event) error
 }
 
+// NotificationSink receives new incident transition events synchronously. It is an
+// in-process test seam; application startup does not configure external sinks.
+type NotificationSink interface {
+	Notify(Event)
+}
+
 var ruleIDPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
 var ruleMetricPattern = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]{0,127}$`)
 var ruleUnitPattern = regexp.MustCompile(`^[a-zA-Z0-9._/%-]{1,32}$`)

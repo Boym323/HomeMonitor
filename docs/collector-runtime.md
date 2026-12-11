@@ -86,3 +86,8 @@ UDP agent. A sanitized Proxmox REST configuration example is provided, but no
 live Proxmox, Chrony, GPSD, or SNMP integration has been configured or
 verified. Push collection, durable queues, and external alert delivery are
 outside this stage.
+
+Alert transition tests can inject `alerts.NewWithNotificationSink` with a
+local in-memory recorder. Normal service startup uses `alerts.New` and does not
+configure that test seam or any external notification transport; incident
+history remains in the bounded local journal.
