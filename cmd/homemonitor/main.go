@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -30,6 +31,13 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "validate-config" {
+		if err := validateConfiguration(os.Args[2:]); err != nil {
+			log.Fatal("configuration preflight failed")
+		}
+		fmt.Println("configuration valid")
+		return
+	}
 	mode, err := processMode(os.Getenv("HOMEMONITOR_PROCESS_MODE"))
 	if err != nil {
 		log.Fatal(err)
@@ -39,6 +47,27 @@ func main() {
 		return
 	}
 	runSeparated(mode)
+}
+
+func validateConfiguration(args []string) error {
+	flags := flag.NewFlagSet("validate-config", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	path := flags.String("config", os.Getenv("HOMEMONITOR_CONFIG"), "collector inventory path")
+	dataDir := flags.String("data-dir", os.Getenv("HOMEMONITOR_DATA_DIR"), "persistent data directory")
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+		return errors.New("invalid preflight arguments")
+	}
+	inventory, err := loadInventory(*path)
+	if err != nil {
+		return errors.New("collector inventory is invalid")
+	}
+	if len(inventory.AlertRules) > 0 && *dataDir == "" {
+		return errors.New("persistent data directory is required for alert rules")
+	}
+	if _, err := buildTasks(inventory); err != nil {
+		return errors.New("collector configuration is invalid")
+	}
+	return nil
 }
 
 func processMode(raw string) (string, error) {

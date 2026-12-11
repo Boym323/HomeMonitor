@@ -7,8 +7,9 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+import deploy_update
 from deploy_update import update_release
 
 
@@ -22,8 +23,11 @@ class UpdateReleaseTest(unittest.TestCase):
         self.previous = self.make_release("previous")
         self.candidate = self.make_release("candidate")
         (self.root / "current").symlink_to("releases/previous")
+        self.data_dir = self.root / "data"
+        self.data_dir.mkdir(mode=0o700)
         self.runner = Mock(return_value=SimpleNamespace(returncode=0))
         self.health = Mock(side_effect=lambda _url: (self.root / "current").resolve() == self.candidate)
+        self.candidate_check = Mock(return_value=True)
 
     def make_release(self, name):
         release = self.releases / name
@@ -42,13 +46,15 @@ class UpdateReleaseTest(unittest.TestCase):
         return update_release(
             self.root, self.candidate, "homemonitor.service",
             "http://127.0.0.1:8080/healthz", timeout=0.01,
-            runner=self.runner, health_check=self.health,
+            config_path="synthetic-config.yaml", data_dir=str(self.data_dir), minimum_free_bytes=0,
+            runner=self.runner, health_check=self.health, candidate_check=self.candidate_check,
         )
 
     def test_success_switches_current_and_restarts_once(self):
         self.assertEqual(self.update(), self.candidate)
         self.assertEqual((self.root / "current").resolve(), self.candidate)
         self.runner.assert_called_once_with(["systemctl", "restart", "homemonitor.service"], check=False, timeout=30)
+        self.candidate_check.assert_called_once_with(self.candidate / "homemonitor", "synthetic-config.yaml", str(self.data_dir))
 
     def test_unhealthy_candidate_restores_previous_release(self):
         self.health.side_effect = lambda _url: (self.root / "current").resolve() == self.previous
@@ -81,6 +87,32 @@ class UpdateReleaseTest(unittest.TestCase):
         (self.candidate / "web" / "index.html").write_text("changed\n")
         with self.assertRaisesRegex(ValueError, "candidate"):
             self.update()
+        self.runner.assert_not_called()
+
+    def test_preflight_failure_leaves_previous_release_running(self):
+        self.candidate_check.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "preflight"):
+            self.update()
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.runner.assert_not_called()
+
+    def test_insufficient_free_space_leaves_previous_release_running(self):
+        with patch.object(deploy_update.shutil, "disk_usage", return_value=SimpleNamespace(free=10)):
+            with self.assertRaisesRegex(RuntimeError, "free space"):
+                update_release(
+                    self.root, self.candidate, "homemonitor.service", "http://127.0.0.1:8080/healthz",
+                    config_path="synthetic-config.yaml", data_dir=str(self.data_dir), minimum_free_bytes=100,
+                    runner=self.runner, health_check=self.health, candidate_check=self.candidate_check,
+                )
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.runner.assert_not_called()
+
+    def test_insecure_data_directory_is_rejected_before_restart(self):
+        self.data_dir.chmod(0o755)
+        with self.assertRaisesRegex(RuntimeError, "not private"):
+            self.update()
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.candidate_check.assert_not_called()
         self.runner.assert_not_called()
 
     def test_rejects_special_file_in_release(self):

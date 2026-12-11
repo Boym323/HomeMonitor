@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -85,6 +86,30 @@ def _wait_healthy(url, timeout, health_check):
     return False
 
 
+def _preflight(binary, config_path, data_dir):
+    command = [str(binary), "validate-config"]
+    if config_path:
+        command.extend(("--config", str(config_path)))
+    if data_dir:
+        command.extend(("--data-dir", str(data_dir)))
+    try:
+        result = subprocess.run(command, check=False, capture_output=True, timeout=10)
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _private_data_directory(path):
+    if not path:
+        return True
+    directory = Path(path)
+    try:
+        info = directory.lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and not directory.is_symlink() and info.st_mode & 0o077 == 0
+
+
 def _validated_paths(root, candidate):
     root = Path(root).absolute()
     releases = root / "releases"
@@ -119,12 +144,14 @@ def _switch(current, release):
             os.unlink(temp_name)
 
 
-def update_release(root, candidate, service, health_url, timeout=30, *, runner=None, health_check=None):
+def update_release(root, candidate, service, health_url, timeout=30, *, config_path="", data_dir="", minimum_free_bytes=2 << 30, runner=None, health_check=None, candidate_check=None):
     """Activate candidate, then restore and restart the previous release on failure."""
     if not SERVICE_NAME.fullmatch(service):
         raise ValueError("service must be a systemd .service unit name")
     if timeout <= 0 or timeout > 300:
         raise ValueError("health-check timeout must be between 0 and 300 seconds")
+    if minimum_free_bytes < 0:
+        raise ValueError("minimum free space cannot be negative")
     parsed = urlparse(health_url)
     if parsed.scheme != "http" or not parsed.hostname:
         raise ValueError("health endpoint must use HTTP on loopback")
@@ -137,6 +164,7 @@ def update_release(root, candidate, service, health_url, timeout=30, *, runner=N
     root, _, current, previous, candidate = _validated_paths(root, candidate)
     runner = runner or subprocess.run
     health_check = health_check or _health
+    candidate_check = candidate_check or _preflight
     lock_path = root / ".update.lock"
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -147,6 +175,12 @@ def update_release(root, candidate, service, health_url, timeout=30, *, runner=N
     try:
         # Revalidate under the lock in case another update completed meanwhile.
         _, _, current, previous, candidate = _validated_paths(root, candidate)
+        if not _private_data_directory(data_dir):
+            raise RuntimeError("persistent data directory is missing or not private")
+        if not candidate_check(candidate / "homemonitor", config_path, data_dir):
+            raise RuntimeError("candidate binary, collector configuration, or data-directory preflight failed")
+        if shutil.disk_usage(root).free < minimum_free_bytes:
+            raise RuntimeError("filesystem free space is below the configured reserve")
         try:
             _switch(current, candidate)
             result = runner(["systemctl", "restart", service], check=False, timeout=30)
@@ -175,9 +209,12 @@ def main():
     parser.add_argument("--candidate", required=True, help="prepared release directory under ROOT/releases")
     parser.add_argument("--service", required=True, help="systemd service unit to restart")
     parser.add_argument("--health-url", required=True, help="HTTP loopback /healthz endpoint")
+    parser.add_argument("--config", default=os.environ.get("HOMEMONITOR_CONFIG", ""), help="external collector inventory for offline preflight")
+    parser.add_argument("--data-dir", default=os.environ.get("HOMEMONITOR_DATA_DIR", ""), help="persistent data directory required when alert rules are configured")
     parser.add_argument("--timeout", type=float, default=30, help="candidate health-check budget in seconds")
+    parser.add_argument("--minimum-free-bytes", type=int, default=2 << 30, help="minimum free filesystem space required before activation")
     args = parser.parse_args()
-    update_release(args.root, args.candidate, args.service, args.health_url, args.timeout)
+    update_release(args.root, args.candidate, args.service, args.health_url, args.timeout, config_path=args.config, data_dir=args.data_dir, minimum_free_bytes=args.minimum_free_bytes)
     print(f"Activated {Path(args.candidate).name}; {args.service} passed health check")
 
 

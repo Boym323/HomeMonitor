@@ -73,6 +73,35 @@ func TestShutdownWaitsForSchedulerAndHTTP(t *testing.T) {
 	}
 }
 
+func TestValidateConfigurationDoesNotContactSources(t *testing.T) {
+	valid := `collectors:
+  - id: public-source
+    module: http_json
+    target: synthetic-source
+    endpoint: https://example.invalid/status.json
+    metrics:
+      - name: synthetic_value
+        unit: count
+        kind: gauge
+        path: value
+    interval: 30s
+    timeout: 5s
+`
+	path := filepath.Join(t.TempDir(), "collectors.yaml")
+	if err := os.WriteFile(path, []byte(valid), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateConfiguration([]string{"--config", path}); err != nil {
+		t.Fatalf("synthetic configuration failed offline validation: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("collectors:\n  - unexpected: value\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateConfiguration([]string{"--config", path}); err == nil {
+		t.Fatal("invalid inventory passed preflight")
+	}
+}
+
 func TestShutdownDoesNotReturnBeforeSchedulerStops(t *testing.T) {
 	server := &http.Server{}
 	stopCtx, stop := context.WithCancel(context.Background())

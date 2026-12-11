@@ -74,6 +74,8 @@ sudo python3 scripts/deploy_update.py \
   --root /opt/homemonitor \
   --candidate /opt/homemonitor/releases/<release-id> \
   --service homemonitor.service \
+  --config /etc/homemonitor/collectors.yaml \
+  --data-dir /var/lib/homemonitor \
   --health-url http://127.0.0.1:8080/healthz
 ```
 
@@ -81,7 +83,13 @@ The helper only accepts an existing direct child of `releases/` containing an
 executable `homemonitor`, a `web/` directory, and a valid `SHA256SUMS.json`
 whose file set and digests match the complete release, a valid previous `current`
 symlink, a systemd `.service` name, and a loopback HTTP health URL. It changes
-the symlink atomically and restarts only the named service. A failed restart
+the symlink only after the candidate binary successfully runs
+`validate-config` against the supplied external inventory and at least 2 GiB
+remain free on the filesystem. Configuration preflight constructs collectors
+without connecting to their endpoints or printing secret values. A supplied
+persistent data directory must already exist with private permissions; the
+helper does not create it or alter its contents. The symlink
+is changed atomically and only the named service is restarted. A failed restart
 or unhealthy candidate restores the previous link, restarts that service, and
 checks its health; it returns failure even when rollback succeeds. If the
 previous release cannot be restarted and checked, it reports that recovery
@@ -91,8 +99,9 @@ This operation is not run by the build, CI, or application. It has not been
 validated against the live DEV units; actual restart, timeout, rollback, poller
 handoff, queue replay, and metric continuity remain pending runtime acceptance.
 The manifest detects missing or changed release files; it is an integrity
-check, not a signature or provenance attestation. External collector config
-and environment are not validated by this helper. It does not create accounts,
+check, not a signature or provenance attestation. Config preflight checks
+syntax, bounds, and supported collector construction, not live credentials,
+endpoint reachability, or systemd environment parsing. It does not create accounts,
 install units, copy artifacts, change configuration, release software, or
 touch VictoriaMetrics data.
 
