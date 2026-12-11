@@ -22,6 +22,23 @@ type recordingWriter struct {
 
 type contextBlockingWriter struct{ started chan struct{} }
 
+type ambiguousAckWriter struct {
+	mu      sync.Mutex
+	calls   int
+	batches [][]series.Sample
+}
+
+func (w *ambiguousAckWriter) Write(_ context.Context, samples []series.Sample) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.calls++
+	w.batches = append(w.batches, append([]series.Sample(nil), samples...))
+	if w.calls == 1 {
+		return errors.New("synthetic response lost after downstream acceptance")
+	}
+	return nil
+}
+
 func (w contextBlockingWriter) Write(ctx context.Context, _ []series.Sample) error {
 	close(w.started)
 	<-ctx.Done()
@@ -188,6 +205,40 @@ func TestQueueRetainsBatchUntilDownstreamSucceeds(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestQueueAmbiguousAcknowledgementReplaysIdenticalOriginalBatch(t *testing.T) {
+	writer := &ambiguousAckWriter{}
+	q, err := Open(filepath.Join(t.TempDir(), "metrics"), 1<<20, writer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	want := fixtureBatch()
+	if err := q.Write(context.Background(), want); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- q.Run(ctx) }()
+	waitFor(t, func() bool { return q.Status().PendingBatches == 0 })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
+	if writer.calls != 2 || len(writer.batches) != 2 {
+		t.Fatalf("ambiguous acknowledgement did not retry exactly once: calls=%d batches=%d", writer.calls, len(writer.batches))
+	}
+	for i, batch := range writer.batches {
+		if len(batch) != len(want) || batch[0].Metric != want[0].Metric || batch[0].Value != want[0].Value || !batch[0].Time.Equal(want[0].Time) || batch[0].Labels["device"] != want[0].Labels["device"] {
+			t.Fatalf("delivery %d changed the original batch identity or timestamp: %+v", i, batch)
+		}
+	}
+	if got := q.Status(); got.Retries != 1 || got.PendingBatches != 0 {
+		t.Fatalf("ambiguous retry state is incorrect: %+v", got)
 	}
 }
 
