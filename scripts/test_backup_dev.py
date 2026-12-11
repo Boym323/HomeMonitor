@@ -14,6 +14,18 @@ spec.loader.exec_module(backup_dev)
 
 
 class BackupTest(unittest.TestCase):
+    def test_create_rejects_special_file_before_publishing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data, config, vm = root / "data", root / "config", root / "vm"
+            data.mkdir(); config.mkdir(); vm.mkdir()
+            os.mkfifo(data / "synthetic.fifo")
+            output = root / "backup.tar.gz"
+            with self.assertRaisesRegex(ValueError, "special file"):
+                backup_dev.create(data, config, output, vm)
+            self.assertFalse(output.exists())
+            self.assertEqual(list(root.glob(".homemonitor-backup-*")), [])
+
     def test_create_rejects_archive_restore_would_reject(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

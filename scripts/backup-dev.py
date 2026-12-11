@@ -25,6 +25,8 @@ def reject_symlinks(root: Path) -> None:
     for path in root.rglob("*"):
         if path.is_symlink():
             raise ValueError(f"backup input contains a symlink: {path.name}")
+        if not path.is_dir() and not path.is_file():
+            raise ValueError(f"backup input contains a special file: {path.name}")
 
 
 def sha256_file(path: Path) -> str:
