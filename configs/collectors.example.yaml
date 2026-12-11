@@ -61,6 +61,25 @@ collectors:
     interval: 30s
     timeout: 5s
 
+  # Synthetic read-only SNMPv2c example. The community is supplied externally;
+  # v2c sends it in clear text, so only use it on a trusted isolated network.
+  - id: router-interface-example
+    module: snmp_v2c
+    target: router-example
+    endpoint: udp://router.example.invalid:161
+    community_env: HOMEMONITOR_SNMP_COMMUNITY
+    metrics:
+      - name: example_if_in_octets
+        unit: bytes
+        kind: counter
+        oid: 1.3.6.1.2.1.2.2.1.10.1
+      - name: example_if_oper_status
+        unit: state
+        kind: gauge
+        oid: 1.3.6.1.2.1.2.2.1.8.1
+    interval: 30s
+    timeout: 5s
+
 # Optional bounded threshold rules. The incident journal is written under
 # HOMEMONITOR_DATA_DIR and must be kept outside this public repository.
 alert_rules:

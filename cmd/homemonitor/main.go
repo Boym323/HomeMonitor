@@ -16,6 +16,7 @@ import (
 	"github.com/Boym323/HomeMonitor/internal/collectors/gpsd"
 	"github.com/Boym323/HomeMonitor/internal/collectors/httpjson"
 	"github.com/Boym323/HomeMonitor/internal/collectors/self"
+	"github.com/Boym323/HomeMonitor/internal/collectors/snmp"
 	"github.com/Boym323/HomeMonitor/internal/config"
 	"github.com/Boym323/HomeMonitor/internal/engine"
 	"github.com/Boym323/HomeMonitor/internal/victoria"
@@ -76,6 +77,13 @@ func main() {
 		log.Fatal(err)
 	}
 	if err := registry.Register("gpsd", gpsdCollector); err != nil {
+		log.Fatal(err)
+	}
+	snmpCollector, err := snmp.FromInventory(inventory.Collectors)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := registry.Register("snmp_v2c", snmpCollector); err != nil {
 		log.Fatal(err)
 	}
 	tasks := make([]engine.Task, 0, len(inventory.Collectors))

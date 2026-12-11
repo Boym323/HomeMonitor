@@ -97,6 +97,23 @@ func TestLoadValidatesBoundedHTMLIDMappings(t *testing.T) {
 	}
 }
 
+func TestLoadValidatesReadOnlySNMPv2cMappings(t *testing.T) {
+	valid := "collectors:\n  - id: router-interface\n    module: snmp_v2c\n    target: router-example\n    endpoint: udp://router.example.invalid:161\n    community_env: HOMEMONITOR_SNMP_COMMUNITY\n    metrics:\n      - name: if_in_octets\n        unit: bytes\n        kind: counter\n        oid: 1.3.6.1.2.1.2.2.1.10.1\n    interval: 30s\n    timeout: 5s\n"
+	if _, err := Load(strings.NewReader(valid)); err != nil {
+		t.Fatalf("valid SNMP config rejected: %v", err)
+	}
+	for _, replacement := range []struct{ old, new string }{
+		{"udp://router.example.invalid:161", "tcp://router.example.invalid:161"},
+		{"HOMEMONITOR_SNMP_COMMUNITY", "bad-name"},
+		{"1.3.6.1.2.1.2.2.1.10.1", "1.99.6.1"},
+		{"kind: counter", "kind: state"},
+	} {
+		if _, err := Load(strings.NewReader(strings.Replace(valid, replacement.old, replacement.new, 1))); err == nil {
+			t.Errorf("accepted invalid SNMP config %q", replacement.new)
+		}
+	}
+}
+
 func TestLoadRejectsOversizedInput(t *testing.T) {
 	if _, err := Load(strings.NewReader(strings.Repeat("# synthetic comment\n", 60000))); err == nil {
 		t.Fatal("expected oversized inventory rejection")

@@ -10,9 +10,11 @@ rollups; independent retention tiers remain unresolved. Stage 03 adds strict
 YAML inventory validation and a bounded scheduler. Stage 04 has a loopback-only
 range API and uPlot Canvas graphs for gauges, reset-aware counters, and the last
 value of state metrics, with metric units. Stage 05 includes self, bounded
-HTTP/JSON, HTTPS HTML-by-element-ID, and GPSD collectors. Proxmox and HTML
-examples use synthetic identifiers; no live Proxmox, STEZA, or GPSD source is
-configured here. Stage 06 records incidents in an optional local journal.
+HTTP/JSON, HTTPS HTML-by-element-ID, GPSD, and read-only bounded SNMPv2c GET
+collectors. Proxmox, HTML, and SNMP examples use synthetic identifiers; no live
+Proxmox, STEZA, GPSD, or MikroTik source is configured here. SNMPv2c sends its
+community in clear text, supplied from an external environment variable.
+Stage 06 records incidents in an optional local journal.
 Stage 07 provides static release and backup/restore procedures and generic
 systemd templates; repository scripts do not install or activate services.
 The service polls its own process by default and can load sanitized YAML
@@ -51,7 +53,7 @@ See [`docs/dev-deployment.md`](docs/dev-deployment.md) for the DEV artifact,
 systemd template, and offline backup/restore procedure.
 
 The service writes five low-cost Go process metrics by default. To load
-machine-specific HTTP/JSON collector definitions, set `HOMEMONITOR_CONFIG` to
+machine-specific collector definitions, set `HOMEMONITOR_CONFIG` to
 an external YAML file based on `configs/collectors.example.yaml`. Keep actual
 endpoints outside the public repository.
 

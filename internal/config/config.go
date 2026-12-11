@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Boym323/HomeMonitor/internal/alerts"
@@ -42,14 +43,15 @@ func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
 }
 
 type Collector struct {
-	ID       string   `yaml:"id"`
-	Module   string   `yaml:"module"`
-	Target   string   `yaml:"target"`
-	Endpoint string   `yaml:"endpoint,omitempty"`
-	TokenEnv string   `yaml:"token_env,omitempty"`
-	Metrics  []Metric `yaml:"metrics,omitempty"`
-	Interval Duration `yaml:"interval"`
-	Timeout  Duration `yaml:"timeout"`
+	ID           string   `yaml:"id"`
+	Module       string   `yaml:"module"`
+	Target       string   `yaml:"target"`
+	Endpoint     string   `yaml:"endpoint,omitempty"`
+	TokenEnv     string   `yaml:"token_env,omitempty"`
+	CommunityEnv string   `yaml:"community_env,omitempty"`
+	Metrics      []Metric `yaml:"metrics,omitempty"`
+	Interval     Duration `yaml:"interval"`
+	Timeout      Duration `yaml:"timeout"`
 }
 type Metric struct {
 	Name     string `yaml:"name"`
@@ -57,6 +59,7 @@ type Metric struct {
 	Kind     string `yaml:"kind"`
 	Path     string `yaml:"path,omitempty"`
 	Selector string `yaml:"selector,omitempty"`
+	OID      string `yaml:"oid,omitempty"`
 }
 
 func Load(r io.Reader) (Inventory, error) {
@@ -93,12 +96,16 @@ func (i Inventory) Validate() error {
 	}
 	targets := make(map[string]struct{}, len(i.Collectors))
 	gpsdTargets := make(map[string]struct{}, len(i.Collectors))
+	snmpTargets := make(map[string]struct{}, len(i.Collectors))
 	for _, c := range i.Collectors {
 		if !identifier.MatchString(c.ID) || !identifier.MatchString(c.Module) || !identifier.MatchString(c.Target) {
 			return fmt.Errorf("invalid collector identity")
 		}
 		switch c.Module {
 		case "http_json", "http_html":
+			if c.CommunityEnv != "" {
+				return errors.New("HTTP collector does not accept community_env")
+			}
 			if err := validateHTTPSource(c, c.Module); err != nil {
 				return fmt.Errorf("invalid HTTP source for collector %q: %w", c.ID, err)
 			}
@@ -110,15 +117,23 @@ func (i Inventory) Validate() error {
 			if _, ok := gpsdTargets[c.Target]; ok {
 				return fmt.Errorf("duplicate GPSD target %q", c.Target)
 			}
-			if c.TokenEnv != "" || len(c.Metrics) != 0 {
+			if c.TokenEnv != "" || c.CommunityEnv != "" || len(c.Metrics) != 0 {
 				return errors.New("GPSD collector does not accept token or metric mappings")
 			}
 			if err := validateGPSDSource(c.Endpoint); err != nil {
 				return fmt.Errorf("invalid GPSD source for collector %q: %w", c.ID, err)
 			}
 			gpsdTargets[c.Target] = struct{}{}
+		case "snmp_v2c":
+			if err := ValidateSNMPSource(c); err != nil {
+				return fmt.Errorf("invalid SNMP source for collector %q: %w", c.ID, err)
+			}
+			if _, ok := snmpTargets[c.Target]; ok {
+				return fmt.Errorf("duplicate SNMP target %q", c.Target)
+			}
+			snmpTargets[c.Target] = struct{}{}
 		case "self":
-			if c.Endpoint != "" || c.TokenEnv != "" || len(c.Metrics) > 0 {
+			if c.Endpoint != "" || c.TokenEnv != "" || c.CommunityEnv != "" || len(c.Metrics) > 0 {
 				return errors.New("self collector cannot have endpoint mappings")
 			}
 		default:
@@ -134,6 +149,60 @@ func (i Inventory) Validate() error {
 		}
 	}
 	return nil
+}
+
+func ValidateSNMPSource(c Collector) error {
+	if c.Endpoint == "" || len(c.Endpoint) > 512 || !environmentName.MatchString(c.CommunityEnv) || len(c.Metrics) == 0 || len(c.Metrics) > 32 || c.TokenEnv != "" {
+		return errors.New("SNMP requires a bounded endpoint, community_env, and 1..32 OID mappings")
+	}
+	if time.Duration(c.Timeout) > 30*time.Second {
+		return errors.New("SNMP timeout cannot exceed 30 seconds")
+	}
+	u, err := url.Parse(c.Endpoint)
+	if err != nil || u.Scheme != "udp" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Host == "" {
+		return errors.New("SNMP endpoint must be udp://host:port without path or query")
+	}
+	host, port, err := net.SplitHostPort(u.Host)
+	if err != nil || host == "" {
+		return errors.New("SNMP endpoint must include a host and port")
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return errors.New("SNMP port must be between 1 and 65535")
+	}
+	seen := make(map[string]struct{}, len(c.Metrics))
+	for _, m := range c.Metrics {
+		if !metricName.MatchString(m.Name) || !unitName.MatchString(m.Unit) || (m.Kind != "gauge" && m.Kind != "counter") || !validOID(m.OID) || m.Path != "" || m.Selector != "" {
+			return errors.New("invalid SNMP metric mapping")
+		}
+		if _, ok := seen[m.OID]; ok {
+			return errors.New("duplicate SNMP OID mapping")
+		}
+		seen[m.OID] = struct{}{}
+	}
+	return nil
+}
+
+func validOID(raw string) bool {
+	if len(raw) < 3 || len(raw) > 128 {
+		return false
+	}
+	parts := strings.Split(strings.TrimPrefix(raw, "."), ".")
+	if len(parts) < 2 {
+		return false
+	}
+	values := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" || (len(part) > 1 && part[0] == '0') {
+			return false
+		}
+		v, err := strconv.ParseUint(part, 10, 32)
+		if err != nil {
+			return false
+		}
+		values[i] = v
+	}
+	return values[0] <= 2 && (values[0] == 2 || values[1] <= 39)
 }
 
 func validateGPSDSource(raw string) error {
@@ -174,7 +243,7 @@ func validateHTTPSource(c Collector, module string) error {
 	}
 	seen := make(map[string]struct{}, len(c.Metrics))
 	for _, m := range c.Metrics {
-		validSource := (module == "http_json" && metricPath.MatchString(m.Path) && m.Selector == "") || (module == "http_html" && htmlElementID.MatchString(m.Selector) && m.Path == "")
+		validSource := (module == "http_json" && metricPath.MatchString(m.Path) && m.Selector == "" && m.OID == "") || (module == "http_html" && htmlElementID.MatchString(m.Selector) && m.Path == "" && m.OID == "")
 		if !metricName.MatchString(m.Name) || !unitName.MatchString(m.Unit) || !validSource || (m.Kind != "gauge" && m.Kind != "counter" && m.Kind != "state") {
 			return errors.New("invalid metric mapping")
 		}

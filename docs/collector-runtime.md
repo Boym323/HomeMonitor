@@ -20,8 +20,8 @@ honor context cancellation.
 
 The Go service loads `HOMEMONITOR_CONFIG` when set. Without it, it starts a
 default self collector. It always adds the self collector if a configured
-inventory does not include one. The `self`, `http_json`, `http_html`, and
-`gpsd` modules are currently registered. HTTP sources are restricted to static
+inventory does not include one. The `self`, `http_json`, `http_html`, `gpsd`,
+and `snmp_v2c` modules are currently registered. HTTP sources are restricted to static
 origins without URL credentials or query values, redirects are rejected, and
 responses are capped at 1 MiB. JSON field paths may traverse object keys and
 bounded numeric array indexes. HTML is HTTPS-only, parses UTF-8 documents with
@@ -63,10 +63,20 @@ currently embeds a third-party reservation system, and its rendered content
 does not expose a stable numeric source for the three planned values. No live
 STEZA endpoint is configured.
 
+SNMP supports only version 2c read-only `GET`: each poll requests the configured
+set of at most 32 OIDs in one packet, with no walk, write operation, or retry.
+The endpoint is a fixed `udp://host:port`; metric types must agree with the
+returned ASN.1 type (counter mappings accept Counter32/Counter64, gauges accept
+integer and unsigned gauge-like values). The community is read from the named
+environment variable at collection time and is never part of YAML or errors.
+SNMPv2c transmits that community without encryption. Use it only on a trusted,
+isolated management network; no live MikroTik endpoint is configured or tested.
+The repository example uses a reserved synthetic hostname and standard MIB OIDs.
+
 Scheduler statuses are in memory and reset on process restart. The generic
 HTTP/JSON module is fixture-tested, including the TLS token path and array
 lookup. HTML has a synthetic HTTPS fixture test. GPSD has a synthetic TCP JSON
 fixture test. A sanitized Proxmox REST configuration example is provided, but
-no live Proxmox integration has been configured or verified. STEZA, Chrony,
-and SNMP modules remain unimplemented. Push collection, durable queues, and
+no live Proxmox integration has been configured or verified. STEZA and Chrony
+remain unimplemented. Push collection, durable queues, and
 external alert delivery are outside this stage.
