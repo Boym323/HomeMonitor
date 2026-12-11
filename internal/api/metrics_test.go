@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -424,4 +425,28 @@ func TestStatusExposesIncidentJournalFailure(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"incident_journal_error":true`) {
 		t.Fatalf("journal failure missing from status: %d %s", w.Code, w.Body.String())
 	}
+}
+
+func TestReadinessRequiresVictoriaMetrics(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name  string
+		store Querier
+		want  int
+	}{{"ready", &fakeQuery{}, http.StatusOK}, {"storage unavailable", errorQuery{}, http.StatusServiceUnavailable}, {"no storage", nil, http.StatusServiceUnavailable}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := Handler{Store: tc.store, Now: func() time.Time { return now }}
+			w := httptest.NewRecorder()
+			h.Routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/readyz", nil))
+			if w.Code != tc.want {
+				t.Fatalf("readiness status=%d want %d", w.Code, tc.want)
+			}
+		})
+	}
+}
+
+type errorQuery struct{}
+
+func (errorQuery) QueryRange(context.Context, string, time.Time, time.Time, time.Duration) ([]byte, error) {
+	return nil, errors.New("synthetic unavailable")
 }

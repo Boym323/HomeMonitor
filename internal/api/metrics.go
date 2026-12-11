@@ -41,6 +41,34 @@ func (h Handler) Routes() http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
+	mux.HandleFunc("GET /api/v1/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if h.Store == nil {
+			http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		select {
+		case h.querySem <- struct{}{}:
+			defer func() { <-h.querySem }()
+		default:
+			http.Error(w, "storage query capacity reached", http.StatusServiceUnavailable)
+			return
+		}
+		now := time.Now()
+		if h.Now != nil {
+			now = h.Now()
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		data, err := h.Store.QueryRange(ctx, "vector(1)", now.Add(-time.Second), now, time.Second)
+		var matrix queryMatrix
+		if err != nil || json.Unmarshal(data, &matrix) != nil || matrix.Status != "success" {
+			http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ready\n"))
+	})
 	mux.HandleFunc("GET /api/v1/status", func(w http.ResponseWriter, _ *http.Request) {
 		status := any(map[string]string{})
 		if h.CollectorStatus != nil {

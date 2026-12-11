@@ -47,6 +47,8 @@ returns for axis labeling; older series may not have unit metadata.
 - `GET /healthz`: process liveness only; it does not prove that storage is
   available.
 - `GET /api/v1/healthz`: API process liveness only.
+- `GET /api/v1/readyz`: bounded two-second VictoriaMetrics query; returns 503
+  when storage is unavailable or query capacity is occupied.
 - `GET /api/v1/status`: in-memory per-collector run state and aggregated device
   state; it resets on restart. Device state is `unknown` before usable samples,
   `available` with a recent successful sample, `degraded` when that sample is
