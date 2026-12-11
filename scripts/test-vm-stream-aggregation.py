@@ -36,6 +36,13 @@ def next_window_start_ms(now_ms: int, interval_ms: int) -> int:
     return (now_ms // interval_ms + 1) * interval_ms
 
 
+def late_sample_after_closed_window_ms(now_ms: int, interval_ms: int) -> int:
+    window_start_ms = next_window_start_ms(now_ms, interval_ms)
+    maximum_delay_ms = interval_ms * 9 // 10
+    margin_ms = max(1000, interval_ms // 20)
+    return window_start_ms + maximum_delay_ms + margin_ms
+
+
 def request(base: str, path: str, query: dict[str, str] | None = None, body: bytes | None = None) -> bytes:
     url = base + path
     if query:
@@ -166,9 +173,10 @@ def main() -> None:
     late_observation = None
     if args.check_late_window:
         late_metric = gauge + "_late"
-        current_window_start = next_window_start_ms(int(time.time() * 1000), interval_ms)
+        now_ms = int(time.time() * 1000)
+        current_window_start = next_window_start_ms(now_ms, interval_ms)
         late_timestamp = current_window_start - 1
-        wait_until = current_window_start + 1000
+        wait_until = late_sample_after_closed_window_ms(now_ms, interval_ms)
         while int(time.time() * 1000) < wait_until:
             time.sleep(min(0.25, max(0.01, (wait_until - int(time.time() * 1000)) / 1000)))
         line = f'{late_metric}{{device="{device}",homemonitor_kind="gauge"}} 999 {late_timestamp}\n'

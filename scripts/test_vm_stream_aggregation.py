@@ -47,5 +47,12 @@ class LateWindowScheduleTest(unittest.TestCase):
         self.assertEqual(ACCEPTANCE.next_window_start_ms(300001, 300000), 600000)
         self.assertEqual(ACCEPTANCE.next_window_start_ms(600000, 300000), 900000)
 
+    def test_late_sample_is_scheduled_after_maximum_window_delay(self):
+        now_ms = 300001
+        interval_ms = 300000
+        at_ms = ACCEPTANCE.late_sample_after_closed_window_ms(now_ms, interval_ms)
+        window_start_ms = ACCEPTANCE.next_window_start_ms(now_ms, interval_ms)
+        self.assertGreater(at_ms, window_start_ms + interval_ms * 9 // 10)
+
 if __name__ == "__main__":
     unittest.main()
