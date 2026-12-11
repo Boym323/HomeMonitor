@@ -19,6 +19,13 @@ type FileJournal struct {
 	mu       sync.Mutex
 	path     string
 	maxBytes int64
+	openRead func(string) (journalReadFile, error)
+}
+
+type journalReadFile interface {
+	io.Reader
+	io.Closer
+	Stat() (os.FileInfo, error)
 }
 
 func NewFileJournal(path string) (*FileJournal, error) {
@@ -36,7 +43,9 @@ func NewFileJournal(path string) (*FileJournal, error) {
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	return &FileJournal{path: path, maxBytes: maxJournalBytes}, nil
+	return &FileJournal{path: path, maxBytes: maxJournalBytes, openRead: func(path string) (journalReadFile, error) {
+		return os.Open(path)
+	}}, nil
 }
 
 func (j *FileJournal) Read() ([]Event, error) {
@@ -52,25 +61,40 @@ func (j *FileJournal) ReadRecent(limit int) ([]Event, error) {
 
 func (j *FileJournal) readRecent(limit int) ([]Event, error) {
 	j.mu.Lock()
-	defer j.mu.Unlock()
-	f, err := os.Open(j.path)
+	openRead := j.openRead
+	if openRead == nil {
+		openRead = func(path string) (journalReadFile, error) { return os.Open(path) }
+	}
+	f, err := openRead(j.path)
 	if os.IsNotExist(err) {
+		j.mu.Unlock()
 		return nil, nil
 	}
 	if err != nil {
+		j.mu.Unlock()
 		return nil, err
 	}
-	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
+		_ = f.Close()
+		j.mu.Unlock()
 		return nil, err
 	}
 	if !info.Mode().IsRegular() || info.Size() > j.maxBytes {
+		_ = f.Close()
+		j.mu.Unlock()
 		return nil, errors.New("invalid or oversized incident journal")
 	}
+	// Appends and compactions also take mu. Opening and statting under the
+	// lock gives this scan a stable byte boundary; the descriptor remains valid
+	// across compaction's atomic rename, and the bounded reader excludes later
+	// appends after the lock is released.
+	snapshotSize := info.Size()
+	j.mu.Unlock()
+	defer f.Close()
 	out := make([]Event, 0)
 	next, seen := 0, 0
-	scan := bufio.NewScanner(io.LimitReader(f, j.maxBytes+1))
+	scan := bufio.NewScanner(io.LimitReader(f, snapshotSize))
 	scan.Buffer(make([]byte, 4096), 1<<20)
 	for scan.Scan() {
 		var e Event
