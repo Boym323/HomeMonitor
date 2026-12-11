@@ -20,6 +20,22 @@ def local_origin(raw: str) -> str:
     return raw.rstrip("/")
 
 
+def interval_milliseconds(raw: str) -> int:
+    match = re.fullmatch(r"([1-9][0-9]*)(ms|s|m|h)", raw)
+    if match is None:
+        raise ValueError("invalid aggregation interval")
+    value = int(match.group(1))
+    scale = {"ms": 1, "s": 1000, "m": 60_000, "h": 3_600_000}[match.group(2)]
+    interval = value * scale
+    if interval > 24 * 60 * 60 * 1000:
+        raise ValueError("aggregation interval is too large")
+    return interval
+
+
+def next_window_start_ms(now_ms: int, interval_ms: int) -> int:
+    return (now_ms // interval_ms + 1) * interval_ms
+
+
 def request(base: str, path: str, query: dict[str, str] | None = None, body: bytes | None = None) -> bytes:
     url = base + path
     if query:
@@ -72,9 +88,19 @@ def main() -> None:
     parser.add_argument("--url", default=os.environ.get("HOMEMONITOR_VICTORIA_URL", "http://127.0.0.1:8428"))
     parser.add_argument("--interval", default="5m", help="interval used by the loaded stream aggregation config")
     parser.add_argument("--wait-seconds", type=int, default=600)
+    parser.add_argument(
+        "--check-late-window", action="store_true",
+        help="verify on an isolated VM that a sample from a closed window does not enter a later rollup",
+    )
     args = parser.parse_args()
-    if not re.fullmatch(r"[1-9][0-9]*(ms|s|m|h)", args.interval) or not 1 <= args.wait_seconds <= 600:
+    try:
+        interval_ms = interval_milliseconds(args.interval)
+    except ValueError:
+        parser.error("interval is outside the allowed range")
+    if not 1 <= args.wait_seconds <= 600:
         parser.error("interval or wait-seconds is outside the allowed range")
+    if args.check_late_window and interval_ms > 5 * 60 * 1000:
+        parser.error("late-window check supports intervals up to 5m; use a throwaway VM with a shorter matching rule")
     base = local_origin(args.url)
     suffix = f"{os.getpid():x}{time.time_ns() & 0xFFFFFF:x}"
     device = "synthetic-" + suffix
@@ -136,9 +162,42 @@ def main() -> None:
     ])
     if sorted(raw_gauge) != expected_gauge or sorted(raw_counter) != expected_counter:
         errors.append(f"raw samples were not kept: gauge={raw_gauge} counter={raw_counter}")
+
+    late_observation = None
+    if args.check_late_window:
+        late_metric = gauge + "_late"
+        current_window_start = next_window_start_ms(int(time.time() * 1000), interval_ms)
+        late_timestamp = current_window_start - 1
+        wait_until = current_window_start + 1000
+        while int(time.time() * 1000) < wait_until:
+            time.sleep(min(0.25, max(0.01, (wait_until - int(time.time() * 1000)) / 1000)))
+        line = f'{late_metric}{{device="{device}",homemonitor_kind="gauge"}} 999 {late_timestamp}\n'
+        request(base, "/api/v1/import/prometheus", body=line.encode())
+        raw_deadline = time.monotonic() + args.wait_seconds
+        raw_late = False
+        while time.monotonic() < raw_deadline:
+            raw_late = (late_timestamp, 999.0) in exported_points(base, late_metric, device)
+            if raw_late:
+                break
+            time.sleep(1)
+        if not raw_late:
+            errors.append("late raw sample was not retained with its original timestamp")
+        late_rollup = late_metric + f":{args.interval}_count_samples"
+        deadline = time.monotonic() + args.wait_seconds
+        rolled_values = []
+        while time.monotonic() < deadline:
+            rolled_values = exported_values(base, late_rollup, device)
+            if rolled_values:
+                break
+            time.sleep(1)
+        if not rolled_values:
+            errors.append("late-window acceptance produced no count rollup before timeout")
+        elif any(value > 0 for value in rolled_values):
+            errors.append(f"late sample from a closed window entered stream aggregation: {rolled_values}")
+        late_observation = {"raw_original_timestamp_retained": raw_late, "count_rollup": rolled_values}
     if errors:
         raise SystemExit("stream aggregation check failed: " + "; ".join(errors))
-    print(json.dumps({"status": "pass", "device": device, "outputs": observed}, sort_keys=True))
+    print(json.dumps({"status": "pass", "device": device, "outputs": observed, "late_window": late_observation}, sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -34,5 +34,18 @@ class ExportedPointsTest(unittest.TestCase):
             ACCEPTANCE.parse_exported_points(response, "synthetic")
 
 
+class LateWindowScheduleTest(unittest.TestCase):
+    def test_interval_milliseconds_bounds_supported_units(self):
+        for raw, expected in (("250ms", 250), ("5s", 5000), ("5m", 300000), ("1h", 3600000)):
+            with self.subTest(raw=raw):
+                self.assertEqual(ACCEPTANCE.interval_milliseconds(raw), expected)
+        for raw in ("0s", "-1s", "5d", "25h"):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                ACCEPTANCE.interval_milliseconds(raw)
+
+    def test_next_window_start_always_moves_forward_to_boundary(self):
+        self.assertEqual(ACCEPTANCE.next_window_start_ms(300001, 300000), 600000)
+        self.assertEqual(ACCEPTANCE.next_window_start_ms(600000, 300000), 900000)
+
 if __name__ == "__main__":
     unittest.main()
