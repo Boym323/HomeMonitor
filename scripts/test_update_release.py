@@ -118,6 +118,21 @@ class UpdateReleaseTest(unittest.TestCase):
         self.assertEqual((self.root / "current").resolve(), self.previous)
         self.assertEqual(self.runner.call_count, 2)
 
+    def test_poller_readiness_receives_pre_handoff_schedule_baseline(self):
+        checkpoint = {"tasks": [{
+            "id": "synthetic", "status": {"missed_runs": 2, "queue_saturated": 0},
+        }]}
+        with patch.object(deploy_update, "_runtime_status", return_value=True) as runtime_status:
+            update_release(
+                self.root, self.candidate, "homemonitor-poller.service",
+                "http://127.0.0.1:8080/healthz", "http://127.0.0.1:8080/api/v1/status", timeout=0.01,
+                config_path="synthetic-config.yaml", data_dir=str(self.data_dir), minimum_free_bytes=0,
+                runner=self.runner, health_check=self.health, status_check=self.status_check,
+                candidate_check=self.candidate_check, checkpoint_check=Mock(return_value=checkpoint),
+            )
+        self.assertEqual(runtime_status.call_count, 1)
+        self.assertEqual(runtime_status.call_args.args[2], checkpoint)
+
     def test_rollback_requires_collection_after_rollback_restart(self):
         self.health.side_effect = lambda _url: True
         self.status_check.side_effect = lambda _url: True
@@ -159,6 +174,12 @@ class UpdateReleaseTest(unittest.TestCase):
         checkpoint.write_text(json.dumps({"version": 1, "saved_at": now.isoformat(), "tasks": [task]}))
         checkpoint.chmod(0o600)
         self.assertTrue(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now - timedelta(seconds=1)))
+        self.assertEqual(
+            deploy_update._fresh_scheduler_checkpoint(
+                str(self.data_dir), now - timedelta(seconds=1), include_data=True
+            )["tasks"][0]["id"],
+            "self",
+        )
         checkpoint.write_text(json.dumps({"version": 1, "saved_at": now.isoformat(), "tasks": []}))
         self.assertFalse(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now - timedelta(seconds=1)))
         checkpoint.write_text(json.dumps({"version": 1, "saved_at": now.isoformat(), "tasks": [{}]}))
@@ -290,6 +311,41 @@ class UpdateReleaseTest(unittest.TestCase):
             status["collectors"]["synthetic"]["last_success"] = (started - timedelta(seconds=1)).isoformat()
             response.read.return_value = json.dumps(status).encode()
             self.assertFalse(deploy_update._runtime_status("http://127.0.0.1/api/v1/status", started))
+
+    def test_runtime_status_rejects_missed_schedule_after_handoff(self):
+        started = datetime.now(timezone.utc)
+        response = MagicMock(status=200)
+        response.__enter__.return_value = response
+        status = {
+            "collectors": {"synthetic": {
+                "last_run": (started + timedelta(seconds=1)).isoformat(),
+                "last_success": (started + timedelta(seconds=1)).isoformat(),
+                "queue_lag_ms": 0, "failures": 0, "running": False,
+                "collector_error": False, "storage_error": False,
+                "sample_count": 1, "missed_runs": 3, "queue_saturated": 0,
+            }},
+            "metric_queue": queue_status((started + timedelta(seconds=2)).isoformat()),
+            "incident_journal_error": False,
+        }
+        checkpoint = {"tasks": [{
+            "id": "synthetic", "status": {"missed_runs": 2, "queue_saturated": 0},
+        }]}
+        response.read.return_value = json.dumps(status).encode()
+        with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
+            self.assertFalse(deploy_update._runtime_status(
+                "http://127.0.0.1/api/v1/status", started, checkpoint
+            ))
+            status["collectors"]["synthetic"]["missed_runs"] = 2
+            status["collectors"]["synthetic"]["queue_saturated"] = 1
+            response.read.return_value = json.dumps(status).encode()
+            self.assertFalse(deploy_update._runtime_status(
+                "http://127.0.0.1/api/v1/status", started, checkpoint
+            ))
+            status["collectors"]["synthetic"]["queue_saturated"] = 0
+            response.read.return_value = json.dumps(status).encode()
+            self.assertTrue(deploy_update._runtime_status(
+                "http://127.0.0.1/api/v1/status", started, checkpoint
+            ))
 
     def test_runtime_status_requires_post_handoff_queue_delivery_and_empty_backlog(self):
         started = datetime.now(timezone.utc)

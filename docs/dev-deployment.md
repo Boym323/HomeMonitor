@@ -131,17 +131,21 @@ reviewed migration. The symlink
 is changed atomically and only the named service is restarted. A failed restart
 or unhealthy candidate restores the previous link, restarts that service, and
 checks both process health and a readable poller status with a certain metric
-queue; it returns failure even when rollback succeeds. This status probe does
-not prove that a new collector sample has arrived. For a combined or poller
+queue; it returns failure even when rollback succeeds. For a combined or poller
 restart, the helper also requires `scheduler-state.json` to contain a valid,
-private checkpoint saved after the update began; the candidate's healthy
-status then confirms that startup completed with that file available. An API
-only restart skips this handoff gate and leaves the poller running. If the
-previous release cannot be restarted and checked, it reports that recovery
-needs attention. A private regular mode-0600 lock file prevents overlapping
-helper invocations; symlinked and group/world-accessible lock files are
-rejected. Service restarts call `/usr/bin/systemctl` directly and do not
-resolve the command through the caller's `PATH`.
+private checkpoint saved after the update began. Readiness then requires at
+least one successful post-handoff collection, its delivery through the metric
+queue, an empty/certain queue, and no increase in any reported `missed_runs` or
+`queue_saturated` counter relative to that checkpoint. Existing counter values
+are retained and allowed. This gate detects recorded schedule misses among
+collectors already present in the status response; it does not prove that every
+configured collector met a planned interval. An API-only restart skips this
+handoff gate and leaves the poller running. If the previous release cannot be
+restarted and checked, it reports that recovery needs attention. A private
+regular mode-0600 lock file prevents overlapping helper invocations; symlinked
+and group/world-accessible lock files are rejected. Service restarts call
+`/usr/bin/systemctl` directly and do not resolve the command through the
+caller's `PATH`.
 
 This operation is not run by the build, CI, or application. It has not been
 validated against the live DEV units; actual restart, timeout, rollback, poller

@@ -201,7 +201,7 @@ def _valid_metric_queue_status(status):
     return True
 
 
-def _runtime_status(url, collection_not_before=None):
+def _runtime_status(url, collection_not_before=None, scheduler_checkpoint=None):
     try:
         with _loopback_urlopen(url, timeout=1) as response:
             if response.status != 200:
@@ -225,6 +225,20 @@ def _runtime_status(url, collection_not_before=None):
             return True
         if collection_not_before.tzinfo is None or collection_not_before.utcoffset() is None:
             return False
+        checkpoint_tasks = {}
+        if scheduler_checkpoint is not None:
+            if not isinstance(scheduler_checkpoint, dict) or not isinstance(scheduler_checkpoint.get("tasks"), list):
+                return False
+            for task in scheduler_checkpoint["tasks"]:
+                if not isinstance(task, dict) or not isinstance(task.get("id"), str) or not isinstance(task.get("status"), dict):
+                    return False
+                checkpoint_tasks[task["id"]] = task["status"]
+            for collector_id, collector in status["collectors"].items():
+                previous = checkpoint_tasks.get(collector_id)
+                if previous is None:
+                    continue
+                if any(collector[field] > previous.get(field, 0) for field in ("missed_runs", "queue_saturated")):
+                    return False
         queue = status["metric_queue"]
         if (
             queue["pending_batches"] != 0 or queue["pending_bytes"] != 0
@@ -261,7 +275,7 @@ def _loopback_urlopen(url, timeout):
     return build_opener(ProxyHandler({}), _NoRedirectHandler()).open(url, timeout=timeout)
 
 
-def _fresh_scheduler_checkpoint(data_dir, not_before):
+def _fresh_scheduler_checkpoint(data_dir, not_before, *, include_data=False):
     if not_before.tzinfo is None or not_before.utcoffset() != timedelta(0):
         return False
     path = Path(data_dir) / "scheduler-state.json"
@@ -338,7 +352,8 @@ def _fresh_scheduler_checkpoint(data_dir, not_before):
                         return False
                 else:
                     return False
-        return not_before <= saved_at <= datetime.now(timezone.utc) + timedelta(seconds=5)
+        fresh = not_before <= saved_at <= datetime.now(timezone.utc) + timedelta(seconds=5)
+        return checkpoint if fresh and include_data else fresh
     except (OSError, ValueError, TypeError, OverflowError):
         return False
 
@@ -474,8 +489,8 @@ def update_release(
     health_check = health_check or _health
     status_check = status_check or _runtime_status
     candidate_check = candidate_check or _preflight
-    checkpoint_check = checkpoint_check or _fresh_scheduler_checkpoint
-    collection_check = collection_check or _runtime_status
+    if checkpoint_check is None:
+        checkpoint_check = lambda path, not_before: _fresh_scheduler_checkpoint(path, not_before, include_data=True)
     handoff_required = service in {"homemonitor.service", "homemonitor-poller.service"}
     lock_path = root / ".update.lock"
     lock_fd = _open_update_lock(lock_path)
@@ -502,7 +517,13 @@ def update_release(
         def readiness_check(not_before):
             if not handoff_required:
                 return True
-            return checkpoint_check(data_dir, not_before) and collection_check(status_url, not_before)
+            checkpoint = checkpoint_check(data_dir, not_before)
+            if not checkpoint:
+                return False
+            if collection_check is not None:
+                return collection_check(status_url, not_before)
+            baseline = checkpoint if isinstance(checkpoint, dict) else None
+            return _runtime_status(status_url, not_before, baseline)
 
         try:
             _switch(current, candidate)
