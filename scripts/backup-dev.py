@@ -53,7 +53,8 @@ def create(data: Path, config: Path, output: Path, victoria_data: Path | None = 
     output.parent.mkdir(parents=True, exist_ok=True)
     entries = [path for root in inputs for path in root.rglob("*")]
     files = [path for path in entries if path.is_file()]
-    if len(files) + len(entries) + len(inputs) + 1 > MAX_MEMBERS:
+    # tarfile recursively emits each input root and every descendant exactly once.
+    if len(entries) + len(inputs) + 1 > MAX_MEMBERS:
         raise ValueError("backup member limit exceeded")
     source_bytes = sum(path.stat().st_size for path in files)
     if source_bytes > MAX_ARCHIVE_BYTES:
@@ -156,7 +157,7 @@ def restore(archive_path: Path, destination: Path) -> None:
         listed = {item.get("path"): item for item in manifest["files"] if isinstance(item, dict)}
         if len(listed) != len(manifest["files"]):
             raise ValueError("backup manifest contains duplicate or invalid entries")
-        actual = {p.relative_to(staging).as_posix(): p for p in staging.rglob("*") if p.is_file() and p.name != "manifest.json"}
+        actual = {p.relative_to(staging).as_posix(): p for p in staging.rglob("*") if p.is_file()}
         if set(listed) != set(actual):
             raise ValueError("backup manifest file set does not match archive")
         for name, path in actual.items():

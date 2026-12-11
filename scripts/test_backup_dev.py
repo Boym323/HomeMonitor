@@ -56,6 +56,29 @@ class BackupTest(unittest.TestCase):
             self.assertEqual((destination / "victoriametrics/series.db").read_text(), "synthetic metrics\n")
             self.assertEqual((destination / "config/example.yaml").stat().st_mode & 0o777, 0o600)
 
+    def test_round_trip_nested_manifest_named_file_and_member_count(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data, config, vm = root / "data", root / "config", root / "vm"
+            (data / "nested").mkdir(parents=True); config.mkdir(); vm.mkdir()
+            (data / "nested/manifest.json").write_text("synthetic payload\n")
+            archive = root / "backup.tar.gz"
+            backup_dev.create(data, config, archive, vm)
+            destination = root / "restore"
+            backup_dev.restore(archive, destination)
+            self.assertEqual((destination / "data/nested/manifest.json").read_text(), "synthetic payload\n")
+
+    def test_create_member_limit_matches_actual_tar_members(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data, config, vm = root / "data", root / "config", root / "vm"
+            data.mkdir(); config.mkdir(); vm.mkdir()
+            backup_dev.create(data, config, root / "backup.tar.gz", vm)
+            with tarfile.open(root / "backup.tar.gz", "r:gz") as archive:
+                actual_count = len(archive.getmembers())
+            with mock.patch.object(backup_dev, "MAX_MEMBERS", actual_count):
+                backup_dev.create(data, config, root / "exact-limit.tar.gz", vm)
+
     def test_restore_rejects_path_traversal(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp); archive = root / "bad.tar.gz"
