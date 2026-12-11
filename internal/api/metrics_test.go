@@ -21,6 +21,59 @@ type fakeQuery struct {
 	emptyResponses int
 }
 
+type coverageQuery struct {
+	mu      sync.Mutex
+	queries []string
+}
+
+func (f *coverageQuery) QueryRange(_ context.Context, q string, from, to time.Time, step time.Duration) ([]byte, error) {
+	f.mu.Lock()
+	f.queries = append(f.queries, q)
+	f.mu.Unlock()
+	values := [][]any{{float64(to.Unix()), "7"}}
+	if strings.Contains(q, `__name__="temperature_celsius:5m_`) {
+		values = [][]any{{float64(to.Add(-5 * time.Minute).Unix()), "5"}}
+	}
+	data, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{map[string]any{"metric": map[string]string{"device": "dev-1", "homemonitor_kind": "gauge"}, "values": values}}}})
+	return data, nil
+}
+
+func TestMetricsDoesNotTrustPartialRollupCoverage(t *testing.T) {
+	store := &coverageQuery{}
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	h := Handler{Store: store, Now: func() time.Time { return now }}
+	r := httptest.NewRequest("GET", "/api/v1/metrics?metric=temperature_celsius&device=dev-1&from="+now.Add(-time.Hour).Format(time.RFC3339)+"&to="+now.Format(time.RFC3339)+"&width=20", nil)
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("request failed: %d %s", w.Code, w.Body.String())
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	for _, q := range store.queries {
+		if strings.HasPrefix(q, `min_over_time({__name__="temperature_celsius",`) {
+			return
+		}
+	}
+	t.Fatalf("partially populated rollup hid raw samples; queries=%v", store.queries)
+}
+
+func TestRollupQueryWindowsUseUTCAlignedBucketMultiples(t *testing.T) {
+	step := 7 * time.Minute
+	from := time.Date(2026, 1, 1, 12, 2, 0, 0, time.FixedZone("offset", 2*60*60))
+	to := from.Add(3*time.Hour + 2*time.Minute)
+	start, end, aligned := alignRollupRange(from, to, step, "5m")
+	if aligned%(5*time.Minute) != 0 {
+		t.Fatalf("query step %s is not a multiple of the 5m bucket", aligned)
+	}
+	if start.UnixNano()%int64(aligned) != 0 || end.UnixNano()%int64(aligned) != 0 {
+		t.Fatalf("range not UTC epoch aligned: %s to %s step %s", start, end, aligned)
+	}
+	if start.After(from) || end.Before(to) {
+		t.Fatalf("aligned range does not cover request: %s..%s", start, end)
+	}
+}
+
 func (f *fakeQuery) QueryRange(_ context.Context, q string, from, to time.Time, step time.Duration) ([]byte, error) {
 	value := "2"
 	if strings.HasPrefix(q, "min_") {
@@ -42,7 +95,11 @@ func (f *fakeQuery) QueryRange(_ context.Context, q string, from, to time.Time, 
 		data, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{}}})
 		return data, nil
 	}
-	data, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{map[string]any{"metric": map[string]string{"device": "dev-1", "series": "synthetic"}, "values": [][]any{{float64(to.Unix()), value}}}}}})
+	points := make([][]any, 0, int(to.Sub(from)/step)+1)
+	for at := from; !at.After(to); at = at.Add(step) {
+		points = append(points, []any{float64(at.Unix()), value})
+	}
+	data, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{map[string]any{"metric": map[string]string{"device": "dev-1", "series": "synthetic"}, "values": points}}}})
 	return data, nil
 }
 

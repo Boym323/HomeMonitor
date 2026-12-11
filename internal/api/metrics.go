@@ -145,13 +145,51 @@ func aggregatedGraphQueries(selector func(string) string, metric, kind, interval
 	}
 }
 
-func alignQueryStart(from, to time.Time, step time.Duration) time.Time {
-	span := to.Sub(from)
+func alignRollupRange(from, to time.Time, step time.Duration, interval string) (time.Time, time.Time, time.Duration) {
+	bucket := map[string]time.Duration{"5m": 5 * time.Minute, "1h": time.Hour, "24h": 24 * time.Hour}[interval]
+	if bucket <= 0 {
+		bucket = 5 * time.Minute
+	}
+	if step < bucket {
+		step = bucket
+	}
+	if rem := step % bucket; rem != 0 {
+		step += bucket - rem
+	}
+	step = step.Round(0)
+	width := int64(step)
+	startNanos := from.UTC().UnixNano()
+	startNanos -= startNanos % width
+	start := time.Unix(0, startNanos).UTC()
+	span := to.UTC().Sub(start)
 	intervals := int64(span / step)
 	if span%step != 0 {
 		intervals++
 	}
-	return to.Add(-time.Duration(intervals) * step)
+	return start, start.Add(time.Duration(intervals) * step), step
+}
+
+func alignQueryStart(from, to time.Time, step time.Duration) time.Time {
+	start, _, _ := alignRollupRange(from, to, step, "5m")
+	return start
+}
+
+func hasCompleteAvgCoverage(series map[string]*graphSeries, from, to time.Time, step time.Duration) bool {
+	if step <= 0 || to.Before(from) {
+		return false
+	}
+	want := int(to.Sub(from)/step) + 1
+	found := false
+	for _, item := range series {
+		if len(item.Avg) == 0 {
+			continue
+		}
+		found = true
+		if len(item.Avg) < want {
+			return false
+		}
+	}
+	return found
 }
 
 func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
@@ -228,7 +266,7 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 			step = 5 * time.Minute
 		}
 	}
-	queryFrom := alignQueryStart(from, to, step)
+	queryFrom, queryTo, _ := alignRollupRange(from, to, step, "5m")
 	escapedDevice := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(device)
 	selector := func(name string) string {
 		return `{__name__="` + name + `",device="` + escapedDevice + `",homemonitor_kind="` + kind + `"}`
@@ -240,8 +278,9 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 		if step < 5*time.Minute {
 			step = 5 * time.Minute
 		}
-		queryFrom = alignQueryStart(from, to, step)
-		queries = aggregatedGraphQueries(selector, metric, kind, rollupInterval(step), step)
+		interval := rollupInterval(step)
+		queryFrom, queryTo, step = alignRollupRange(from, to, step, interval)
+		queries = aggregatedGraphQueries(selector, metric, kind, interval, step)
 	}
 	fetch := func(requests map[string]string) (map[string]*graphSeries, error) {
 		type result struct {
@@ -255,7 +294,7 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 			wg.Add(1)
 			go func(stat, query string) {
 				defer wg.Done()
-				data, err := h.Store.QueryRange(ctx, query, queryFrom.UTC(), to.UTC(), step)
+				data, err := h.Store.QueryRange(ctx, query, queryFrom.UTC(), queryTo.UTC(), step)
 				results <- result{stat, data, err}
 			}(stat, query)
 		}
@@ -296,7 +335,7 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "storage query failed", http.StatusBadGateway)
 		return
 	}
-	if len(combined) == 0 && to.Sub(from) >= 10*time.Minute {
+	if kind != "state" && to.Sub(from) >= 10*time.Minute && !hasCompleteAvgCoverage(combined, queryFrom, to, step) {
 		stepSeconds = (rangeNanos + stepDenominator - 1) / stepDenominator
 		step = time.Duration(stepSeconds) * time.Second
 		if step < time.Second {
@@ -305,7 +344,7 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 		if kind == "counter" && step < 5*time.Minute {
 			step = 5 * time.Minute
 		}
-		queryFrom = alignQueryStart(from, to, step)
+		queryFrom, queryTo, step = alignRollupRange(from, to, step, "5m")
 		combined, err = fetch(rawGraphQueries(selector(metric), kind, step))
 		if err != nil {
 			http.Error(w, "storage query failed", http.StatusBadGateway)
