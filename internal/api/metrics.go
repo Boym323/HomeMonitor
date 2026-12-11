@@ -297,6 +297,9 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 	if step < time.Second {
 		step = time.Second
 	}
+	if step > 24*time.Hour {
+		step = 24 * time.Hour
+	}
 	if kind == "counter" {
 		if to.Sub(from) < 5*time.Minute {
 			http.Error(w, "counter graphs need at least five minutes of data", http.StatusBadRequest)
@@ -385,6 +388,9 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 		step = time.Duration(stepSeconds) * time.Second
 		if step < time.Second {
 			step = time.Second
+		}
+		if step > 24*time.Hour {
+			step = 24 * time.Hour
 		}
 		if kind == "counter" && step < 5*time.Minute {
 			step = 5 * time.Minute

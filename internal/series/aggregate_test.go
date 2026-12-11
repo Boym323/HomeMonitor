@@ -18,6 +18,20 @@ func TestAggregatePreservesGapsAndExtrema(t *testing.T) {
 	}
 }
 
+func TestAggregateCountsDuplicateTimestampsAsDistinctSamples(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	buckets, err := Aggregate([]Sample{
+		{Metric: "temperature_celsius", Unit: "celsius", Kind: Gauge, Labels: map[string]string{"device": "synthetic"}, Time: base, Value: 12},
+		{Metric: "temperature_celsius", Unit: "celsius", Kind: Gauge, Labels: map[string]string{"device": "synthetic"}, Time: base, Value: 18},
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(buckets) != 1 || buckets[0].Count != 2 || buckets[0].Sum != 30 || buckets[0].Min != 12 || buckets[0].Max != 18 || buckets[0].Avg() != 15 {
+		t.Fatalf("duplicate timestamps must remain distinct observations: %+v", buckets)
+	}
+}
+
 func TestRollupWeightsByCountAndKeepsMissingIntervals(t *testing.T) {
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	children := []Bucket{

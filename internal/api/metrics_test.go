@@ -97,6 +97,39 @@ func TestMetricsFallsBackWhenInteriorRollupBucketIsMissing(t *testing.T) {
 	}
 }
 
+type boundedStepQuery struct{ steps []time.Duration }
+
+func (q *boundedStepQuery) QueryRange(_ context.Context, _ string, _, _ time.Time, step time.Duration) ([]byte, error) {
+	q.steps = append(q.steps, step)
+	if step > 24*time.Hour {
+		return nil, errors.New("adapter rejects steps greater than 24h")
+	}
+	return []byte(`{"status":"success","data":{"resultType":"matrix","result":[]}}`), nil
+}
+
+func TestMetricsKeepsWideRangeStepsWithinStorageLimit(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	for _, duration := range []time.Duration{48 * time.Hour, 366 * 24 * time.Hour} {
+		store := &boundedStepQuery{}
+		h := Handler{Store: store, Now: func() time.Time { return now }}
+		from := now.Add(-duration)
+		r := httptest.NewRequest("GET", "/api/v1/metrics?metric=temperature_celsius&device=dev-1&from="+from.Format(time.RFC3339)+"&to="+now.Format(time.RFC3339)+"&width=2", nil)
+		w := httptest.NewRecorder()
+		h.Routes().ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("range %s failed: status=%d body=%s", duration, w.Code, w.Body.String())
+		}
+		if len(store.steps) == 0 {
+			t.Fatalf("range %s did not query storage", duration)
+		}
+		for _, step := range store.steps {
+			if step > 24*time.Hour {
+				t.Fatalf("range %s used unsupported storage step %s", duration, step)
+			}
+		}
+	}
+}
+
 type splitRollupQuery struct{}
 
 func (splitRollupQuery) QueryRange(_ context.Context, q string, from, to time.Time, step time.Duration) ([]byte, error) {

@@ -18,7 +18,16 @@ the VictoriaMetrics Community adapter.
 - Counters are stored as observed cumulative values. A decrease is a reset;
   rates must not bridge it. Gauge rollups retain min, max, sum, and count.
 - Duplicate observations remain distinct at ingestion. Callers must avoid
-  retries that silently turn one observation into multiple samples.
+  retries that silently turn one observation into multiple samples. VictoriaMetrics
+  Community preserves repeated samples with the same timestamp as separate raw
+  values; min/max/sum/count rollups therefore count each accepted value.
+- Stream aggregation can reject late samples after a bucket closes. HomeMonitor
+  retains the raw input and checks every expected rollup timestamp; a missing
+  bucket makes the graph query fall back to raw samples. This avoids presenting
+  a partial aggregate as complete.
+- Counter decreases are resets. The Community `increase_prometheus` aggregation
+  is expected to add the post-reset value and must be checked against raw
+  cumulative samples before relying on long windows.
 
 ## Time series backend
 
@@ -37,8 +46,11 @@ delta processing and are not represented as gauge averages.
 
 ## Verification limits
 
-The contract and rollup package are synthetic-data behavior. VictoriaMetrics
-binary version, write/read/restart checks and benchmark measurements are
-recorded in the stage report, not claimed by this document. Long-term retention,
-physical host writes, and production integrations remain separate acceptance
-items.
+The storage-independent contract has unit tests for duplicate timestamps,
+missing buckets, and weighted rollups. A short DEV-disk benchmark on
+VictoriaMetrics Community 1.158.0 verified a counter reset delta and exact
+min/max/sum/count output. Isolated checks confirmed that duplicate raw values
+are counted separately and raw samples survive a restart during an open window,
+while the unfinished in-memory rollup does not. Long-term retention, automated
+restart testing, physical host writes, and production integrations remain
+separate acceptance items.
