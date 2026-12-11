@@ -601,6 +601,12 @@ func TestSchedulerReloadPreservesUnchangedNextRunAndRejectsInvalidTasks(t *testi
 	if err := s.Reload(ctx, []Task{invalid}); err == nil {
 		t.Fatal("accepted an invalid configuration")
 	}
+	if err := s.ReloadWith(ctx, []Task{first, {ID: "added", Target: "synthetic", Interval: time.Second, Timeout: 500 * time.Millisecond, Collector: added, ConfigFingerprint: "added-v1"}}, func() error { return errors.New("synthetic commit failure") }); err == nil {
+		t.Fatal("accepted a failed reload commit hook")
+	}
+	if got := added.calls.Load(); got != 0 {
+		t.Fatalf("failed commit hook installed new tasks: calls=%d", got)
+	}
 	if err := s.Reload(ctx, []Task{first, {ID: "added", Target: "synthetic", Interval: time.Second, Timeout: 500 * time.Millisecond, Collector: added, ConfigFingerprint: "added-v1"}}); err != nil {
 		t.Fatal(err)
 	}

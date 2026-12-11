@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -23,6 +25,7 @@ import (
 	"github.com/Boym323/HomeMonitor/internal/control"
 	"github.com/Boym323/HomeMonitor/internal/engine"
 	"github.com/Boym323/HomeMonitor/internal/victoria"
+	"gopkg.in/yaml.v3"
 )
 
 func main() {
@@ -129,16 +132,14 @@ func runAll() {
 		tasks = append(tasks, engine.Task{ID: definition.ID, Target: definition.Target, Interval: time.Duration(definition.Interval), Timeout: time.Duration(definition.Timeout), Collector: collector})
 	}
 	metricSink := engine.Sink(victoria.Client{BaseURL: vmURL})
-	if len(inventory.AlertRules) > 0 {
-		staleAfter := 5 * time.Minute
-		for _, task := range tasks {
-			if interval := 2 * task.Interval; interval > staleAfter {
-				staleAfter = interval
-			}
+	var scheduler *engine.Scheduler
+	metricSink = alerts.Sink{Next: metricSink, Processor: alertProcessor, StaleAfterFunc: func() time.Duration {
+		if scheduler == nil {
+			return 5 * time.Minute
 		}
-		metricSink = alerts.Sink{Next: metricSink, Processor: alertProcessor, StaleAfter: staleAfter}
-	}
-	scheduler := &engine.Scheduler{
+		return max(5*time.Minute, 2*scheduler.MaxTaskInterval())
+	}}
+	scheduler = &engine.Scheduler{
 		Tasks: tasks, Sink: metricSink, Workers: 4, Jitter: 2 * time.Second,
 		OnResult: func(task engine.Task, at time.Time, collectionOK bool) {
 			if alertProcessor != nil {
@@ -158,6 +159,12 @@ func runAll() {
 			log.Printf("collector scheduler stopped: %v", err)
 		}
 	}()
+	configPath := os.Getenv("HOMEMONITOR_CONFIG")
+	if configPath != "" {
+		go watchConfig(runCtx, configPath, 2*time.Second, func() error {
+			return reloadPollerConfig(runCtx, configPath, scheduler, alertProcessor)
+		})
+	}
 	webDir := os.Getenv("HOMEMONITOR_WEB_DIR")
 	if webDir == "" {
 		webDir = filepath.Join("web", "dist")
@@ -235,6 +242,12 @@ func runSeparated(mode string) {
 				log.Printf("collector scheduler stopped: %v", err)
 			}
 		}()
+		configPath := os.Getenv("HOMEMONITOR_CONFIG")
+		if configPath != "" {
+			go watchConfig(runCtx, configPath, 2*time.Second, func() error {
+				return reloadPollerConfig(runCtx, configPath, scheduler, alertProcessor)
+			})
+		}
 		controlServer, listener, err := control.NewServer(os.Getenv("HOMEMONITOR_CONTROL_SOCKET"), func() (api.RuntimeStatus, error) {
 			status := api.RuntimeStatus{Collectors: scheduler.Status(), Devices: scheduler.DeviceStatuses(time.Now()), Incidents: []string{}}
 			if alertProcessor != nil {
@@ -320,68 +333,159 @@ func newPoller(vmURL string) (*engine.Scheduler, *alerts.Processor, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	tasks, err := buildTasks(inventory)
+	if err != nil {
+		return nil, nil, err
+	}
+	var scheduler *engine.Scheduler
+	metricSink := engine.Sink(victoria.Client{BaseURL: vmURL})
+	if alertProcessor != nil {
+		metricSink = alerts.Sink{Next: metricSink, Processor: alertProcessor, StaleAfterFunc: func() time.Duration {
+			if scheduler == nil {
+				return 5 * time.Minute
+			}
+			return max(5*time.Minute, 2*scheduler.MaxTaskInterval())
+		}}
+	}
+	scheduler = &engine.Scheduler{
+		Tasks: tasks, Sink: metricSink, Workers: 4, Jitter: 2 * time.Second,
+		OnResult: func(task engine.Task, at time.Time, collectionOK bool) {
+			if alertProcessor != nil {
+				if err := alertProcessor.CollectorResult(task.Target, task.ID, !collectionOK, at); err != nil {
+					log.Print("collector incident journal write failed")
+				}
+			}
+		},
+	}
+	return scheduler, alertProcessor, nil
+}
+
+func buildTasks(inventory config.Inventory) ([]engine.Task, error) {
 	registry := &engine.Registry{}
 	if err := registry.Register("self", self.New()); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	httpCollector, err := httpjson.FromInventory(inventory.Collectors)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := registry.Register("http_json", httpCollector); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := registry.Register("http_html", httpCollector); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	gpsdCollector, err := gpsd.FromInventory(inventory.Collectors)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := registry.Register("gpsd", gpsdCollector); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	snmpCollector, err := snmp.FromInventory(inventory.Collectors)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := registry.Register("snmp_v2c", snmpCollector); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	chronyCollector, err := chrony.FromInventory(inventory.Collectors)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := registry.Register("chrony", chronyCollector); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	tasks := make([]engine.Task, 0, len(inventory.Collectors))
 	for _, definition := range inventory.Collectors {
 		collector, ok := registry.Lookup(definition.Module)
 		if !ok {
-			return nil, nil, fmt.Errorf("collector module %q is unavailable", definition.Module)
+			return nil, fmt.Errorf("collector module %q is unavailable", definition.Module)
 		}
-		tasks = append(tasks, engine.Task{ID: definition.ID, Target: definition.Target, Interval: time.Duration(definition.Interval), Timeout: time.Duration(definition.Timeout), Collector: collector})
-	}
-	metricSink := engine.Sink(victoria.Client{BaseURL: vmURL})
-	if len(inventory.AlertRules) > 0 {
-		staleAfter := 5 * time.Minute
-		for _, task := range tasks {
-			if interval := 2 * task.Interval; interval > staleAfter {
-				staleAfter = interval
-			}
+		encoded, err := yaml.Marshal(definition)
+		if err != nil {
+			return nil, errors.New("collector configuration fingerprint unavailable")
 		}
-		metricSink = alerts.Sink{Next: metricSink, Processor: alertProcessor, StaleAfter: staleAfter}
+		fingerprint := sha256.Sum256(append(encoded, []byte("\x00"+os.Getenv(definition.TokenEnv)+"\x00"+os.Getenv(definition.CommunityEnv))...))
+		tasks = append(tasks, engine.Task{ID: definition.ID, Target: definition.Target, Interval: time.Duration(definition.Interval), Timeout: time.Duration(definition.Timeout), Collector: collector, ConfigFingerprint: fmt.Sprintf("%x", fingerprint)})
 	}
-	scheduler := &engine.Scheduler{
-		Tasks: tasks, Sink: metricSink, Workers: 4, Jitter: 2 * time.Second,
-		OnResult: func(task engine.Task, at time.Time, collectionOK bool) {
-			if err := alertProcessor.CollectorResult(task.Target, task.ID, !collectionOK, at); err != nil {
-				log.Print("collector incident journal write failed")
+	return tasks, nil
+}
+
+func reloadPollerConfig(ctx context.Context, path string, scheduler *engine.Scheduler, processor *alerts.Processor) error {
+	inventory, err := loadInventory(path)
+	if err != nil {
+		return errors.New("configuration reload rejected: inventory is invalid or unavailable")
+	}
+	tasks, err := buildTasks(inventory)
+	if err != nil {
+		return errors.New("configuration reload rejected: collector configuration is invalid")
+	}
+	if len(inventory.AlertRules) > 0 && os.Getenv("HOMEMONITOR_DATA_DIR") == "" {
+		return errors.New("configuration reload rejected: HOMEMONITOR_DATA_DIR is required for alert rules")
+	}
+	var commit func() error
+	if processor != nil {
+		commit = func() error { return processor.ReloadRules(inventory.AlertRules) }
+	}
+	if err := scheduler.ReloadWith(ctx, tasks, commit); err != nil {
+		return fmt.Errorf("configuration reload rejected: %w", err)
+	}
+	return nil
+}
+
+func watchConfig(ctx context.Context, path string, interval time.Duration, reload func() error) {
+	if interval <= 0 {
+		return
+	}
+	observed, err := configFileVersion(path)
+	if err != nil {
+		log.Print("configuration watcher cannot stat inventory")
+		return
+	}
+	var failedVersion [32]byte
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			version, err := configFileVersion(path)
+			if err != nil {
+				log.Print("configuration watcher cannot stat inventory")
+				continue
 			}
-		},
+			if version == observed || version == failedVersion {
+				continue
+			}
+			if err := reload(); err != nil {
+				log.Print(err)
+				failedVersion = version
+				continue
+			}
+			observed = version
+			failedVersion = [32]byte{}
+		}
 	}
-	return scheduler, alertProcessor, nil
+}
+
+func configFileVersion(path string) ([32]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return [32]byte{}, err
+	}
+	data, err := io.ReadAll(io.LimitReader(file, (1<<20)+1))
+	if err != nil {
+		return [32]byte{}, err
+	}
+	metadata := []byte(fmt.Sprintf("%d:%d:", info.Size(), info.ModTime().UnixNano()))
+	return sha256.Sum256(append(metadata, data...)), nil
 }
 
 func shutdownService(server *http.Server, cancelScheduler context.CancelFunc, schedulerDone <-chan error, timeout time.Duration) error {

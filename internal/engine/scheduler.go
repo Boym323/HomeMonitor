@@ -104,8 +104,9 @@ type job struct {
 	scheduled  time.Time
 }
 type reloadRequest struct {
-	tasks    []Task
-	response chan error
+	tasks       []Task
+	beforeApply func() error
+	response    chan error
 }
 
 var moduleName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
@@ -146,6 +147,19 @@ func (s *Scheduler) Status() map[string]Status {
 		out[k] = v
 	}
 	return out
+}
+
+// MaxTaskInterval returns the largest active collector interval.
+func (s *Scheduler) MaxTaskInterval() time.Duration {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var interval time.Duration
+	for _, task := range s.Tasks {
+		if task.Interval > interval {
+			interval = task.Interval
+		}
+	}
+	return interval
 }
 
 // DeviceStatus summarizes recent collector outcomes per target. A missing
@@ -209,6 +223,12 @@ func (s *Scheduler) DeviceStatuses(now time.Time) map[string]DeviceStatus {
 // keeps unchanged schedules and waits for an in-flight task with the same ID
 // to finish before starting its replacement.
 func (s *Scheduler) Reload(ctx context.Context, tasks []Task) error {
+	return s.ReloadWith(ctx, tasks, nil)
+}
+
+// ReloadWith runs a commit hook at the scheduler's configuration boundary.
+// If the hook fails, neither the task set nor its schedule is changed.
+func (s *Scheduler) ReloadWith(ctx context.Context, tasks []Task, beforeApply func() error) error {
 	if err := s.validateTasks(tasks); err != nil {
 		return err
 	}
@@ -218,7 +238,7 @@ func (s *Scheduler) Reload(ctx context.Context, tasks []Task) error {
 	if ch == nil || done == nil {
 		return errors.New("scheduler is not running")
 	}
-	req := reloadRequest{tasks: append([]Task(nil), tasks...), response: make(chan error, 1)}
+	req := reloadRequest{tasks: append([]Task(nil), tasks...), beforeApply: beforeApply, response: make(chan error, 1)}
 	select {
 	case ch <- req:
 	case <-ctx.Done():
@@ -351,9 +371,16 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	updateTasks := func() {
 		s.mu.Lock()
 		s.Tasks = make([]Task, 0, len(order))
+		active := make(map[string]bool, len(order))
 		for _, id := range order {
 			if st := states[id]; st != nil && !st.retired {
 				s.Tasks = append(s.Tasks, st.task)
+				active[id] = true
+			}
+		}
+		for id := range s.status {
+			if !active[id] {
+				delete(s.status, id)
 			}
 		}
 		s.mu.Unlock()
@@ -365,8 +392,15 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case req := <-reloadCh:
+			if req.beforeApply != nil {
+				if err := req.beforeApply(); err != nil {
+					req.response <- err
+					continue
+				}
+			}
 			newStates := make(map[string]*taskState, len(req.tasks))
 			newOrder := make([]string, 0, len(req.tasks))
+			newPending := make(map[string]*taskState)
 			now := clock.Now()
 			for _, t := range req.tasks {
 				newOrder = append(newOrder, t.ID)
@@ -382,8 +416,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 						if old.busy {
 							old.retired = true
 							newStates[t.ID] = old
-							states[t.ID] = old
-							pending[t.ID] = ns
+							newPending[t.ID] = ns
 							continue
 						}
 					}
@@ -393,11 +426,12 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			for id, old := range states {
 				if _, ok := newStates[id]; !ok && old.busy {
 					old.retired = true
-					pending[id] = nil
+					newPending[id] = nil
 					newStates[id] = old
 				}
 			}
 			states = newStates
+			pending = newPending
 			order = newOrder
 			updateTasks()
 			req.response <- nil

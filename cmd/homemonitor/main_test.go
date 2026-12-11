@@ -7,8 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Boym323/HomeMonitor/internal/config"
 )
 
 func TestShutdownWaitsForSchedulerAndHTTP(t *testing.T) {
@@ -130,6 +133,91 @@ func TestLoadInventoryAddsSelfAlongsideHTTPJSON(t *testing.T) {
 	}
 	if len(inventory.Collectors) != 2 || inventory.Collectors[1].Module != "self" {
 		t.Fatalf("self collector missing: %+v", inventory)
+	}
+}
+
+func TestBuildTasksFingerprintsEffectiveCollectorConfiguration(t *testing.T) {
+	base := config.Inventory{Collectors: []config.Collector{{ID: "self", Module: "self", Target: "monitor", Interval: config.Duration(30 * time.Second), Timeout: config.Duration(5 * time.Second)}}}
+	first, err := buildTasks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := base
+	changed.Collectors = append([]config.Collector(nil), base.Collectors...)
+	changed.Collectors[0].Interval = config.Duration(45 * time.Second)
+	second, err := buildTasks(changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first[0].ConfigFingerprint == "" || first[0].ConfigFingerprint == second[0].ConfigFingerprint {
+		t.Fatal("collector configuration change did not change its fingerprint")
+	}
+}
+
+func TestWatchConfigRetriesWhenFailedFileChangesAndStopsOnContext(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "inventory.yaml")
+	if err := os.WriteFile(path, []byte("first"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var calls atomic.Int32
+	done := make(chan struct{})
+	failed := make(chan struct{})
+	go func() {
+		watchConfig(ctx, path, 10*time.Millisecond, func() error {
+			if calls.Add(1) == 1 {
+				close(failed)
+				return errors.New("synthetic temporary reload failure")
+			}
+			close(done)
+			return nil
+		})
+	}()
+	if err := os.WriteFile(path, []byte("second version"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-failed:
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not attempt the changed configuration")
+	}
+	if err := os.WriteFile(path, []byte("third version after repair"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not retry the changed configuration")
+	}
+	cancel()
+}
+
+func TestConfigFileVersionDetectsContentChangeWithSameSizeAndMtime(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "inventory.yaml")
+	if err := os.WriteFile(path, []byte("aaaa"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := configFileVersion(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("bbbb"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	after, err := configFileVersion(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before == after {
+		t.Fatal("content-only config change was not detected")
 	}
 }
 

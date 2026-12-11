@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"sync"
 	"sync/atomic"
@@ -51,7 +52,7 @@ func NewWithNotificationSink(rules []Rule, journal Journal, notifier Notificatio
 		}
 		seen[r.ID] = true
 	}
-	p := &Processor{rules: append([]Rule(nil), rules...), journal: journal, notifier: notifier, active: map[string]Incident{}, pending: map[string]int{}, recovering: map[string]int{}, last: map[string]time.Time{}, collectorFailures: map[string]int{}, collectorRecoveries: map[string]int{}}
+	p := &Processor{rules: cloneRules(rules), journal: journal, notifier: notifier, active: map[string]Incident{}, pending: map[string]int{}, recovering: map[string]int{}, last: map[string]time.Time{}, collectorFailures: map[string]int{}, collectorRecoveries: map[string]int{}}
 	if journal != nil {
 		events, err := journal.Read()
 		if err != nil {
@@ -67,6 +68,83 @@ func NewWithNotificationSink(rules []Rule, journal Journal, notifier Notificatio
 		}
 	}
 	return p, nil
+}
+
+// ReloadRules swaps a validated rule set. Rules with open incidents cannot be
+// removed, because their recovery policy must survive process restarts.
+func (p *Processor) ReloadRules(rules []Rule) error {
+	if err := validateRules(rules); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	oldByID := make(map[string]Rule, len(p.rules))
+	newIDs := make(map[string]bool, len(rules))
+	for _, r := range p.rules {
+		oldByID[r.ID] = r
+	}
+	for _, r := range rules {
+		newIDs[r.ID] = true
+	}
+	for _, incident := range p.active {
+		if _, wasConfigured := oldByID[incident.RuleID]; wasConfigured && !newIDs[incident.RuleID] {
+			return errors.New("cannot remove alert rule with an active incident")
+		}
+	}
+	for id := range oldByID {
+		if !newIDs[id] {
+			p.resetRuleCountersLocked(id)
+		}
+	}
+	for _, r := range rules {
+		if old, ok := oldByID[r.ID]; ok && !reflect.DeepEqual(old, r) {
+			p.resetRuleCountersLocked(r.ID)
+		}
+	}
+	p.rules = cloneRules(rules)
+	return nil
+}
+
+func (p *Processor) resetRuleCountersLocked(ruleID string) {
+	suffix := "\x00" + ruleID
+	for key := range p.pending {
+		if len(key) >= len(suffix) && key[len(key)-len(suffix):] == suffix {
+			delete(p.pending, key)
+		}
+	}
+	for key := range p.recovering {
+		if len(key) >= len(suffix) && key[len(key)-len(suffix):] == suffix {
+			delete(p.recovering, key)
+		}
+	}
+}
+
+func validateRules(rules []Rule) error {
+	if len(rules) > 256 {
+		return errors.New("too many alert rules")
+	}
+	seen := make(map[string]bool, len(rules))
+	for _, r := range rules {
+		if err := validateRule(r); err != nil {
+			return err
+		}
+		if seen[r.ID] {
+			return errors.New("duplicate alert rule")
+		}
+		seen[r.ID] = true
+	}
+	return nil
+}
+
+func cloneRules(rules []Rule) []Rule {
+	cloned := append([]Rule(nil), rules...)
+	for i := range cloned {
+		cloned[i].Windows = append([]ServiceWindow(nil), cloned[i].Windows...)
+		for j := range cloned[i].Windows {
+			cloned[i].Windows[j].Weekdays = append([]time.Weekday(nil), cloned[i].Windows[j].Weekdays...)
+		}
+	}
+	return cloned
 }
 
 func (p *Processor) replay(e Event) error {
@@ -158,6 +236,9 @@ func (p *Processor) Evaluate(device string, sample *series.Sample, collectorErr 
 		out.Collector = CollectorFailed
 	}
 	if sample == nil {
+		return out, nil
+	}
+	if len(p.rules) == 0 {
 		return out, nil
 	}
 	if err := validateObservation(device, sample); err != nil {
@@ -303,19 +384,24 @@ type Sink struct {
 	Next interface {
 		Write(context.Context, []series.Sample) error
 	}
-	Processor  *Processor
-	StaleAfter time.Duration
+	Processor      *Processor
+	StaleAfter     time.Duration
+	StaleAfterFunc func() time.Duration
 }
 
 func (s Sink) Write(ctx context.Context, samples []series.Sample) error {
 	if s.Processor != nil {
 		now := time.Now()
+		staleAfter := s.StaleAfter
+		if s.StaleAfterFunc != nil {
+			staleAfter = s.StaleAfterFunc()
+		}
 		for i := range samples {
 			device := samples[i].Labels["device"]
 			if device == "" {
 				continue
 			}
-			_, _ = s.Processor.Evaluate(device, &samples[i], nil, now, s.StaleAfter)
+			_, _ = s.Processor.Evaluate(device, &samples[i], nil, now, staleAfter)
 		}
 	}
 	if s.Next == nil {

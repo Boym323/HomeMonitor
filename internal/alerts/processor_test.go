@@ -52,6 +52,52 @@ func TestThresholdDedupRecoveryAndRestart(t *testing.T) {
 	}
 }
 
+func TestReloadRulesRejectsRemovingRuleWithActiveIncident(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	rule := Rule{ID: "hot", Metric: "temperature_celsius", Unit: "C", Direction: Above, Threshold: 70, Hysteresis: 5, Severity: Warning, Consecutive: 1, RecoveryConsecutive: 1}
+	p, err := New([]Rule{rule}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = p.Evaluate("boiler", sample(now, 80), nil, now, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Active()) != 1 {
+		t.Fatal("expected an active incident before reload")
+	}
+	if err = p.ReloadRules(nil); err == nil {
+		t.Fatal("removed a rule whose incident is still active")
+	}
+	if _, err = p.Evaluate("boiler", sample(now.Add(time.Second), 60), nil, now.Add(time.Second), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Active()) != 0 {
+		t.Fatalf("incident did not recover under its configured rule: %+v", p.Active())
+	}
+	if err = p.ReloadRules(nil); err != nil {
+		t.Fatalf("could not remove rule after recovery: %v", err)
+	}
+}
+
+func TestReloadRulesRejectsInvalidSetWithoutChangingCurrentRules(t *testing.T) {
+	rule := Rule{ID: "hot", Metric: "temperature_celsius", Unit: "C", Direction: Above, Threshold: 70, Severity: Warning, Consecutive: 1, RecoveryConsecutive: 1}
+	p, err := New([]Rule{rule}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalid := rule
+	invalid.ID = "bad id"
+	if err = p.ReloadRules([]Rule{invalid}); err == nil {
+		t.Fatal("accepted invalid rule set")
+	}
+	if _, err = p.Evaluate("boiler", sample(time.Now(), 80), nil, time.Now(), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Active()) != 1 {
+		t.Fatal("invalid reload changed the active rule set")
+	}
+}
+
 type failingJournal struct{}
 
 func (failingJournal) Read() ([]Event, error) { return nil, nil }
