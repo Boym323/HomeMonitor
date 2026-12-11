@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Create or safely restore an offline DEV backup containing data/ and config/."""
+"""Create or safely restore a consistent offline DEV backup."""
 
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path, PurePosixPath
 import sys
 import tarfile
+import tempfile
 
 MAX_ARCHIVE_BYTES = 1 * 1024**3
 MIN_FREE_BYTES = 2 * 1024**3
@@ -23,28 +26,71 @@ def reject_symlinks(root: Path) -> None:
             raise ValueError(f"backup input contains a symlink: {path.name}")
 
 
-def create(data: Path, config: Path, output: Path) -> None:
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def create(data: Path, config: Path, output: Path, victoria_data: Path | None = None) -> None:
     if data.is_symlink() or config.is_symlink():
         raise ValueError("backup input root cannot be a symlink")
-    data, config, output = data.resolve(), config.resolve(), output.resolve()
+    if victoria_data is None:
+        raise ValueError("VictoriaMetrics data directory is required for a complete backup")
+    data, config, victoria_data, output = data.resolve(), config.resolve(), victoria_data.resolve(), output.resolve()
     if output.exists() or output.parent.is_symlink():
         raise ValueError("output must be a new file in a real directory")
-    if output.is_relative_to(data) or output.is_relative_to(config):
+    inputs = (data, config, victoria_data)
+    if len(set(inputs)) != len(inputs):
+        raise ValueError("backup inputs must be distinct directories")
+    if any(output.is_relative_to(root) for root in inputs):
         raise ValueError("backup output cannot be inside its input directories")
-    reject_symlinks(data)
-    reject_symlinks(config)
+    for root in inputs:
+        reject_symlinks(root)
     output.parent.mkdir(parents=True, exist_ok=True)
-    source_bytes = sum(path.stat().st_size for root in (data, config) for path in root.rglob("*") if path.is_file())
+    entries = [path for root in inputs for path in root.rglob("*")]
+    files = [path for path in entries if path.is_file()]
+    if len(files) + len(entries) + len(inputs) + 1 > MAX_MEMBERS:
+        raise ValueError("backup member limit exceeded")
+    source_bytes = sum(path.stat().st_size for path in files)
+    if source_bytes > MAX_ARCHIVE_BYTES:
+        raise ValueError("uncompressed backup size limit exceeded")
     disk = os.statvfs(output.parent)
     if source_bytes + MIN_FREE_BYTES > disk.f_bavail * disk.f_frsize:
         raise ValueError("insufficient free disk for backup while preserving a 2 GiB reserve")
     try:
-        fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd, tmp_name = tempfile.mkstemp(prefix=".homemonitor-backup-", dir=output.parent)
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as raw, tarfile.open(fileobj=raw, mode="w:gz") as archive:
-            archive.add(data, arcname="data", recursive=True)
-            archive.add(config, arcname="config", recursive=True)
+            manifest = []
+            for root_name, root in (("data", data), ("victoriametrics", victoria_data), ("config", config)):
+                archive.add(root, arcname=root_name, recursive=True)
+                for path in root.rglob("*"):
+                    if path.is_file():
+                        digest = sha256_file(path)
+                        manifest.append({"path": f"{root_name}/{path.relative_to(root).as_posix()}", "size": path.stat().st_size, "sha256": digest})
+            payload = json.dumps({"version": 1, "files": manifest}, sort_keys=True).encode()
+            info = tarfile.TarInfo("manifest.json")
+            info.size = len(payload); info.mode = 0o600
+            import io
+            archive.addfile(info, io.BytesIO(payload))
+        with tarfile.open(tmp_name, "r:gz") as check:
+            checked_members = check.getmembers()
+            if len(checked_members) > MAX_MEMBERS:
+                raise ValueError("backup member limit exceeded")
+            if sum(member.size for member in checked_members) > MAX_ARCHIVE_BYTES:
+                raise ValueError("uncompressed backup size limit exceeded")
+        if Path(tmp_name).stat().st_size > MAX_ARCHIVE_BYTES:
+            raise ValueError("compressed backup size limit exceeded")
+        os.link(tmp_name, output)
+        os.unlink(tmp_name)
+        dir_fd = os.open(output.parent, os.O_RDONLY)
+        try: os.fsync(dir_fd)
+        finally: os.close(dir_fd)
     except Exception:
-        output.unlink(missing_ok=True)
+        if "tmp_name" in locals(): Path(tmp_name).unlink(missing_ok=True)
         raise
 
 
@@ -53,9 +99,8 @@ def restore(archive_path: Path, destination: Path) -> None:
         raise ValueError("archive must be a regular file")
     if archive_path.stat().st_size > MAX_ARCHIVE_BYTES:
         raise ValueError("archive size limit exceeded")
-    destination.mkdir(parents=True, exist_ok=True)
-    if destination.is_symlink() or any(destination.iterdir()):
-        raise ValueError("restore destination must be an empty real directory")
+    if destination.is_symlink() or destination.exists():
+        raise ValueError("restore destination must not already exist")
     with tarfile.open(archive_path, "r:gz") as source:
         members = source.getmembers()
         if len(members) > MAX_MEMBERS:
@@ -71,9 +116,9 @@ def restore(archive_path: Path, destination: Path) -> None:
                 raise ValueError("archive path limit exceeded")
             if member.name != path.as_posix():
                 raise ValueError("archive path is not canonical")
-            if path.parts[0] not in ("data", "config"):
+            if path.parts[0] not in ("data", "victoriametrics", "config", "manifest.json"):
                 raise ValueError("archive contains an unexpected root")
-            if len(path.parts) == 1:
+            if len(path.parts) == 1 and path.parts[0] != "manifest.json":
                 roots[path.parts[0]] = member.isdir()
             if member.name in names:
                 raise ValueError("archive contains a duplicate path")
@@ -83,15 +128,37 @@ def restore(archive_path: Path, destination: Path) -> None:
             total += member.size
             if total > MAX_ARCHIVE_BYTES:
                 raise ValueError("uncompressed backup size limit exceeded")
-        if roots != {"data": True, "config": True}:
-            raise ValueError("archive must contain data/ and config/ directories")
-        disk = os.statvfs(destination)
+        if roots != {"data": True, "victoriametrics": True, "config": True}:
+            raise ValueError("archive must contain data/, victoriametrics/, and config/ directories")
+        manifest_member = next((m for m in members if m.name == "manifest.json"), None)
+        if manifest_member is None or not manifest_member.isfile():
+            raise ValueError("backup manifest is missing")
+        manifest = json.load(source.extractfile(manifest_member))
+        if manifest.get("version") != 1 or not isinstance(manifest.get("files"), list):
+            raise ValueError("invalid backup manifest")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        disk = os.statvfs(destination.parent)
         if total + MIN_FREE_BYTES > disk.f_bavail * disk.f_frsize:
             raise ValueError("insufficient free disk for restore while preserving a 2 GiB reserve")
-        source.extractall(destination, members=members, filter="data")
-    for path in destination.rglob("*"):
-        path.chmod(0o700 if path.is_dir() else 0o600)
-    destination.chmod(0o700)
+        staging = Path(tempfile.mkdtemp(prefix=".homemonitor-restore-", dir=destination.parent))
+        source.extractall(staging, members=members, filter="data")
+    try:
+        listed = {item.get("path"): item for item in manifest["files"] if isinstance(item, dict)}
+        actual = {p.relative_to(staging).as_posix(): p for p in staging.rglob("*") if p.is_file() and p.name != "manifest.json"}
+        if set(listed) != set(actual):
+            raise ValueError("backup manifest file set does not match archive")
+        for name, path in actual.items():
+            item = listed[name]
+            if item.get("size") != path.stat().st_size or item.get("sha256") != sha256_file(path):
+                raise ValueError("backup manifest verification failed")
+        for path in staging.rglob("*"):
+            path.chmod(0o700 if path.is_dir() else 0o600)
+        staging.chmod(0o700)
+        os.rename(staging, destination)
+    except Exception:
+        import shutil
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
 
 
 def main() -> None:
@@ -99,6 +166,7 @@ def main() -> None:
     actions = parser.add_subparsers(dest="action", required=True)
     backup = actions.add_parser("create")
     backup.add_argument("--data", type=Path, required=True)
+    backup.add_argument("--victoria-data", type=Path, required=True)
     backup.add_argument("--config", type=Path, required=True)
     backup.add_argument("--output", type=Path, required=True)
     recovery = actions.add_parser("restore")
@@ -106,7 +174,7 @@ def main() -> None:
     recovery.add_argument("--destination", type=Path, required=True)
     args = parser.parse_args()
     if args.action == "create":
-        create(args.data, args.config, args.output)
+        create(args.data, args.config, args.output, args.victoria_data)
     else:
         restore(args.archive, args.destination)
 

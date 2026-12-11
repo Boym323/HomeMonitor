@@ -5,6 +5,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 spec = importlib.util.spec_from_file_location("backup_dev", Path(__file__).with_name("backup-dev.py"))
@@ -13,20 +14,34 @@ spec.loader.exec_module(backup_dev)
 
 
 class BackupTest(unittest.TestCase):
+    def test_create_rejects_archive_restore_would_reject(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data, config, vm = root / "data", root / "config", root / "vm"
+            data.mkdir(); config.mkdir(); vm.mkdir()
+            (data / "large.bin").write_bytes(b"x" * 16384)
+            output = root / "oversized.tar.gz"
+            with mock.patch.object(backup_dev, "MAX_ARCHIVE_BYTES", 4096):
+                with self.assertRaisesRegex(ValueError, "uncompressed"):
+                    backup_dev.create(data, config, output, vm)
+            self.assertFalse(output.exists())
+
     def test_round_trip_and_private_archive(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            data, config = root / "source-data", root / "source-config"
-            data.mkdir(); config.mkdir()
+            data, config, vm = root / "source-data", root / "source-config", root / "source-vm"
+            data.mkdir(); config.mkdir(); vm.mkdir()
             (data / "synthetic.txt").write_text("synthetic\n")
+            (vm / "series.db").write_text("synthetic metrics\n")
             (config / "example.yaml").write_text("key: example\n")
             archive = root / "backup.tar.gz"
-            backup_dev.create(data, config, archive)
+            backup_dev.create(data, config, archive, vm)
             self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
             destination = root / "restore"
             backup_dev.restore(archive, destination)
             self.assertEqual((destination / "data/synthetic.txt").read_text(), "synthetic\n")
             self.assertEqual((destination / "config/example.yaml").read_text(), "key: example\n")
+            self.assertEqual((destination / "victoriametrics/series.db").read_text(), "synthetic metrics\n")
             self.assertEqual((destination / "config/example.yaml").stat().st_mode & 0o777, 0o600)
 
     def test_restore_rejects_path_traversal(self):
@@ -48,11 +63,12 @@ class BackupTest(unittest.TestCase):
             config = root / "config"
             data.mkdir()
             config.mkdir()
+            vm = root / "vm"; vm.mkdir()
             target = root / "outside"
             target.write_text("x")
             os.symlink(target, data / "linked")
             with self.assertRaises(ValueError):
-                backup_dev.create(data,config,root/"backup.tar.gz")
+                backup_dev.create(data,config,root/"backup.tar.gz",vm)
 
 
 if __name__ == "__main__":

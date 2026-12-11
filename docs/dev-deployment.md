@@ -110,12 +110,17 @@ Use Python 3.12 or newer, then run:
 
 ```sh
 python3 scripts/backup-dev.py create --data /var/lib/homemonitor \
+  --victoria-data /var/lib/victoria-metrics \
   --config /etc/homemonitor --output /secure/backup/homemonitor.tar.gz
 ```
 
-The archive contains only `data/` and `config/`, rejects symlinks, is created
-mode 0600, and is limited to 1 GiB uncompressed with a 2 GiB free-space
-reserve. Use an encrypted, access-controlled backup
+The archive contains `data/`, `victoriametrics/`, and `config/`, plus a SHA-256
+manifest for every regular file. It rejects symlinks and special archive
+members, is created mode 0600, and applies the same 1 GiB compressed and
+uncompressed limits and 100,000-member limit during creation and restore.
+Creation publishes the archive only after closing and checking it. Restore
+verifies into a private staging directory and renames it into place only after
+the manifest matches. Both operations preserve at least 2 GiB free space. Use an encrypted, access-controlled backup
 destination according to the host's security policy; this script does not
 encrypt data. Check free disk before creating an archive because temporary
 space is needed.
