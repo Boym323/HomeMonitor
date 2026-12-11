@@ -197,6 +197,39 @@ func TestMetricsFallsBackWhenRawSamplesAreMissingFromExistingRollupWindow(t *tes
 	}
 }
 
+type incompleteCounterWindowQuery struct{ rawFallback bool }
+
+func (q *incompleteCounterWindowQuery) QueryRange(_ context.Context, query string, from, to time.Time, step time.Duration) ([]byte, error) {
+	if strings.HasPrefix(query, "increase_prometheus({__name__=\"network_bytes_total\",") {
+		q.rawFallback = true
+	}
+	value := "7"
+	if strings.HasPrefix(query, "count_over_time({__name__=\"network_bytes_total:5m_increase_prometheus\"") {
+		value = "1"
+	}
+	if strings.Contains(query, " - count_over_time(") {
+		value = "1" // raw counter includes a late sample omitted from increase_prometheus
+	}
+	points := make([][]any, 0)
+	for at := from; !at.After(to); at = at.Add(step) {
+		points = append(points, []any{float64(at.Unix()), value})
+	}
+	body, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{map[string]any{"metric": map[string]string{"device": "router", "homemonitor_kind": "counter"}, "values": points}}}})
+	return body, nil
+}
+
+func TestCounterGraphFallsBackWhenRawSamplesAreMissingFromIncreaseRollup(t *testing.T) {
+	store := &incompleteCounterWindowQuery{}
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	h := Handler{Store: store, Now: func() time.Time { return now }}
+	r := httptest.NewRequest("GET", "/api/v1/metrics?metric=network_bytes_total&device=router&kind=counter&from="+now.Add(-time.Hour).Format(time.RFC3339)+"&to="+now.Format(time.RFC3339)+"&width=20", nil)
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusOK || !store.rawFallback {
+		t.Fatalf("incomplete counter rollup was accepted: status=%d rawFallback=%v body=%s", w.Code, store.rawFallback, w.Body.String())
+	}
+}
+
 type boundedStepQuery struct{ steps []time.Duration }
 
 func (q *boundedStepQuery) QueryRange(_ context.Context, _ string, _, _ time.Time, step time.Duration) ([]byte, error) {
