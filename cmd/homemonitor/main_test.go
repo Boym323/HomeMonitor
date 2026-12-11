@@ -1,12 +1,100 @@
 package main
 
 import (
+	"context"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestShutdownWaitsForSchedulerAndHTTP(t *testing.T) {
+	httpStarted := make(chan struct{})
+	httpRelease := make(chan struct{})
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(httpStarted)
+		<-httpRelease
+		w.WriteHeader(http.StatusNoContent)
+	})}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = server.Serve(listener) }()
+	clientDone := make(chan struct{})
+	go func() {
+		defer close(clientDone)
+		response, requestErr := http.Get("http://" + listener.Addr().String())
+		if requestErr == nil {
+			_ = response.Body.Close()
+		}
+	}()
+	select {
+	case <-httpStarted:
+	case <-time.After(time.Second):
+		t.Fatal("HTTP request did not start")
+	}
+
+	stopCtx, stop := context.WithCancel(context.Background())
+	schedulerDone := make(chan error)
+	shutdownDone := make(chan error, 1)
+	go func() { shutdownDone <- shutdownService(server, stop, schedulerDone, 2*time.Second) }()
+	select {
+	case <-stopCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not cancel the scheduler")
+	}
+	close(schedulerDone)
+	select {
+	case err := <-shutdownDone:
+		t.Fatalf("shutdown returned before the active HTTP request finished: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(httpRelease)
+	select {
+	case err := <-shutdownDone:
+		if err != nil {
+			t.Fatalf("shutdown failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not wait for both scheduler and HTTP server")
+	}
+	select {
+	case <-clientDone:
+	case <-time.After(time.Second):
+		t.Fatal("HTTP client did not finish")
+	}
+}
+
+func TestShutdownDoesNotReturnBeforeSchedulerStops(t *testing.T) {
+	server := &http.Server{}
+	stopCtx, stop := context.WithCancel(context.Background())
+	schedulerDone := make(chan error)
+	shutdownDone := make(chan error, 1)
+	go func() { shutdownDone <- shutdownService(server, stop, schedulerDone, time.Second) }()
+	select {
+	case <-stopCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not cancel the scheduler")
+	}
+	select {
+	case err := <-shutdownDone:
+		t.Fatalf("shutdown returned while the scheduler was still running: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(schedulerDone)
+	select {
+	case err := <-shutdownDone:
+		if err != nil {
+			t.Fatalf("shutdown failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not finish after the scheduler stopped")
+	}
+}
 
 func TestLoadInventoryDefaultsToSelfCollector(t *testing.T) {
 	inventory, err := loadInventory("")

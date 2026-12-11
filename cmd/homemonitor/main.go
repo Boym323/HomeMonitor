@@ -105,8 +105,11 @@ func main() {
 	}
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	defer cancelRun()
+	schedulerDone := make(chan error, 1)
 	go func() {
-		if err := scheduler.Run(runCtx); err != nil {
+		err := scheduler.Run(runCtx)
+		schedulerDone <- err
+		if err != nil {
 			log.Printf("collector scheduler stopped: %v", err)
 		}
 	}()
@@ -151,12 +154,39 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
-	cancelRun()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := server.Shutdown(ctx); err != nil {
+	if err := shutdownService(server, cancelRun, schedulerDone, 10*time.Second); err != nil {
 		log.Printf("graceful shutdown failed: %v", err)
 	}
+}
+
+func shutdownService(server *http.Server, cancelScheduler context.CancelFunc, schedulerDone <-chan error, timeout time.Duration) error {
+	cancelScheduler()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Shutdown(ctx) }()
+	schedulerStopped, serverStopped := false, false
+	var schedulerErr, serverErr error
+	for !schedulerStopped || !serverStopped {
+		select {
+		case err := <-schedulerDone:
+			schedulerStopped = true
+			schedulerErr = err
+		case err := <-serverDone:
+			serverStopped = true
+			serverErr = err
+		case <-ctx.Done():
+			_ = server.Close()
+			return fmt.Errorf("shutdown deadline exceeded: %w", ctx.Err())
+		}
+	}
+	if schedulerErr != nil {
+		return fmt.Errorf("scheduler shutdown: %w", schedulerErr)
+	}
+	if serverErr != nil {
+		return fmt.Errorf("HTTP shutdown: %w", serverErr)
+	}
+	return nil
 }
 
 func loadInventory(path string) (config.Inventory, error) {
