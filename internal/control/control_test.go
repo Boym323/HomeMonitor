@@ -20,7 +20,7 @@ func TestUnixControlRoundTripAndSocketPermissions(t *testing.T) {
 	socket := filepath.Join(dir, "control.sock")
 	wantStatus := api.RuntimeStatus{
 		Collectors: map[string]any{"synthetic": map[string]any{"running": true}},
-		Devices:    map[string]any{"fixture": map[string]string{"state": "available"}},
+		Devices:    map[string]any{"fixture": map[string]any{"state": "available"}},
 		Incidents:  []any{"open"}, IncidentJournalError: true,
 	}
 	server, listener, err := NewServer(socket, func() (api.RuntimeStatus, error) {
