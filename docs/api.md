@@ -50,7 +50,10 @@ returns for axis labeling; older series may not have unit metadata.
 - `GET /api/v1/readyz`: bounded two-second VictoriaMetrics query; returns 503
   when storage is unavailable or query capacity is occupied.
 - `GET /api/v1/status`: in-memory per-collector run state and aggregated device
-  state; it resets on restart. Device state is `unknown` before usable samples,
+  state; it resets on restart. Each collector status includes `queue_lag_ms`
+  for its most recently completed run: elapsed milliseconds from scheduled due
+  time to worker start, including scheduler tick delay and time waiting for a
+  worker. Device state is `unknown` before usable samples,
   `available` with a recent successful sample, `degraded` when that sample is
   still fresh but a collector has failed, and `unavailable` when all collectors
   have failed or the last usable sample is stale. Freshness uses the larger of

@@ -28,6 +28,7 @@ type Task struct {
 type Status struct {
 	LastRun        time.Time `json:"last_run,omitempty"`
 	LastSuccess    time.Time `json:"last_success,omitempty"`
+	QueueLagMS     int64     `json:"queue_lag_ms"`
 	Failures       uint64    `json:"failures"`
 	Running        bool      `json:"running"`
 	CollectorError bool      `json:"collector_error"`
@@ -289,6 +290,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			s.mu.Lock()
 			state := s.status[t.ID]
 			state.LastRun = r.at
+			state.QueueLagMS = max(int64(0), r.at.Sub(r.scheduled).Milliseconds())
 			state.Running = false
 			if r.err != nil {
 				state.Failures++

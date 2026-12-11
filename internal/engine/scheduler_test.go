@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -493,6 +494,73 @@ func TestSchedulerReportsFullQueue(t *testing.T) {
 	cancel()
 	close(release)
 	<-done
+}
+
+func TestSchedulerReportsQueueLag(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	firstStarted := make(chan struct{})
+	queuedStarted := make(chan struct{})
+	release := make(chan struct{})
+	first := collectorFunc(func(ctx context.Context, _ string) ([]series.Sample, error) {
+		select {
+		case <-firstStarted:
+		default:
+			close(firstStarted)
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return []series.Sample{{Metric: "synthetic_value", Unit: "count", Kind: series.Gauge, Time: clock.Now(), Value: 1}}, nil
+	})
+	queued := collectorFunc(func(ctx context.Context, _ string) ([]series.Sample, error) {
+		close(queuedStarted)
+		return []series.Sample{{Metric: "synthetic_value", Unit: "count", Kind: series.Gauge, Time: clock.Now(), Value: 1}}, nil
+	})
+	quick := &testCollector{}
+	tasks := []Task{
+		{ID: "first", Target: "synthetic", Interval: time.Minute, Timeout: 30 * time.Second, Collector: first},
+		{ID: "queued", Target: "synthetic", Interval: time.Minute, Timeout: 30 * time.Second, Collector: queued},
+		{ID: "saturated", Target: "synthetic", Interval: time.Minute, Timeout: 30 * time.Second, Collector: quick},
+	}
+	s := &Scheduler{Tasks: tasks, Sink: &testSink{}, Workers: 1, Clock: clock}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
+	clock.Advance(0)
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first collector did not start")
+	}
+	clock.Advance(100 * time.Millisecond)
+	waitFor(t, func() bool { return s.Status()["saturated"].QueueSaturated > 0 })
+	clock.Advance(5 * time.Second)
+	close(release)
+	select {
+	case <-queuedStarted:
+	case <-time.After(time.Second):
+		t.Fatal("queued collector did not start")
+	}
+	waitFor(t, func() bool {
+		status := s.Status()["queued"]
+		encoded, err := json.Marshal(status)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(encoded, &fields); err != nil {
+			t.Fatal(err)
+		}
+		lag, ok := fields["queue_lag_ms"].(float64)
+		return ok && lag >= 5000 && !status.Running
+	})
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func waitFor(t *testing.T, condition func() bool) {
