@@ -1,11 +1,15 @@
 """Exercise the built HomeMonitor process under a temporary systemd unit."""
 
+import hashlib
+import io
+import json
 import os
 from pathlib import Path
 import pwd
 import shutil
 import socket
 import subprocess
+import tarfile
 import tempfile
 import time
 import unittest
@@ -137,6 +141,77 @@ class SystemdRuntimeTest(unittest.TestCase):
                 if state_dir.exists():
                     shutil.rmtree(state_dir)
                 self.assertFalse(state_dir.exists(), "temporary systemd StateDirectory was not cleaned")
+
+    def test_backup_restore_runs_as_unprivileged_transient_service(self):
+        with tempfile.TemporaryDirectory(prefix="homemonitor-restore-runtime-", dir="/run") as temp:
+            root = Path(temp)
+            root.chmod(0o755)
+            archive = root / "synthetic-backup.tar.gz"
+            files = {
+                "data/state.txt": b"synthetic state\n",
+                "victoriametrics/series.db": b"synthetic VictoriaMetrics data\n",
+                "config/example.yaml": b"key: synthetic\n",
+            }
+            manifest = {
+                "version": 1,
+                "files": [
+                    {"path": name, "size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+                    for name, content in sorted(files.items())
+                ],
+            }
+            with tarfile.open(archive, "w:gz") as output:
+                for name in ("data", "victoriametrics", "config"):
+                    directory = tarfile.TarInfo(name)
+                    directory.type = tarfile.DIRTYPE
+                    directory.mode = 0o755
+                    output.addfile(directory)
+                for name, content in sorted(files.items()):
+                    member = tarfile.TarInfo(name)
+                    member.size = len(content)
+                    member.mode = 0o644
+                    output.addfile(member, io.BytesIO(content))
+                payload = json.dumps(manifest, sort_keys=True).encode()
+                member = tarfile.TarInfo("manifest.json")
+                member.size = len(payload)
+                member.mode = 0o600
+                output.addfile(member, io.BytesIO(payload))
+            archive.chmod(0o644)
+            restore_script = root / "backup-dev.py"
+            shutil.copyfile(REPO / "scripts/backup-dev.py", restore_script)
+            restore_script.chmod(0o644)
+
+            state_name = f"homemonitor-restore-{uuid.uuid4().hex}"
+            state_dir = Path("/var/lib") / state_name
+            destination = state_dir / "restored"
+            self.assertFalse(state_dir.exists(), "randomized transient restore StateDirectory already exists")
+            unit = f"homemonitor-restore-runtime-{uuid.uuid4().hex}.service"
+            command = [
+                "systemd-run", "--quiet", "--wait", "--collect", f"--unit={unit}",
+                "--property=Type=oneshot", "--property=User=nobody", "--property=Group=nogroup",
+                f"--property=StateDirectory={state_name}", "--property=StateDirectoryMode=0700",
+                f"--property=ReadWritePaths={state_dir}", "--property=MemoryMax=128M", "--property=CPUQuota=50%",
+                "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes", "--property=PrivateDevices=yes",
+                "--property=ProtectSystem=strict", "--property=ProtectHome=yes",
+                "--property=ProtectKernelTunables=yes", "--property=ProtectKernelModules=yes",
+                "--property=ProtectControlGroups=yes", "--property=LockPersonality=yes",
+                "--property=RestrictSUIDSGID=yes", "--property=RestrictRealtime=yes",
+                "--property=CapabilityBoundingSet=", "--property=UMask=0077",
+                "/usr/bin/python3", str(restore_script), "restore",
+                "--archive", str(archive), "--destination", str(destination),
+            ]
+            try:
+                self.run_system(*command, timeout=30)
+                self.assertEqual(state_dir.stat().st_uid, pwd.getpwnam("nobody").pw_uid)
+                self.assertEqual(state_dir.stat().st_mode & 0o777, 0o700)
+                for name, content in files.items():
+                    self.assertEqual((destination / name).read_bytes(), content)
+                    self.assertEqual((destination / name).stat().st_mode & 0o777, 0o600)
+                self.assertEqual(list(state_dir.glob(".homemonitor-restore-*")), [])
+            finally:
+                self.run_system("systemctl", "stop", unit, check=False, capture_output=True)
+                if state_dir.exists():
+                    shutil.rmtree(state_dir)
+                self.assertFalse(state_dir.exists(), "temporary restore StateDirectory was not cleaned")
 
 
 if __name__ == "__main__":
