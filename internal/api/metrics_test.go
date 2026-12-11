@@ -276,3 +276,12 @@ func TestIncidentHistoryBound(t *testing.T) {
 		t.Fatalf("expected bounded limit, got %d", w.Code)
 	}
 }
+
+func TestStatusExposesIncidentJournalFailure(t *testing.T) {
+	h := Handler{IncidentJournalError: func() bool { return true }}
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/status", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"incident_journal_error":true`) {
+		t.Fatalf("journal failure missing from status: %d %s", w.Code, w.Body.String())
+	}
+}

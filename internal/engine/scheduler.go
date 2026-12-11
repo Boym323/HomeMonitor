@@ -224,7 +224,20 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			for j := range jobs {
+			for {
+				var j job
+				select {
+				case <-ctx.Done():
+					return
+				case next, ok := <-jobs:
+					if !ok {
+						return
+					}
+					j = next
+				}
+				if ctx.Err() != nil {
+					return
+				}
 				t := s.Tasks[j.index]
 				started := clock.Now()
 				callCtx, cancel := context.WithTimeout(ctx, t.Timeout)
@@ -240,7 +253,11 @@ func (s *Scheduler) Run(ctx context.Context) error {
 					storageError = err != nil
 				}
 				cancel()
-				done <- result{index: j.index, err: err, at: started, sampleCount: len(samples), collectionOK: collectionOK, storageError: storageError}
+				select {
+				case done <- result{index: j.index, err: err, at: started, sampleCount: len(samples), collectionOK: collectionOK, storageError: storageError}:
+				case <-ctx.Done():
+					return
+				}
 			}
 		}()
 	}

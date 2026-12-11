@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Boym323/HomeMonitor/internal/series"
@@ -24,6 +25,7 @@ type Processor struct {
 	last                map[string]time.Time
 	collectorFailures   map[string]int
 	collectorRecoveries map[string]int
+	journalFailed       atomic.Bool
 }
 
 func New(rules []Rule, journal Journal) (*Processor, error) {
@@ -224,10 +226,17 @@ func (p *Processor) Evaluate(device string, sample *series.Sample, collectorErr 
 
 func (p *Processor) append(e Event) error {
 	if p.journal != nil {
-		return p.journal.Append(e)
+		err := p.journal.Append(e)
+		if err != nil {
+			p.journalFailed.Store(true)
+		}
+		return err
 	}
 	return nil
 }
+
+// JournalFailed reports whether an incident event could not be persisted.
+func (p *Processor) JournalFailed() bool { return p.journalFailed.Load() }
 
 func (p *Processor) Active() []Incident {
 	p.mu.Lock()
@@ -288,9 +297,7 @@ func (s Sink) Write(ctx context.Context, samples []series.Sample) error {
 			if device == "" {
 				continue
 			}
-			if _, err := s.Processor.Evaluate(device, &samples[i], nil, now, s.StaleAfter); err != nil {
-				return err
-			}
+			_, _ = s.Processor.Evaluate(device, &samples[i], nil, now, s.StaleAfter)
 		}
 	}
 	if s.Next == nil {

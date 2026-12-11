@@ -20,13 +20,14 @@ type Querier interface {
 	QueryRange(ctx context.Context, query string, start, end time.Time, step time.Duration) ([]byte, error)
 }
 type Handler struct {
-	Store           Querier
-	Now             func() time.Time
-	CollectorStatus func() any
-	DeviceStatus    func() any
-	IncidentStatus  func() any
-	IncidentHistory func(int) (any, error)
-	querySem        chan struct{}
+	Store                Querier
+	Now                  func() time.Time
+	CollectorStatus      func() any
+	DeviceStatus         func() any
+	IncidentStatus       func() any
+	IncidentHistory      func(int) (any, error)
+	IncidentJournalError func() bool
+	querySem             chan struct{}
 }
 
 var metricName = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]{0,127}$`)
@@ -53,7 +54,11 @@ func (h Handler) Routes() http.Handler {
 		if h.IncidentStatus != nil {
 			incidents = h.IncidentStatus()
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"collectors": status, "devices": devices, "incidents": incidents})
+		journalError := false
+		if h.IncidentJournalError != nil {
+			journalError = h.IncidentJournalError()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"collectors": status, "devices": devices, "incidents": incidents, "incident_journal_error": journalError})
 	})
 	mux.HandleFunc("GET /api/v1/incidents", func(w http.ResponseWriter, r *http.Request) {
 		for key, values := range r.URL.Query() {

@@ -129,6 +129,7 @@ func main() {
 	if alertProcessor != nil {
 		apiHandler.IncidentStatus = func() any { return alertProcessor.Active() }
 		apiHandler.IncidentHistory = func(limit int) (any, error) { return alertProcessor.History(limit) }
+		apiHandler.IncidentJournalError = alertProcessor.JournalFailed
 	}
 	mux.Handle("/api/v1/", apiHandler.Routes())
 	mux.Handle("/", http.FileServer(http.Dir(webDir)))

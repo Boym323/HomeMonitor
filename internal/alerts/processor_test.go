@@ -1,6 +1,7 @@
 package alerts
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -46,6 +47,39 @@ func TestThresholdDedupRecoveryAndRestart(t *testing.T) {
 	events, err := j.Read()
 	if err != nil || len(events) != 2 || events[0].Action != "opened" || events[1].Action != "resolved" {
 		t.Fatalf("journal events: %+v %v", events, err)
+	}
+}
+
+type failingJournal struct{}
+
+func (failingJournal) Read() ([]Event, error) { return nil, nil }
+func (failingJournal) Append(Event) error     { return errors.New("synthetic journal failure") }
+
+type recordingMetrics struct{ calls int }
+
+func (r *recordingMetrics) Write(_ context.Context, samples []series.Sample) error {
+	r.calls++
+	return nil
+}
+
+func TestJournalFailureDoesNotDropMetricBatch(t *testing.T) {
+	rule := Rule{ID: "hot", Metric: "temperature_celsius", Unit: "C", Direction: Above, Threshold: 70, Severity: Warning, Consecutive: 1, RecoveryConsecutive: 1}
+	p, err := New([]Rule{rule}, failingJournal{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	storage := &recordingMetrics{}
+	sink := Sink{Next: storage, Processor: p, StaleAfter: time.Minute}
+	sample := *sample(time.Now(), 80)
+	err = sink.Write(context.Background(), []series.Sample{sample})
+	if err != nil {
+		t.Fatalf("incident journal failure escaped metric write: %v", err)
+	}
+	if storage.calls != 1 {
+		t.Fatalf("metric batch was dropped: storage calls=%d", storage.calls)
+	}
+	if !p.JournalFailed() {
+		t.Fatal("journal failure was not exposed")
 	}
 }
 

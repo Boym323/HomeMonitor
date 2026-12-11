@@ -114,6 +114,60 @@ func TestSchedulerWritesAndStopsCleanly(t *testing.T) {
 	}
 }
 
+func TestSchedulerCancellationDoesNotRunQueuedJobsOrBlockWorkers(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	collector := collectorFunc(func(ctx context.Context, _ string) ([]series.Sample, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release // deliberately released only after Run has observed cancellation
+		}
+		return nil, ctx.Err()
+	})
+	clock := &fakeClock{now: time.Now()}
+	s := &Scheduler{Tasks: []Task{
+		{ID: "running", Target: "synthetic", Interval: time.Second, Timeout: time.Second, Collector: collector},
+		{ID: "queued", Target: "synthetic", Interval: time.Second, Timeout: time.Second, Collector: collector},
+	}, Sink: &testSink{}, Workers: 1, Clock: clock}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
+	clock.Advance(0)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first collector did not start")
+	}
+	// Give the scheduler time to enqueue the second task while its only worker is occupied.
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+		t.Fatal("Run returned before the in-flight collector was released")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(150 * time.Millisecond):
+		t.Fatal("Run remained blocked while workers drained after cancellation")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("queued collector ran after cancellation: calls=%d", got)
+	}
+}
+
+type collectorFunc func(context.Context, string) ([]series.Sample, error)
+
+func (f collectorFunc) Collect(ctx context.Context, target string) ([]series.Sample, error) {
+	return f(ctx, target)
+}
+
 func TestSchedulerObserverDistinguishesCollectorFromStorageFailure(t *testing.T) {
 	for _, test := range []struct {
 		name         string
