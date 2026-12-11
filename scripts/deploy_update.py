@@ -160,6 +160,47 @@ def _valid_collector_status(status):
     return True
 
 
+def _valid_metric_queue_status(status):
+    integer_fields = (
+        "pending_batches", "pending_bytes", "capacity_bytes", "dropped_batches", "retries", "oldest_age_ms",
+    )
+    boolean_fields = ("last_delivery_error", "uncertain")
+    required = set(integer_fields) | set(boolean_fields)
+    allowed = required | {"last_success"}
+    if not isinstance(status, dict) or not required.issubset(status) or set(status) - allowed:
+        return False
+    if any(type(status.get(key)) is not int or status[key] < 0 for key in integer_fields):
+        return False
+    if any(type(status.get(key)) is not bool for key in boolean_fields):
+        return False
+    if (
+        status["pending_batches"] > 4096
+        or status["pending_bytes"] > status["capacity_bytes"]
+        or status["capacity_bytes"] == 0
+        or status["capacity_bytes"] > MAX_CHECKPOINT_INT
+        or status["pending_bytes"] > MAX_CHECKPOINT_INT
+        or status["oldest_age_ms"] > MAX_CHECKPOINT_INT
+        or status["dropped_batches"] > MAX_CHECKPOINT_UINT
+        or status["retries"] > MAX_CHECKPOINT_UINT
+    ):
+        return False
+    if status["pending_batches"] == 0 and status["pending_bytes"] != 0:
+        return False
+    if status["pending_bytes"] == 0 and status["pending_batches"] != 0:
+        return False
+    if "last_success" in status:
+        value = status["last_success"]
+        if not isinstance(value, str):
+            return False
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return False
+    return True
+
+
 def _runtime_status(url, collection_not_before=None):
     try:
         with _loopback_urlopen(url, timeout=1) as response:
@@ -175,7 +216,7 @@ def _runtime_status(url, collection_not_before=None):
             and bool(status["collectors"])
             and all(_valid_collector_status(collector) for collector in status["collectors"].values())
             and status.get("incident_journal_error") is False
-            and isinstance(status.get("metric_queue"), dict)
+            and _valid_metric_queue_status(status.get("metric_queue"))
             and status["metric_queue"].get("uncertain") is False
         )
         if not ready:
@@ -184,6 +225,18 @@ def _runtime_status(url, collection_not_before=None):
             return True
         if collection_not_before.tzinfo is None or collection_not_before.utcoffset() is None:
             return False
+        queue = status["metric_queue"]
+        if (
+            queue["pending_batches"] != 0 or queue["pending_bytes"] != 0
+            or queue["dropped_batches"] != 0 or queue["last_delivery_error"]
+        ):
+            return False
+        queue_last_success = queue.get("last_success")
+        if not queue_last_success:
+            return False
+        queue_success_at = datetime.fromisoformat(queue_last_success.replace("Z", "+00:00"))
+        if queue_success_at < collection_not_before or queue_success_at > datetime.now(timezone.utc) + timedelta(seconds=5):
+            return False
         for collector in status["collectors"].values():
             last_run = collector.get("last_run")
             last_success = collector.get("last_success")
@@ -191,9 +244,11 @@ def _runtime_status(url, collection_not_before=None):
                 continue
             if collector["collector_error"] or collector["storage_error"]:
                 continue
+            collector_success_at = datetime.fromisoformat(last_success.replace("Z", "+00:00"))
             if (
                 datetime.fromisoformat(last_run.replace("Z", "+00:00")) >= collection_not_before
-                and datetime.fromisoformat(last_success.replace("Z", "+00:00")) >= collection_not_before
+                and collector_success_at >= collection_not_before
+                and queue_success_at >= collector_success_at
             ):
                 return True
         return False

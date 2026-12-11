@@ -15,6 +15,23 @@ import deploy_update
 from deploy_update import update_release
 
 
+def queue_status(last_success=None, **overrides):
+    status = {
+        "pending_batches": 0,
+        "pending_bytes": 0,
+        "capacity_bytes": 64 << 20,
+        "dropped_batches": 0,
+        "retries": 0,
+        "oldest_age_ms": 0,
+        "last_delivery_error": False,
+        "uncertain": False,
+    }
+    if last_success is not None:
+        status["last_success"] = last_success
+    status.update(overrides)
+    return status
+
+
 class UpdateReleaseTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -225,14 +242,14 @@ class UpdateReleaseTest(unittest.TestCase):
                 "collector_error": False, "storage_error": False,
                 "sample_count": 0, "missed_runs": 0, "queue_saturated": 0,
             }},
-            "metric_queue": {"uncertain": False},
+            "metric_queue": queue_status(),
             "incident_journal_error": False,
         }).encode()
         with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
             self.assertTrue(deploy_update._runtime_status("http://127.0.0.1/api/v1/status"))
         response.read.return_value = json.dumps({
             "collectors": {"synthetic": {}},
-            "metric_queue": {"uncertain": True},
+            "metric_queue": queue_status(uncertain=True),
             "incident_journal_error": False,
         }).encode()
         with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
@@ -246,7 +263,7 @@ class UpdateReleaseTest(unittest.TestCase):
                 response.__enter__.return_value = response
                 response.read.return_value = json.dumps({
                     "collectors": {"synthetic": entry},
-                    "metric_queue": {"uncertain": False},
+                    "metric_queue": queue_status(),
                     "incident_journal_error": False,
                 }).encode()
                 with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
@@ -264,13 +281,39 @@ class UpdateReleaseTest(unittest.TestCase):
                 "collector_error": False, "storage_error": False,
                 "sample_count": 1, "missed_runs": 0, "queue_saturated": 0,
             }},
-            "metric_queue": {"uncertain": False},
+            "metric_queue": queue_status((started + timedelta(seconds=2)).isoformat()),
             "incident_journal_error": False,
         }
         response.read.return_value = json.dumps(status).encode()
         with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
             self.assertTrue(deploy_update._runtime_status("http://127.0.0.1/api/v1/status", started))
             status["collectors"]["synthetic"]["last_success"] = (started - timedelta(seconds=1)).isoformat()
+            response.read.return_value = json.dumps(status).encode()
+            self.assertFalse(deploy_update._runtime_status("http://127.0.0.1/api/v1/status", started))
+
+    def test_runtime_status_requires_post_handoff_queue_delivery_and_empty_backlog(self):
+        started = datetime.now(timezone.utc)
+        response = MagicMock(status=200)
+        response.__enter__.return_value = response
+        status = {
+            "collectors": {"synthetic": {
+                "last_run": (started + timedelta(seconds=2)).isoformat(),
+                "last_success": (started + timedelta(seconds=2)).isoformat(),
+                "queue_lag_ms": 0, "failures": 0, "running": False,
+                "collector_error": False, "storage_error": False,
+                "sample_count": 1, "missed_runs": 0, "queue_saturated": 0,
+            }},
+            "metric_queue": queue_status(
+                (started + timedelta(seconds=1)).isoformat(),
+                pending_batches=1, pending_bytes=128,
+            ),
+            "incident_journal_error": False,
+        }
+        response.read.return_value = json.dumps(status).encode()
+        with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
+            self.assertFalse(deploy_update._runtime_status("http://127.0.0.1/api/v1/status", started))
+
+            status["metric_queue"] = queue_status((started - timedelta(seconds=1)).isoformat())
             response.read.return_value = json.dumps(status).encode()
             self.assertFalse(deploy_update._runtime_status("http://127.0.0.1/api/v1/status", started))
 
