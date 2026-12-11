@@ -4,6 +4,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"regexp"
 	"sync"
@@ -73,17 +74,19 @@ func (t realTicker) C() <-chan time.Time           { return t.ticker.C }
 func (t realTicker) Stop()                         { t.ticker.Stop() }
 
 type Scheduler struct {
-	Tasks    []Task
-	Sink     Sink
-	Workers  int
-	Jitter   time.Duration
-	Clock    Clock
-	OnResult func(Task, time.Time, bool)
-	mu       sync.RWMutex
-	status   map[string]Status
-	runMu    sync.Mutex
-	reload   chan reloadRequest
-	runDone  chan struct{}
+	Tasks      []Task
+	Sink       Sink
+	Workers    int
+	Jitter     time.Duration
+	Clock      Clock
+	OnResult   func(Task, time.Time, bool)
+	StateStore StateStore
+	mu         sync.RWMutex
+	status     map[string]Status
+	runMu      sync.Mutex
+	reload     chan reloadRequest
+	quiesce    chan quiesceRequest
+	runDone    chan struct{}
 }
 
 type result struct {
@@ -107,6 +110,10 @@ type reloadRequest struct {
 	tasks       []Task
 	beforeApply func() error
 	response    chan error
+}
+type quiesceRequest struct {
+	ctx      context.Context
+	response chan error
 }
 
 var moduleName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
@@ -160,6 +167,33 @@ func (s *Scheduler) MaxTaskInterval() time.Duration {
 		}
 	}
 	return interval
+}
+
+// Quiesce stops assigning work, waits for current collectors to finish, and
+// durably checkpoints the next planned runs. It is intended for service handoff.
+func (s *Scheduler) Quiesce(ctx context.Context) error {
+	s.runMu.Lock()
+	ch, done := s.quiesce, s.runDone
+	s.runMu.Unlock()
+	if ch == nil || done == nil {
+		return errors.New("scheduler is not running")
+	}
+	req := quiesceRequest{ctx: ctx, response: make(chan error, 1)}
+	select {
+	case ch <- req:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-done:
+		return errors.New("scheduler is not running")
+	}
+	select {
+	case err := <-req.response:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-done:
+		return errors.New("scheduler stopped")
+	}
 }
 
 // DeviceStatus summarizes recent collector outcomes per target. A missing
@@ -294,10 +328,25 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		s.runMu.Unlock()
 		return errors.New("scheduler already running")
 	}
-	s.reload, s.runDone = make(chan reloadRequest), make(chan struct{})
-	reloadCh, runDone := s.reload, s.runDone
+	s.reload, s.quiesce, s.runDone = make(chan reloadRequest), make(chan quiesceRequest), make(chan struct{})
+	reloadCh, quiesceCh, runDone := s.reload, s.quiesce, s.runDone
 	s.runMu.Unlock()
-	defer func() { s.runMu.Lock(); s.reload = nil; s.runDone = nil; close(runDone); s.runMu.Unlock() }()
+	defer func() {
+		s.runMu.Lock()
+		s.reload = nil
+		s.quiesce = nil
+		s.runDone = nil
+		close(runDone)
+		s.runMu.Unlock()
+	}()
+	var checkpoint Checkpoint
+	if s.StateStore != nil {
+		var err error
+		checkpoint, err = s.StateStore.Load()
+		if err != nil {
+			return fmt.Errorf("scheduler checkpoint unavailable: %w", err)
+		}
+	}
 	s.mu.Lock()
 	if s.status == nil {
 		s.status = make(map[string]Status)
@@ -365,7 +414,15 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	pending := make(map[string]*taskState)
 	now := clock.Now()
 	for _, t := range s.Tasks {
-		states[t.ID] = &taskState{task: t, generation: 1, next: now.Add(durationJitter(s.Jitter)), backoff: t.Interval}
+		st := &taskState{task: t, generation: 1, next: now.Add(durationJitter(s.Jitter)), backoff: t.Interval}
+		if saved, ok := checkpoint.Task(t.ID); ok && saved.ConfigFingerprint == t.ConfigFingerprint {
+			st.next, st.backoff = saved.NextRun, saved.Backoff
+			s.mu.Lock()
+			saved.Status.Running = false
+			s.status[t.ID] = saved.Status
+			s.mu.Unlock()
+		}
+		states[t.ID] = st
 		order = append(order, t.ID)
 	}
 	updateTasks := func() {
@@ -385,6 +442,41 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		}
 		s.mu.Unlock()
 	}
+	paused := false
+	var pendingQuiesce *quiesceRequest
+	tryQuiesce := func() {
+		if pendingQuiesce == nil {
+			return
+		}
+		if err := pendingQuiesce.ctx.Err(); err != nil {
+			pendingQuiesce.response <- err
+			pendingQuiesce = nil
+			paused = false
+			return
+		}
+		for _, st := range states {
+			if st.busy {
+				return
+			}
+		}
+		var err error
+		if s.StateStore != nil {
+			cp := Checkpoint{Version: 1, SavedAt: clock.Now().UTC(), Tasks: make([]TaskCheckpoint, 0, len(order))}
+			for _, id := range order {
+				st := states[id]
+				if st == nil || st.retired {
+					continue
+				}
+				s.mu.RLock()
+				status := s.status[id]
+				s.mu.RUnlock()
+				cp.Tasks = append(cp.Tasks, TaskCheckpoint{ID: id, ConfigFingerprint: st.task.ConfigFingerprint, NextRun: st.next, Backoff: st.backoff, Status: status})
+			}
+			err = s.StateStore.Save(cp)
+		}
+		pendingQuiesce.response <- err
+		pendingQuiesce = nil
+	}
 	ticker := clock.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -392,6 +484,10 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case req := <-reloadCh:
+			if paused {
+				req.response <- errors.New("scheduler is quiesced")
+				continue
+			}
 			if req.beforeApply != nil {
 				if err := req.beforeApply(); err != nil {
 					req.response <- err
@@ -435,6 +531,14 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			order = newOrder
 			updateTasks()
 			req.response <- nil
+		case req := <-quiesceCh:
+			if paused {
+				req.response <- errors.New("scheduler is already quiesced")
+				continue
+			}
+			paused = true
+			pendingQuiesce = &req
+			tryQuiesce()
 		case r := <-done:
 			st := states[r.id]
 			if st == nil || st.generation != r.generation {
@@ -447,6 +551,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 					delete(pending, r.id)
 					updateTasks()
 				}
+				tryQuiesce()
 				continue
 			}
 			st.busy = false
@@ -491,7 +596,12 @@ func (s *Scheduler) Run(ctx context.Context) error {
 				delete(pending, r.id)
 				updateTasks()
 			}
+			tryQuiesce()
 		case <-ticker.C():
+			tryQuiesce()
+			if paused {
+				continue
+			}
 			now = clock.Now()
 			for _, id := range order {
 				st := states[id]

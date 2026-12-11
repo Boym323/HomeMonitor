@@ -136,6 +136,10 @@ func runAll() {
 	if err != nil {
 		log.Fatal("persistent metric queue unavailable")
 	}
+	stateStore, err := engine.NewFileStateStore(filepath.Join(dataDir, "scheduler-state.json"))
+	if err != nil {
+		log.Fatal("scheduler state store unavailable")
+	}
 	metricSink := engine.Sink(metricQueue)
 	var scheduler *engine.Scheduler
 	metricSink = alerts.Sink{Next: metricSink, Processor: alertProcessor, StaleAfterFunc: func() time.Duration {
@@ -145,7 +149,7 @@ func runAll() {
 		return max(5*time.Minute, 2*scheduler.MaxTaskInterval())
 	}}
 	scheduler = &engine.Scheduler{
-		Tasks: tasks, Sink: metricSink, Workers: 4, Jitter: 2 * time.Second,
+		Tasks: tasks, Sink: metricSink, Workers: 4, Jitter: 2 * time.Second, StateStore: stateStore,
 		OnResult: func(task engine.Task, at time.Time, collectionOK bool) {
 			if alertProcessor != nil {
 				if err := alertProcessor.CollectorResult(task.Target, task.ID, !collectionOK, at); err != nil {
@@ -221,6 +225,7 @@ func runAll() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
+	quiesceScheduler(scheduler)
 	if err := shutdownService(server, cancelRun, workersDone, 10*time.Second); err != nil {
 		log.Printf("graceful shutdown failed: %v", err)
 	}
@@ -336,6 +341,7 @@ func runSeparated(mode string) {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
+	quiesceScheduler(scheduler)
 	if err := shutdownProcesses(server, controlServer, cancelRun, workersDone, 10*time.Second); err != nil {
 		log.Printf("graceful shutdown failed: %v", err)
 	}
@@ -375,6 +381,11 @@ func newPoller(vmURL string) (*engine.Scheduler, *alerts.Processor, *metricqueue
 	if err != nil {
 		return nil, nil, nil, errors.New("persistent metric queue unavailable")
 	}
+	stateStore, err := engine.NewFileStateStore(filepath.Join(dataDir, "scheduler-state.json"))
+	if err != nil {
+		_ = metricQueue.Close()
+		return nil, nil, nil, errors.New("scheduler state store unavailable")
+	}
 	var scheduler *engine.Scheduler
 	metricSink := engine.Sink(metricQueue)
 	if alertProcessor != nil {
@@ -386,7 +397,7 @@ func newPoller(vmURL string) (*engine.Scheduler, *alerts.Processor, *metricqueue
 		}}
 	}
 	scheduler = &engine.Scheduler{
-		Tasks: tasks, Sink: metricSink, Workers: 4, Jitter: 2 * time.Second,
+		Tasks: tasks, Sink: metricSink, Workers: 4, Jitter: 2 * time.Second, StateStore: stateStore,
 		OnResult: func(task engine.Task, at time.Time, collectionOK bool) {
 			if alertProcessor != nil {
 				if err := alertProcessor.CollectorResult(task.Target, task.ID, !collectionOK, at); err != nil {
@@ -396,6 +407,17 @@ func newPoller(vmURL string) (*engine.Scheduler, *alerts.Processor, *metricqueue
 		},
 	}
 	return scheduler, alertProcessor, metricQueue, nil
+}
+
+func quiesceScheduler(scheduler *engine.Scheduler) {
+	if scheduler == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := scheduler.Quiesce(ctx); err != nil {
+		log.Printf("scheduler quiesce failed; planned handoff is not checkpointed: %v", err)
+	}
 }
 
 func combineWorkerResults(workers ...<-chan error) <-chan error {

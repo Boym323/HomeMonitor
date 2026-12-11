@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -701,4 +703,131 @@ func TestSchedulerReloadWaitsForChangedCollectorBeforeStartingReplacement(t *tes
 	if got := oldCollector.maxActive.Load(); got > 1 {
 		t.Fatalf("old collector overlapped itself: maximum active=%d", got)
 	}
+}
+
+func TestSchedulerQuiesceWaitsForCollectorsAndWritesCheckpoint(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewFileStateStore(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan int, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseOld := func() { releaseOnce.Do(func() { close(release) }) }
+	collector := &gateCollector{started: started, release: release}
+	task := Task{ID: "handoff", Target: "synthetic", Interval: time.Second, Timeout: time.Second, Collector: collector, ConfigFingerprint: "handoff-v1"}
+	s := &Scheduler{Tasks: []Task{task}, Sink: &testSink{}, Workers: 1, Clock: clock, StateStore: store}
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- s.Run(runCtx) }()
+	defer func() {
+		cancelRun()
+		releaseOld()
+		select {
+		case <-runDone:
+		case <-time.After(time.Second):
+			t.Error("scheduler did not stop")
+		}
+	}()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
+	clock.Advance(0)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("collector did not start")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	quiesced := make(chan error, 1)
+	go func() { quiesced <- s.Quiesce(ctx) }()
+	select {
+	case err := <-quiesced:
+		t.Fatalf("quiesce returned before active collection finished: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	releaseOld()
+	select {
+	case err := <-quiesced:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("quiesce did not finish after collection")
+	}
+	checkpoint, err := store.Load()
+	if err != nil || len(checkpoint.Tasks) != 1 || checkpoint.Tasks[0].ID != "handoff" || checkpoint.Tasks[0].Status.Running {
+		t.Fatalf("invalid handoff checkpoint: %+v %v", checkpoint, err)
+	}
+	clock.Advance(5 * time.Second)
+	time.Sleep(20 * time.Millisecond)
+	if got := collector.calls.Load(); got != 1 {
+		t.Fatalf("quiesced scheduler started new work: calls=%d", got)
+	}
+}
+
+func TestSchedulerRestoresUnchangedNextRunFromCheckpoint(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewFileStateStore(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstCollector := &testCollector{}
+	task := Task{ID: "steady", Target: "synthetic", Interval: time.Second, Timeout: 500 * time.Millisecond, Collector: firstCollector, ConfigFingerprint: "steady-v1"}
+	first := &Scheduler{Tasks: []Task{task}, Sink: &testSink{}, Workers: 1, Clock: clock, StateStore: store}
+	ctx, cancel := context.WithCancel(context.Background())
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- first.Run(ctx) }()
+	firstFinished := false
+	defer func() {
+		if !firstFinished {
+			cancel()
+			select {
+			case <-firstDone:
+			case <-time.After(time.Second):
+				t.Error("first scheduler did not stop")
+			}
+		}
+	}()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
+	clock.Advance(0)
+	waitFor(t, func() bool { return firstCollector.calls.Load() == 1 })
+	if err := first.Quiesce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if err := <-firstDone; err != nil {
+		t.Fatal(err)
+	}
+	firstFinished = true
+	clock.Advance(500 * time.Millisecond)
+	secondCollector := &testCollector{}
+	second := &Scheduler{Tasks: []Task{{ID: task.ID, Target: task.Target, Interval: task.Interval, Timeout: task.Timeout, Collector: secondCollector, ConfigFingerprint: task.ConfigFingerprint}}, Sink: &testSink{}, Workers: 1, Clock: clock, StateStore: store}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- second.Run(ctx2) }()
+	defer func() {
+		cancel2()
+		select {
+		case <-secondDone:
+		case <-time.After(time.Second):
+			t.Error("restarted scheduler did not stop")
+		}
+	}()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 1 })
+	clock.Advance(499 * time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	if got := secondCollector.calls.Load(); got != 0 {
+		t.Fatalf("restored task ran before its saved due time: calls=%d", got)
+	}
+	clock.Advance(time.Nanosecond)
+	waitFor(t, func() bool { return secondCollector.calls.Load() == 1 })
 }

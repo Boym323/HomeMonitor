@@ -1,0 +1,170 @@
+package engine
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const maxCheckpointBytes = 256 << 10
+
+type TaskCheckpoint struct {
+	ID                string        `json:"id"`
+	ConfigFingerprint string        `json:"config_fingerprint"`
+	NextRun           time.Time     `json:"next_run"`
+	Backoff           time.Duration `json:"backoff_ns"`
+	Status            Status        `json:"status"`
+}
+
+type Checkpoint struct {
+	Version int              `json:"version"`
+	SavedAt time.Time        `json:"saved_at"`
+	Tasks   []TaskCheckpoint `json:"tasks"`
+}
+
+func (c Checkpoint) Task(id string) (TaskCheckpoint, bool) {
+	if c.Version != 1 {
+		return TaskCheckpoint{}, false
+	}
+	for _, task := range c.Tasks {
+		if task.ID == id {
+			return task, true
+		}
+	}
+	return TaskCheckpoint{}, false
+}
+
+type StateStore interface {
+	Load() (Checkpoint, error)
+	Save(Checkpoint) error
+}
+
+type FileStateStore struct{ Path string }
+
+func NewFileStateStore(path string) (*FileStateStore, error) {
+	if path == "" || !filepath.IsAbs(path) || strings.ContainsRune(path, '\x00') {
+		return nil, errors.New("scheduler state path must be absolute")
+	}
+	parent := filepath.Dir(path)
+	info, err := os.Lstat(parent)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
+		return nil, errors.New("scheduler state directory must be private")
+	}
+	return &FileStateStore{Path: path}, nil
+}
+
+func (f *FileStateStore) Load() (Checkpoint, error) {
+	info, err := os.Lstat(f.Path)
+	if os.IsNotExist(err) {
+		return Checkpoint{Version: 1}, nil
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 || info.Size() > maxCheckpointBytes {
+		return Checkpoint{}, errors.New("scheduler checkpoint file is unsafe")
+	}
+	file, err := os.Open(f.Path)
+	if err != nil {
+		return Checkpoint{}, errors.New("scheduler checkpoint cannot be opened")
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxCheckpointBytes+1))
+	if err != nil || len(data) > maxCheckpointBytes {
+		return Checkpoint{}, errors.New("scheduler checkpoint cannot be read")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var checkpoint Checkpoint
+	if err := decoder.Decode(&checkpoint); err != nil {
+		return Checkpoint{}, errors.New("scheduler checkpoint is invalid")
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return Checkpoint{}, errors.New("scheduler checkpoint has trailing data")
+	}
+	if err := validateCheckpoint(checkpoint); err != nil {
+		return Checkpoint{}, err
+	}
+	return checkpoint, nil
+}
+
+func (f *FileStateStore) Save(checkpoint Checkpoint) error {
+	if err := validateCheckpoint(checkpoint); err != nil {
+		return err
+	}
+	if info, err := os.Lstat(f.Path); err == nil {
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
+			return errors.New("scheduler checkpoint target is unsafe")
+		}
+	} else if !os.IsNotExist(err) {
+		return errors.New("scheduler checkpoint target cannot be inspected")
+	}
+	data, err := json.Marshal(checkpoint)
+	if err != nil || len(data) > maxCheckpointBytes {
+		return errors.New("scheduler checkpoint exceeds its limit")
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(f.Path), ".scheduler-state-")
+	if err != nil {
+		return errors.New("scheduler checkpoint temporary file unavailable")
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = tmp.Close(); _ = os.Remove(tmpName) }
+	if err := tmp.Chmod(0600); err != nil {
+		cleanup()
+		return errors.New("scheduler checkpoint permissions unavailable")
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return errors.New("scheduler checkpoint cannot be written")
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return errors.New("scheduler checkpoint cannot be synced")
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return errors.New("scheduler checkpoint cannot be closed")
+	}
+	if err := os.Rename(tmpName, f.Path); err != nil {
+		_ = os.Remove(tmpName)
+		return errors.New("scheduler checkpoint cannot be committed")
+	}
+	if err := syncCheckpointDirectory(filepath.Dir(f.Path)); err != nil {
+		return errors.New("scheduler checkpoint directory sync failed")
+	}
+	return nil
+}
+
+func syncCheckpointDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func validateCheckpoint(checkpoint Checkpoint) error {
+	if checkpoint.Version != 1 || checkpoint.SavedAt.IsZero() || len(checkpoint.Tasks) > 512 {
+		return errors.New("scheduler checkpoint version or size is invalid")
+	}
+	seen := make(map[string]bool, len(checkpoint.Tasks))
+	for _, task := range checkpoint.Tasks {
+		delta := task.NextRun.Sub(checkpoint.SavedAt)
+		if !moduleName.MatchString(task.ID) || seen[task.ID] || len(task.ConfigFingerprint) > 128 || task.NextRun.IsZero() || delta < -24*time.Hour || delta > 25*time.Hour || task.Backoff < time.Second || task.Backoff > 24*time.Hour || task.Status.QueueLagMS < 0 || task.Status.SampleCount < 0 {
+			return errors.New("scheduler checkpoint task is invalid")
+		}
+		seen[task.ID] = true
+	}
+	return nil
+}
