@@ -38,10 +38,16 @@ class UpdateReleaseTest(unittest.TestCase):
         binary.chmod(0o755)
         (release / "web").mkdir()
         (release / "web" / "index.html").write_text("synthetic\n")
-        files = [binary, release / "web" / "index.html"]
+        (release / "COMPATIBILITY.json").write_text(json.dumps({
+            "incident_journal": 1, "metric_queue": 1, "scheduler_state": 1,
+        }, sort_keys=True) + "\n")
+        self.write_manifest(release)
+        return release
+
+    def write_manifest(self, release):
+        files = [path for path in release.rglob("*") if path.is_file() and path.name != "SHA256SUMS.json"]
         manifest = {file.relative_to(release).as_posix(): hashlib.sha256(file.read_bytes()).hexdigest() for file in files}
         (release / "SHA256SUMS.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
-        return release
 
     def update(self):
         return update_release(
@@ -145,6 +151,18 @@ class UpdateReleaseTest(unittest.TestCase):
     def test_insecure_data_directory_is_rejected_before_restart(self):
         self.data_dir.chmod(0o755)
         with self.assertRaisesRegex(RuntimeError, "not private"):
+            self.update()
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.candidate_check.assert_not_called()
+        self.runner.assert_not_called()
+
+    def test_incompatible_persistent_schema_is_rejected_before_restart(self):
+        compatibility = self.candidate / "COMPATIBILITY.json"
+        data = json.loads(compatibility.read_text())
+        data["metric_queue"] += 1
+        compatibility.write_text(json.dumps(data, sort_keys=True) + "\n")
+        self.write_manifest(self.candidate)
+        with self.assertRaisesRegex(RuntimeError, "schemas are incompatible"):
             self.update()
         self.assertEqual((self.root / "current").resolve(), self.previous)
         self.candidate_check.assert_not_called()

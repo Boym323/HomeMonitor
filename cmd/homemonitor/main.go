@@ -31,6 +31,10 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "compatibility" {
+		fmt.Println(string(compatibilityMetadata()))
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "validate-config" {
 		if err := validateConfiguration(os.Args[2:]); err != nil {
 			log.Fatal("configuration preflight failed")
@@ -47,6 +51,10 @@ func main() {
 		return
 	}
 	runSeparated(mode)
+}
+
+func compatibilityMetadata() []byte {
+	return []byte(fmt.Sprintf("{\"incident_journal\":%d,\"metric_queue\":%d,\"scheduler_state\":%d}", alerts.JournalSchemaVersion, metricqueue.QueueSchemaVersion, engine.SchedulerStateSchemaVersion))
 }
 
 func validateConfiguration(args []string) error {

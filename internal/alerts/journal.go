@@ -14,6 +14,9 @@ import (
 
 const maxJournalBytes = 16 << 20
 
+// JournalSchemaVersion is bumped when persisted incident-event compatibility breaks.
+const JournalSchemaVersion = 1
+
 // FileJournal stores bounded newline-delimited events with owner-only access.
 type FileJournal struct {
 	mu       sync.Mutex

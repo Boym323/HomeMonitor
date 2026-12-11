@@ -69,6 +69,23 @@ def _valid_release(path):
         return False
 
 
+def _schemas_compatible(previous, candidate):
+    expected = {"incident_journal", "metric_queue", "scheduler_state"}
+    versions = []
+    for release in (previous, candidate):
+        path = release / "COMPATIBILITY.json"
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
+                return False
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return False
+        if not isinstance(data, dict) or set(data) != expected or any(type(value) is not int or value < 1 for value in data.values()):
+            return False
+        versions.append(data)
+    return versions[0] == versions[1]
+
+
 def _health(url):
     try:
         with urlopen(url, timeout=1) as response:
@@ -203,6 +220,8 @@ def update_release(root, candidate, service, health_url, status_url, timeout=30,
     try:
         # Revalidate under the lock in case another update completed meanwhile.
         _, _, current, previous, candidate = _validated_paths(root, candidate)
+        if not _schemas_compatible(previous, candidate):
+            raise RuntimeError("candidate persistent-data schemas are incompatible")
         if not _private_data_directory(data_dir):
             raise RuntimeError("persistent data directory is missing or not private")
         if not candidate_check(candidate / "homemonitor", config_path, data_dir):

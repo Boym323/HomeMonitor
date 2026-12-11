@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -12,7 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Boym323/HomeMonitor/internal/alerts"
 	"github.com/Boym323/HomeMonitor/internal/config"
+	"github.com/Boym323/HomeMonitor/internal/engine"
+	"github.com/Boym323/HomeMonitor/internal/engine/metricqueue"
 )
 
 func TestShutdownWaitsForSchedulerAndHTTP(t *testing.T) {
@@ -99,6 +103,26 @@ func TestValidateConfigurationDoesNotContactSources(t *testing.T) {
 	}
 	if err := validateConfiguration([]string{"--config", path}); err == nil {
 		t.Fatal("invalid inventory passed preflight")
+	}
+}
+
+func TestCompatibilityMetadataListsPersistentFormats(t *testing.T) {
+	var got map[string]int
+	if err := json.Unmarshal(compatibilityMetadata(), &got); err != nil {
+		t.Fatalf("compatibility metadata is invalid JSON: %v", err)
+	}
+	want := map[string]int{
+		"incident_journal": alerts.JournalSchemaVersion,
+		"metric_queue":     metricqueue.QueueSchemaVersion,
+		"scheduler_state":  engine.SchedulerStateSchemaVersion,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("unexpected compatibility fields: %+v", got)
+	}
+	for key, value := range want {
+		if got[key] != value {
+			t.Errorf("compatibility %s = %d, want %d", key, got[key], value)
+		}
 	}
 }
 

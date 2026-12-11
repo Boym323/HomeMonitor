@@ -21,6 +21,8 @@ import (
 const (
 	maxBatchBytes = 1 << 20
 	maxBatches    = 4096
+	// QueueSchemaVersion identifies persisted metric-batch compatibility.
+	QueueSchemaVersion = 1
 )
 
 var (

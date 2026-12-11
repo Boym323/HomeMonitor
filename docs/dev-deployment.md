@@ -11,7 +11,8 @@ data, and incident journal out of this public repository.
 Run `scripts/build-release.sh /path/to/release` with Go, Node.js, npm, and
 network access for the locked npm packages. It runs the web check/build and
 produces a CGO-disabled Go binary, static assets under `web/`, a sanitized
-collector template, example unit/environment templates under `deploy/`, and
+collector template, example unit/environment templates under `deploy/`,
+`COMPATIBILITY.json` with persistent-data schema versions, and
 `SHA256SUMS.json` covering the generated files.
 Production execution needs neither Node.js nor npm. Copy the example units
 and environment files to the locations named in the units only after a local
@@ -81,7 +82,8 @@ sudo python3 scripts/deploy_update.py \
 ```
 
 The helper only accepts an existing direct child of `releases/` containing an
-executable `homemonitor`, a `web/` directory, and a valid `SHA256SUMS.json`
+executable `homemonitor`, a `web/` directory, a valid `COMPATIBILITY.json`,
+and a valid `SHA256SUMS.json`
 whose file set and digests match the complete release, a valid previous `current`
 symlink, a systemd `.service` name, and a loopback HTTP health URL. It changes
 the symlink only after the candidate binary successfully runs
@@ -89,7 +91,10 @@ the symlink only after the candidate binary successfully runs
 remain free on the filesystem. Configuration preflight constructs collectors
 without connecting to their endpoints or printing secret values. A supplied
 persistent data directory must already exist with private permissions; the
-helper does not create it or alter its contents. The symlink
+helper does not create it or alter its contents. Candidate and previous
+releases must declare matching metric-queue, scheduler-checkpoint, and
+incident-journal schema versions; incompatible data changes need a separately
+reviewed migration. The symlink
 is changed atomically and only the named service is restarted. A failed restart
 or unhealthy candidate restores the previous link, restarts that service, and
 checks both process health and a readable poller status with a certain metric

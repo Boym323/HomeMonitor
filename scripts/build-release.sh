@@ -19,6 +19,7 @@ cp "$repo_dir/configs/collectors.example.yaml" "$output_dir/configs/"
 cp "$repo_dir"/deploy/*.example "$output_dir/deploy/"
 (cd "$repo_dir" && CGO_ENABLED=0 "$go_bin" build -trimpath -ldflags='-s -w' -o "$output_dir/homemonitor" ./cmd/homemonitor)
 chmod 0755 "$output_dir/homemonitor"
+"$output_dir/homemonitor" compatibility > "$output_dir/COMPATIBILITY.json"
 python3 - "$output_dir" <<'PY'
 import hashlib
 import json

@@ -14,6 +14,9 @@ import (
 
 const maxCheckpointBytes = 256 << 10
 
+// SchedulerStateSchemaVersion identifies the persisted scheduler checkpoint format.
+const SchedulerStateSchemaVersion = 1
+
 type TaskCheckpoint struct {
 	ID                string        `json:"id"`
 	ConfigFingerprint string        `json:"config_fingerprint"`
@@ -62,7 +65,7 @@ func NewFileStateStore(path string) (*FileStateStore, error) {
 func (f *FileStateStore) Load() (Checkpoint, error) {
 	info, err := os.Lstat(f.Path)
 	if os.IsNotExist(err) {
-		return Checkpoint{Version: 1}, nil
+		return Checkpoint{Version: SchedulerStateSchemaVersion}, nil
 	}
 	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 || info.Size() > maxCheckpointBytes {
 		return Checkpoint{}, errors.New("scheduler checkpoint file is unsafe")
@@ -155,7 +158,7 @@ func syncCheckpointDirectory(path string) error {
 }
 
 func validateCheckpoint(checkpoint Checkpoint) error {
-	if checkpoint.Version != 1 || checkpoint.SavedAt.IsZero() || len(checkpoint.Tasks) > 512 {
+	if checkpoint.Version != SchedulerStateSchemaVersion || checkpoint.SavedAt.IsZero() || len(checkpoint.Tasks) > 512 {
 		return errors.New("scheduler checkpoint version or size is invalid")
 	}
 	seen := make(map[string]bool, len(checkpoint.Tasks))
