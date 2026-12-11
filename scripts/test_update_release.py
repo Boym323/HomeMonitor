@@ -192,6 +192,17 @@ class UpdateReleaseTest(unittest.TestCase):
         with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
             self.assertFalse(deploy_update._runtime_status("http://127.0.0.1/api/v1/status"))
 
+    def test_runtime_status_rejects_malformed_collector_entries(self):
+        response = MagicMock(status=200)
+        response.__enter__.return_value = response
+        response.read.return_value = json.dumps({
+            "collectors": {"synthetic": None},
+            "metric_queue": {"uncertain": False},
+            "incident_journal_error": False,
+        }).encode()
+        with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
+            self.assertFalse(deploy_update._runtime_status("http://127.0.0.1/api/v1/status"))
+
     def test_restart_failure_restores_previous_release(self):
         self.runner.side_effect = [RuntimeError("synthetic restart failure"), SimpleNamespace(returncode=0)]
         self.health.side_effect = lambda _url: (self.root / "current").resolve() == self.previous

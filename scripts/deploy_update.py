@@ -149,6 +149,7 @@ def _runtime_status(url):
             isinstance(status, dict)
             and isinstance(status.get("collectors"), dict)
             and bool(status["collectors"])
+            and all(isinstance(collector, dict) for collector in status["collectors"].values())
             and status.get("incident_journal_error") is False
             and isinstance(status.get("metric_queue"), dict)
             and status["metric_queue"].get("uncertain") is False
