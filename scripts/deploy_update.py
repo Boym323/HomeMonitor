@@ -182,6 +182,7 @@ def _fresh_scheduler_checkpoint(data_dir, not_before):
         checkpoint = json.loads(data)
         if (
             not isinstance(checkpoint, dict)
+            or set(checkpoint) != {"version", "saved_at", "tasks"}
             or type(checkpoint.get("version")) is not int
             or checkpoint.get("version") != SCHEDULER_CHECKPOINT_VERSION
             or not isinstance(checkpoint.get("tasks"), list)
@@ -196,7 +197,7 @@ def _fresh_scheduler_checkpoint(data_dir, not_before):
         saved_at = saved_at.astimezone(timezone.utc)
         seen = set()
         for task in checkpoint["tasks"]:
-            if not isinstance(task, dict):
+            if not isinstance(task, dict) or set(task) != {"id", "config_fingerprint", "next_run", "backoff_ns", "status"}:
                 return False
             task_id = task.get("id")
             fingerprint = task.get("config_fingerprint", "")

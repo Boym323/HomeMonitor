@@ -104,9 +104,12 @@ class UpdateReleaseTest(unittest.TestCase):
         self.assertFalse(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now - timedelta(seconds=1)))
         checkpoint.write_text(json.dumps({"version": 1, "saved_at": now.isoformat(), "tasks": [{}]}))
         self.assertFalse(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now - timedelta(seconds=1)))
+        checkpoint.write_text(json.dumps({"version": 1, "saved_at": now.isoformat(), "tasks": [task], "unexpected": True}))
+        self.assertFalse(deploy_update._fresh_scheduler_checkpoint(str(self.data_dir), now - timedelta(seconds=1)))
         invalid_tasks = [
             [task, task],
             [{**task, "backoff_ns": True}],
+            [{**task, "unexpected": True}],
             [{**task, "status": {"unexpected": 1}}],
             [{**task, "status": {"queue_lag_ms": 1 << 63}}],
             [{**task, "status": {"failures": 1 << 64}}],
