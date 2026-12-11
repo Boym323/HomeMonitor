@@ -63,10 +63,26 @@ def main() -> None:
     gauge = "homemonitor_test_gauge_" + suffix
     counter = "homemonitor_test_counter_total_" + suffix
 
-    for metric, kind, value in [(gauge, "gauge", v) for v in (10, 20, 5, 15)] + [(counter, "counter", v) for v in (100, 110, 5, 8)]:
-        line = f'{metric}{{device="{device}",homemonitor_kind="{kind}"}} {value} {int(time.time() * 1000)}\n'
+    base_timestamp = int(time.time() * 1000) - 5000
+    gauge_replayed_at = base_timestamp
+    counter_replayed_at = base_timestamp + 1100
+    samples = [
+        (gauge, "gauge", 10, gauge_replayed_at),
+        # Simulate a queue retry after an ambiguous acknowledgement: same
+        # series, value, and original timestamp are sent again.
+        (gauge, "gauge", 10, gauge_replayed_at),
+        (gauge, "gauge", 20, base_timestamp + 100),
+        (gauge, "gauge", 5, base_timestamp + 200),
+        (gauge, "gauge", 15, base_timestamp + 300),
+        (counter, "counter", 100, base_timestamp + 1000),
+        (counter, "counter", 110, counter_replayed_at),
+        (counter, "counter", 110, counter_replayed_at),
+        (counter, "counter", 5, base_timestamp + 1200),
+        (counter, "counter", 8, base_timestamp + 1300),
+    ]
+    for metric, kind, value, timestamp in samples:
+        line = f'{metric}{{device="{device}",homemonitor_kind="{kind}"}} {value} {timestamp}\n'
         request(base, "/api/v1/import/prometheus", body=line.encode())
-        time.sleep(0.1)
 
     outputs = {
         "minimum": gauge + f":{args.interval}_min",
@@ -75,7 +91,7 @@ def main() -> None:
         "count": gauge + f":{args.interval}_count_samples",
         "counter_delta": counter + f":{args.interval}_increase_prometheus",
     }
-    expected = {"minimum": 5, "maximum": 20, "sum": 50, "count": 4, "counter_delta": 18}
+    expected = {"minimum": 5, "maximum": 20, "sum": 60, "count": 5, "counter_delta": 18}
     deadline = time.monotonic() + args.wait_seconds
     observed = {}
     while time.monotonic() < deadline:
@@ -91,7 +107,7 @@ def main() -> None:
             errors.append(f"{name}: expected {wanted}, got {values}")
     raw_gauge = exported_values(base, gauge, device)
     raw_counter = exported_values(base, counter, device)
-    if sorted(raw_gauge) != [5.0, 10.0, 15.0, 20.0] or sorted(raw_counter) != [5.0, 8.0, 100.0, 110.0]:
+    if sorted(raw_gauge) != [5.0, 10.0, 10.0, 15.0, 20.0] or sorted(raw_counter) != [5.0, 8.0, 100.0, 110.0, 110.0]:
         errors.append(f"raw samples were not kept: gauge={raw_gauge} counter={raw_counter}")
     if errors:
         raise SystemExit("stream aggregation check failed: " + "; ".join(errors))
