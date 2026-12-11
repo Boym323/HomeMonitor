@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -504,6 +505,36 @@ func TestPollerOwnershipLockIsExclusiveAndReleased(t *testing.T) {
 	}
 	if err := second.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPollerOwnershipLockExcludesAnotherProcess(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := os.Chmod(dataDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := acquirePollerOwnership(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestPollerOwnershipLockSubprocess$")
+	cmd.Env = append(os.Environ(), "HOMEMONITOR_POLLER_LOCK_TEST_DIR="+dataDir)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("subprocess did not observe the existing poller lock: %v\n%s", err, output)
+	}
+}
+
+func TestPollerOwnershipLockSubprocess(t *testing.T) {
+	dataDir := os.Getenv("HOMEMONITOR_POLLER_LOCK_TEST_DIR")
+	if dataDir == "" {
+		t.Skip("subprocess helper")
+	}
+	file, err := acquirePollerOwnership(dataDir)
+	if err == nil {
+		_ = file.Close()
+		t.Fatal("second process acquired the existing poller lock")
 	}
 }
 
