@@ -1,0 +1,75 @@
+"""Tests for the offline, symlink-based update and rollback helper."""
+
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from deploy_update import update_release
+
+
+class UpdateReleaseTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "install"
+        self.releases = self.root / "releases"
+        self.releases.mkdir(parents=True)
+        self.previous = self.make_release("previous")
+        self.candidate = self.make_release("candidate")
+        (self.root / "current").symlink_to("releases/previous")
+        self.runner = Mock(return_value=SimpleNamespace(returncode=0))
+        self.health = Mock(side_effect=lambda _url: (self.root / "current").resolve() == self.candidate)
+
+    def make_release(self, name):
+        release = self.releases / name
+        release.mkdir()
+        binary = release / "homemonitor"
+        binary.write_text("synthetic executable\n")
+        binary.chmod(0o755)
+        (release / "web").mkdir()
+        (release / "web" / "index.html").write_text("synthetic\n")
+        return release
+
+    def update(self):
+        return update_release(
+            self.root, self.candidate, "homemonitor.service",
+            "http://127.0.0.1:8080/healthz", timeout=0.01,
+            runner=self.runner, health_check=self.health,
+        )
+
+    def test_success_switches_current_and_restarts_once(self):
+        self.assertEqual(self.update(), self.candidate)
+        self.assertEqual((self.root / "current").resolve(), self.candidate)
+        self.runner.assert_called_once_with(["systemctl", "restart", "homemonitor.service"], check=False, timeout=30)
+
+    def test_unhealthy_candidate_restores_previous_release(self):
+        self.health.side_effect = lambda _url: (self.root / "current").resolve() == self.previous
+        with self.assertRaisesRegex(RuntimeError, "rolled back"):
+            self.update()
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.assertEqual(self.runner.call_count, 2)
+
+    def test_restart_failure_restores_previous_release(self):
+        self.runner.side_effect = [RuntimeError("synthetic restart failure"), SimpleNamespace(returncode=0)]
+        with self.assertRaisesRegex(RuntimeError, "rolled back"):
+            self.update()
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.assertEqual(self.runner.call_count, 2)
+
+    def test_rejects_candidate_outside_release_store(self):
+        outside = Path(self.temp.name) / "outside"
+        outside.mkdir()
+        with self.assertRaisesRegex(ValueError, "candidate"):
+            update_release(self.root, outside, "homemonitor.service", "http://127.0.0.1/healthz", runner=self.runner, health_check=self.health)
+        self.runner.assert_not_called()
+
+    def test_rejects_remote_health_endpoint(self):
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            update_release(self.root, self.candidate, "homemonitor.service", "https://example.com/healthz", runner=self.runner, health_check=self.health)
+        self.runner.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

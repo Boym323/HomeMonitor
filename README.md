@@ -16,8 +16,9 @@ synthetic identifiers; no live Proxmox, GPSD, Chrony, or MikroTik source is
 configured here. SNMPv2c sends its community in clear text, supplied from an
 external environment variable.
 Stage 06 records incidents in an optional local journal.
-Stage 07 provides static release and backup/restore procedures and generic
-systemd templates; repository scripts do not install or activate services.
+Stage 07 provides static release and backup/restore procedures, a guarded
+symlink-based update helper with health-check rollback, and generic systemd
+templates; the helper only acts when explicitly run by an administrator.
 The service polls its own process by default and can load sanitized YAML
 definitions from an external path. No production deployment or long-term
 retention is claimed.

@@ -81,8 +81,8 @@ class SystemdUnitTemplateTest(unittest.TestCase):
             for name, expected in UNITS.items():
                 content = expected["path"].read_text()
                 content = re.sub(r"EnvironmentFile=/etc/homemonitor/[^\n]+", "EnvironmentFile=/dev/null", content)
-                content = content.replace("WorkingDirectory=/opt/homemonitor", f"WorkingDirectory={temp_root}")
-                content = content.replace("ExecStart=/opt/homemonitor/homemonitor", "ExecStart=/usr/bin/true")
+                content = content.replace("WorkingDirectory=/opt/homemonitor/current", f"WorkingDirectory={temp_root}")
+                content = content.replace("ExecStart=/opt/homemonitor/current/homemonitor", "ExecStart=/usr/bin/true")
                 content = content.replace(
                     "ExecStart=/usr/local/bin/victoria-metrics-prod $VM_ARGS", "ExecStart=/usr/bin/true"
                 )
@@ -121,6 +121,13 @@ class SystemdUnitTemplateTest(unittest.TestCase):
         self.assertIn("After=network.target victoriametrics.service homemonitor-poller.service", api)
         self.assertNotIn("HOMEMONITOR_CONFIG", api)
         self.assertNotIn("HOMEMONITOR_DATA_DIR", api)
+
+    def test_homemonitor_units_use_stable_release_link_and_graceful_stop_budget(self):
+        for unit_name in ("homemonitor.service", "homemonitor-poller.service", "homemonitor-api.service"):
+            content = UNITS[unit_name]["path"].read_text()
+            self.assertIn("WorkingDirectory=/opt/homemonitor/current", content)
+            self.assertIn("ExecStart=/opt/homemonitor/current/homemonitor", content)
+            self.assertIn("TimeoutStopSec=30s", content)
 
 
 if __name__ == "__main__":

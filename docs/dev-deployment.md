@@ -55,9 +55,41 @@ continues to use the combined process mode by default for compatibility.
 The split is an initial process boundary, not yet an update-continuity
 acceptance. Poller handoff, configuration reload, persistent metric queue,
 automated rollback, and runtime/systemd restart behavior still require their
-own tests and DEV acceptance before replacing the running combined unit.
+own runtime DEV acceptance before replacing the running combined unit.
 Templates and sanitized environment examples are included in build artifacts;
 review and install them only in a separately approved DEV change.
+
+## Explicit update with automatic rollback
+
+Build each artifact into a new, immutable directory under
+`/opt/homemonitor/releases/<release-id>` and verify it before activation. Keep
+the previous release directory. The systemd examples use the stable
+`/opt/homemonitor/current` symlink for the binary and web assets. After a
+reviewed initial setup has created `current` pointing at the known-good
+release, an administrator may explicitly activate a candidate with:
+
+```sh
+sudo python3 scripts/deploy_update.py \
+  --root /opt/homemonitor \
+  --candidate /opt/homemonitor/releases/<release-id> \
+  --service homemonitor.service \
+  --health-url http://127.0.0.1:8080/healthz
+```
+
+The helper only accepts an existing direct child of `releases/` containing an
+executable `homemonitor` and a `web/` directory, a valid previous `current`
+symlink, a systemd `.service` name, and a loopback HTTP health URL. It changes
+the symlink atomically and restarts only the named service. A failed restart
+or unhealthy candidate restores the previous link, restarts that service, and
+checks its health; it returns failure even when rollback succeeds. If the
+previous release cannot be restarted and checked, it reports that recovery
+needs attention. A lock prevents overlapping helper invocations.
+
+This operation is not run by the build, CI, or application. It has not been
+validated against the live DEV units; actual restart, timeout, rollback, poller
+handoff, queue replay, and metric continuity remain pending runtime acceptance.
+The helper does not create accounts, install units, copy artifacts, change
+configuration, release software, or touch VictoriaMetrics data.
 
 `deploy/aggregation.yaml.example` configures 5-minute, 1-hour, and 1-day gauge
 levels (`min`, `max`, `sum_samples`, `count_samples`) and reset-aware counter

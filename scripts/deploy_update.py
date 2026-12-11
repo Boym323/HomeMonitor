@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Switch a prepared release and roll back automatically if health fails."""
+
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import tempfile
+import time
+from urllib.parse import urlparse
+from urllib.request import urlopen
+
+
+SERVICE_NAME = re.compile(r"^[A-Za-z0-9_.@-]+\.service$")
+
+
+def _valid_release(path):
+    binary = path / "homemonitor"
+    web = path / "web"
+    return (
+        path.is_dir() and not path.is_symlink()
+        and binary.is_file() and not binary.is_symlink() and os.access(binary, os.X_OK)
+        and web.is_dir() and not web.is_symlink()
+    )
+
+
+def _health(url):
+    try:
+        with urlopen(url, timeout=1) as response:
+            return response.status == 200 and response.read(64).strip() == b"ok"
+    except Exception:
+        return False
+
+
+def _wait_healthy(url, timeout, health_check):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if health_check(url):
+            return True
+        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+    return False
+
+
+def _validated_paths(root, candidate):
+    root = Path(root).absolute()
+    releases = root / "releases"
+    current = root / "current"
+    if not releases.is_dir() or releases.is_symlink():
+        raise ValueError("release store must be a real releases directory")
+    candidate = Path(candidate).absolute()
+    if candidate.parent != releases or not _valid_release(candidate):
+        raise ValueError("candidate must be a real direct child of the release store")
+    if not current.is_symlink():
+        raise ValueError("current must already point to a known release")
+    previous = (root / os.readlink(current)).absolute()
+    if previous.parent != releases or previous == candidate or not _valid_release(previous):
+        raise ValueError("current does not point to a distinct valid previous release")
+    return root, releases, current, previous, candidate
+
+
+def _switch(current, release):
+    fd, temp_name = tempfile.mkstemp(prefix=".current-", dir=current.parent)
+    os.close(fd)
+    os.unlink(temp_name)
+    try:
+        os.symlink(os.path.relpath(release, current.parent), temp_name)
+        os.replace(temp_name, current)
+        dir_fd = os.open(current.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        if os.path.lexists(temp_name):
+            os.unlink(temp_name)
+
+
+def update_release(root, candidate, service, health_url, timeout=30, *, runner=None, health_check=None):
+    """Activate candidate, then restore and restart the previous release on failure."""
+    if not SERVICE_NAME.fullmatch(service):
+        raise ValueError("service must be a systemd .service unit name")
+    if timeout <= 0 or timeout > 300:
+        raise ValueError("health-check timeout must be between 0 and 300 seconds")
+    parsed = urlparse(health_url)
+    if parsed.scheme != "http" or not parsed.hostname:
+        raise ValueError("health endpoint must use HTTP on loopback")
+    try:
+        addresses = {item[4][0] for item in socket.getaddrinfo(parsed.hostname, parsed.port or 80, type=socket.SOCK_STREAM)}
+    except OSError as exc:
+        raise ValueError("health endpoint must use HTTP on loopback") from exc
+    if not addresses or any(not ip.startswith("127.") and ip != "::1" for ip in addresses):
+        raise ValueError("health endpoint must use HTTP on loopback")
+    root, _, current, previous, candidate = _validated_paths(root, candidate)
+    runner = runner or subprocess.run
+    health_check = health_check or _health
+    lock_path = root / ".update.lock"
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        os.close(lock_fd)
+        raise RuntimeError("another HomeMonitor update is in progress") from exc
+    try:
+        # Revalidate under the lock in case another update completed meanwhile.
+        _, _, current, previous, candidate = _validated_paths(root, candidate)
+        try:
+            _switch(current, candidate)
+            result = runner(["systemctl", "restart", service], check=False, timeout=30)
+            if result.returncode != 0:
+                raise RuntimeError("systemd restart returned failure")
+            if _wait_healthy(health_url, timeout, health_check):
+                return candidate
+            raise RuntimeError("candidate health check timed out")
+        except Exception as update_error:
+            try:
+                _switch(current, previous)
+                rollback = runner(["systemctl", "restart", service], check=False, timeout=30)
+                if rollback.returncode != 0 or not _wait_healthy(health_url, timeout, health_check):
+                    raise RuntimeError("previous release did not pass rollback health check")
+            except Exception as rollback_error:
+                raise RuntimeError(f"update failed ({update_error}); rollback requires attention ({rollback_error})") from update_error
+            raise RuntimeError(f"update failed and previous release was restored: {update_error}") from update_error
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", required=True, help="installation root with releases/ and current symlink")
+    parser.add_argument("--candidate", required=True, help="prepared release directory under ROOT/releases")
+    parser.add_argument("--service", required=True, help="systemd service unit to restart")
+    parser.add_argument("--health-url", required=True, help="HTTP loopback /healthz endpoint")
+    parser.add_argument("--timeout", type=float, default=30, help="candidate health-check budget in seconds")
+    args = parser.parse_args()
+    update_release(args.root, args.candidate, args.service, args.health_url, args.timeout)
+    print(f"Activated {Path(args.candidate).name}; {args.service} passed health check")
+
+
+if __name__ == "__main__":
+    main()

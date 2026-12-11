@@ -7,13 +7,13 @@ Wants=victoriametrics.service
 Type=simple
 User=homemonitor
 Group=homemonitor
-WorkingDirectory=/opt/homemonitor
+WorkingDirectory=/opt/homemonitor/current
 EnvironmentFile=/etc/homemonitor/poller.env
 Environment=HOMEMONITOR_PROCESS_MODE=poller
-ExecStart=/opt/homemonitor/homemonitor
+ExecStart=/opt/homemonitor/current/homemonitor
 Restart=on-failure
 RestartSec=5s
-TimeoutStopSec=15s
+TimeoutStopSec=30s
 UMask=0077
 StateDirectory=homemonitor
 StateDirectoryMode=0700
