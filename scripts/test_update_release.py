@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import deploy_update
 from deploy_update import update_release
@@ -61,7 +61,10 @@ class UpdateReleaseTest(unittest.TestCase):
         self.assertEqual(self.update(), self.candidate)
         self.assertEqual((self.root / "current").resolve(), self.candidate)
         self.runner.assert_called_once_with(["systemctl", "restart", "homemonitor.service"], check=False, timeout=30)
-        self.candidate_check.assert_called_once_with(self.candidate / "homemonitor", "synthetic-config.yaml", str(self.data_dir))
+        self.assertEqual(self.candidate_check.call_args_list, [
+            call(self.previous / "homemonitor", "synthetic-config.yaml", str(self.data_dir)),
+            call(self.candidate / "homemonitor", "synthetic-config.yaml", str(self.data_dir)),
+        ])
         self.status_check.assert_called_with("http://127.0.0.1:8080/api/v1/status")
 
     def test_unhealthy_candidate_restores_previous_release(self):
@@ -131,10 +134,18 @@ class UpdateReleaseTest(unittest.TestCase):
         self.runner.assert_not_called()
 
     def test_preflight_failure_leaves_previous_release_running(self):
-        self.candidate_check.return_value = False
+        self.candidate_check.side_effect = [True, False]
         with self.assertRaisesRegex(RuntimeError, "preflight"):
             self.update()
         self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.runner.assert_not_called()
+
+    def test_previous_release_config_incompatibility_prevents_update(self):
+        self.candidate_check.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "previous release"):
+            self.update()
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.candidate_check.assert_called_once_with(self.previous / "homemonitor", "synthetic-config.yaml", str(self.data_dir))
         self.runner.assert_not_called()
 
     def test_insufficient_free_space_leaves_previous_release_running(self):

@@ -224,6 +224,8 @@ def update_release(root, candidate, service, health_url, status_url, timeout=30,
             raise RuntimeError("candidate persistent-data schemas are incompatible")
         if not _private_data_directory(data_dir):
             raise RuntimeError("persistent data directory is missing or not private")
+        if not candidate_check(previous / "homemonitor", config_path, data_dir):
+            raise RuntimeError("previous release cannot read the active collector configuration")
         if not candidate_check(candidate / "homemonitor", config_path, data_dir):
             raise RuntimeError("candidate binary, collector configuration, or data-directory preflight failed")
         if shutil.disk_usage(root).free < minimum_free_bytes:

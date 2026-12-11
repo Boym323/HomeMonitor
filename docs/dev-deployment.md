@@ -89,6 +89,7 @@ symlink, a systemd `.service` name, and a loopback HTTP health URL. It changes
 the symlink only after the candidate binary successfully runs
 `validate-config` against the supplied external inventory and at least 2 GiB
 remain free on the filesystem. Configuration preflight constructs collectors
+for both the previous and candidate binary, preserving rollback compatibility,
 without connecting to their endpoints or printing secret values. A supplied
 persistent data directory must already exist with private permissions; the
 helper does not create it or alter its contents. Candidate and previous
