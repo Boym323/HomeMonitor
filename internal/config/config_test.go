@@ -114,6 +114,21 @@ func TestLoadValidatesReadOnlySNMPv2cMappings(t *testing.T) {
 	}
 }
 
+func TestLoadValidatesLocalChronySocket(t *testing.T) {
+	valid := "collectors:\n  - id: chrony-tracking\n    module: chrony\n    target: chrony-example\n    endpoint: unix:///run/chrony/chronyd.sock\n    interval: 30s\n    timeout: 5s\n"
+	if _, err := Load(strings.NewReader(valid)); err != nil {
+		t.Fatalf("valid local Chrony config rejected: %v", err)
+	}
+	for _, replacement := range []struct{ old, new string }{
+		{"unix:///run/chrony/chronyd.sock", "udp://127.0.0.1:323"},
+		{"unix:///run/chrony/chronyd.sock", "unix:///run/../etc/passwd"},
+	} {
+		if _, err := Load(strings.NewReader(strings.Replace(valid, replacement.old, replacement.new, 1))); err == nil {
+			t.Errorf("accepted non-local or traversing Chrony endpoint %q", replacement.new)
+		}
+	}
+}
+
 func TestLoadRejectsOversizedInput(t *testing.T) {
 	if _, err := Load(strings.NewReader(strings.Repeat("# synthetic comment\n", 60000))); err == nil {
 		t.Fatal("expected oversized inventory rejection")

@@ -13,6 +13,7 @@ import (
 
 	"github.com/Boym323/HomeMonitor/internal/alerts"
 	"github.com/Boym323/HomeMonitor/internal/api"
+	"github.com/Boym323/HomeMonitor/internal/collectors/chrony"
 	"github.com/Boym323/HomeMonitor/internal/collectors/gpsd"
 	"github.com/Boym323/HomeMonitor/internal/collectors/httpjson"
 	"github.com/Boym323/HomeMonitor/internal/collectors/self"
@@ -84,6 +85,13 @@ func main() {
 		log.Fatal(err)
 	}
 	if err := registry.Register("snmp_v2c", snmpCollector); err != nil {
+		log.Fatal(err)
+	}
+	chronyCollector, err := chrony.FromInventory(inventory.Collectors)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := registry.Register("chrony", chronyCollector); err != nil {
 		log.Fatal(err)
 	}
 	tasks := make([]engine.Task, 0, len(inventory.Collectors))

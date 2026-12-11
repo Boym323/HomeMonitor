@@ -10,10 +10,11 @@ rollups; independent retention tiers remain unresolved. Stage 03 adds strict
 YAML inventory validation and a bounded scheduler. Stage 04 has a loopback-only
 range API and uPlot Canvas graphs for gauges, reset-aware counters, and the last
 value of state metrics, with metric units. Stage 05 includes self, bounded
-HTTP/JSON, HTTPS HTML-by-element-ID, GPSD, and read-only bounded SNMPv2c GET
-collectors. Proxmox, HTML, and SNMP examples use synthetic identifiers; no live
-Proxmox, STEZA, GPSD, or MikroTik source is configured here. SNMPv2c sends its
-community in clear text, supplied from an external environment variable.
+HTTP/JSON, HTTPS HTML-by-element-ID, GPSD, local Chrony tracking, and read-only
+bounded SNMPv2c GET collectors. Proxmox, HTML, Chrony, and SNMP examples use
+synthetic identifiers; no live Proxmox, GPSD, Chrony, or MikroTik source is
+configured here. SNMPv2c sends its community in clear text, supplied from an
+external environment variable.
 Stage 06 records incidents in an optional local journal.
 Stage 07 provides static release and backup/restore procedures and generic
 systemd templates; repository scripts do not install or activate services.

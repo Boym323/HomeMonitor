@@ -96,6 +96,7 @@ func (i Inventory) Validate() error {
 	}
 	targets := make(map[string]struct{}, len(i.Collectors))
 	gpsdTargets := make(map[string]struct{}, len(i.Collectors))
+	chronyTargets := make(map[string]struct{}, len(i.Collectors))
 	snmpTargets := make(map[string]struct{}, len(i.Collectors))
 	for _, c := range i.Collectors {
 		if !identifier.MatchString(c.ID) || !identifier.MatchString(c.Module) || !identifier.MatchString(c.Target) {
@@ -124,6 +125,20 @@ func (i Inventory) Validate() error {
 				return fmt.Errorf("invalid GPSD source for collector %q: %w", c.ID, err)
 			}
 			gpsdTargets[c.Target] = struct{}{}
+		case "chrony":
+			if c.TokenEnv != "" || c.CommunityEnv != "" || len(c.Metrics) != 0 {
+				return errors.New("Chrony collector does not accept credentials or metric mappings")
+			}
+			if err := ValidateChronyEndpoint(c.Endpoint); err != nil {
+				return fmt.Errorf("invalid Chrony source for collector %q: %w", c.ID, err)
+			}
+			if time.Duration(c.Timeout) > 15*time.Second {
+				return errors.New("Chrony timeout cannot exceed 15 seconds")
+			}
+			if _, ok := chronyTargets[c.Target]; ok {
+				return fmt.Errorf("duplicate Chrony target %q", c.Target)
+			}
+			chronyTargets[c.Target] = struct{}{}
 		case "snmp_v2c":
 			if err := ValidateSNMPSource(c); err != nil {
 				return fmt.Errorf("invalid SNMP source for collector %q: %w", c.ID, err)
@@ -179,6 +194,22 @@ func ValidateSNMPSource(c Collector) error {
 			return errors.New("duplicate SNMP OID mapping")
 		}
 		seen[m.OID] = struct{}{}
+	}
+	return nil
+}
+
+func ValidateChronyEndpoint(raw string) error {
+	if raw == "" || len(raw) > 512 {
+		return errors.New("Chrony socket path is required and bounded")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "unix" || u.Host != "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || !strings.HasPrefix(u.Path, "/") || strings.Contains(u.Path, "\\") {
+		return errors.New("Chrony endpoint must be an absolute unix:///path socket")
+	}
+	for _, part := range strings.Split(u.Path, "/") {
+		if part == ".." || part == "." {
+			return errors.New("Chrony socket path cannot traverse directories")
+		}
 	}
 	return nil
 }

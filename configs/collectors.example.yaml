@@ -80,6 +80,15 @@ collectors:
     interval: 30s
     timeout: 5s
 
+  # Synthetic local socket path: the service account must already have
+  # connection access; scripts do not install Chrony or change group access.
+  - id: chrony-tracking-example
+    module: chrony
+    target: chrony-example
+    endpoint: unix:///run/chrony/chronyd.sock
+    interval: 30s
+    timeout: 5s
+
 # Optional bounded threshold rules. The incident journal is written under
 # HOMEMONITOR_DATA_DIR and must be kept outside this public repository.
 alert_rules:

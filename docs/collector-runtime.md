@@ -21,7 +21,7 @@ honor context cancellation.
 The Go service loads `HOMEMONITOR_CONFIG` when set. Without it, it starts a
 default self collector. It always adds the self collector if a configured
 inventory does not include one. The `self`, `http_json`, `http_html`, `gpsd`,
-and `snmp_v2c` modules are currently registered. HTTP sources are restricted to static
+`chrony`, and `snmp_v2c` modules are currently registered. HTTP sources are restricted to static
 origins without URL credentials or query values, redirects are rejected, and
 responses are capped at 1 MiB. JSON field paths may traverse object keys and
 bounded numeric array indexes. HTML is HTTPS-only, parses UTF-8 documents with
@@ -57,11 +57,7 @@ emitted fields share the collection timestamp and bounded device labels.
 
 HTML collector fixtures cover multiple IDs, nested text, entities, duplicate
 IDs, missing elements, and nonnumeric values. `configs/collectors.example.yaml`
-includes three synthetic HTML occupancy mappings as a configuration example;
-they do not describe STEZA data. The public [STEZA occupancy page](https://stezazlin.cz/obsazenost)
-currently embeds a third-party reservation system, and its rendered content
-does not expose a stable numeric source for the three planned values. No live
-STEZA endpoint is configured.
+includes three synthetic HTML occupancy mappings as a generic example.
 
 SNMP supports only version 2c read-only `GET`: each poll requests the configured
 set of at most 32 OIDs in one packet, with no walk, write operation, or retry.
@@ -73,10 +69,20 @@ SNMPv2c transmits that community without encryption. Use it only on a trusted,
 isolated management network; no live MikroTik endpoint is configured or tested.
 The repository example uses a reserved synthetic hostname and standard MIB OIDs.
 
+Chrony collection runs a fixed `chronyc -n -c -h <socket> tracking` command
+without a shell and accepts only an absolute local Unix socket path. It reads a
+bounded 14-field CSV response and exports stratum, clock offsets, frequency,
+root delay/dispersion, update interval, and synchronization state; reference
+host identifiers are discarded. The command timeout is capped at 15 seconds
+and output at 4 KiB. The configured service account must already have socket
+access. No Chrony package, group membership, or live daemon configuration is
+installed or changed by this repository. See the [Chrony command reference](https://chrony-project.org/doc/latest/chronyc.html).
+
 Scheduler statuses are in memory and reset on process restart. The generic
 HTTP/JSON module is fixture-tested, including the TLS token path and array
 lookup. HTML has a synthetic HTTPS fixture test. GPSD has a synthetic TCP JSON
-fixture test. A sanitized Proxmox REST configuration example is provided, but
-no live Proxmox integration has been configured or verified. STEZA and Chrony
-remain unimplemented. Push collection, durable queues, and
-external alert delivery are outside this stage.
+fixture test. Chrony uses an executable fixture; SNMP uses a synthetic loopback
+UDP agent. A sanitized Proxmox REST configuration example is provided, but no
+live Proxmox, Chrony, GPSD, or SNMP integration has been configured or
+verified. Push collection, durable queues, and external alert delivery are
+outside this stage.
