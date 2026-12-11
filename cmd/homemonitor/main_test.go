@@ -202,6 +202,32 @@ func TestLoadInventoryRejectsNonPrivateConfigAndSymlink(t *testing.T) {
 	})
 }
 
+func TestInventoryFileCheckRejectsPermissionsChangedAfterPathCheck(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "inventory.yaml")
+	if err := os.WriteFile(path, []byte("synthetic config"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pathInfo, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0640); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	openedInfo, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if samePrivateInventoryFile(pathInfo, openedInfo) {
+		t.Fatal("accepted permissions changed after path validation")
+	}
+}
+
 func TestLoadInventoryAddsSelfAlongsideHTTPJSON(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "collectors.yaml")
 	data := []byte("collectors:\n  - id: public-json\n    module: http_json\n    target: public-source\n    endpoint: https://example.invalid/metrics.json\n    metrics:\n      - name: example_occupancy\n        unit: persons\n        kind: gauge\n        path: data.occupancy\n    interval: 30s\n    timeout: 5s\n")

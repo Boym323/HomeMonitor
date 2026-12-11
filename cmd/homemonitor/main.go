@@ -681,7 +681,7 @@ func loadInventory(path string) (config.Inventory, error) {
 	var inventory config.Inventory
 	if path != "" {
 		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		if err != nil || !privateRegularInventory(info) {
 			return inventory, fmt.Errorf("collector inventory unavailable")
 		}
 		file, err := os.Open(path)
@@ -690,7 +690,7 @@ func loadInventory(path string) (config.Inventory, error) {
 		}
 		defer file.Close()
 		openedInfo, err := file.Stat()
-		if err != nil || !os.SameFile(info, openedInfo) {
+		if err != nil || !samePrivateInventoryFile(info, openedInfo) {
 			return inventory, fmt.Errorf("collector inventory unavailable")
 		}
 		inventory, err = config.Load(file)
@@ -713,4 +713,12 @@ func loadInventory(path string) (config.Inventory, error) {
 		return inventory, fmt.Errorf("collector inventory is invalid")
 	}
 	return inventory, nil
+}
+
+func privateRegularInventory(info os.FileInfo) bool {
+	return info != nil && info.Mode().IsRegular() && info.Mode().Perm()&0077 == 0
+}
+
+func samePrivateInventoryFile(pathInfo, openedInfo os.FileInfo) bool {
+	return privateRegularInventory(pathInfo) && privateRegularInventory(openedInfo) && os.SameFile(pathInfo, openedInfo)
 }
