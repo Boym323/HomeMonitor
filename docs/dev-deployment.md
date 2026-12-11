@@ -97,7 +97,9 @@ It only accepts an existing direct child of `releases/` containing an
 executable `homemonitor`, a `web/` directory, a valid `COMPATIBILITY.json`,
 and a valid `SHA256SUMS.json`
 whose file set and digests match the complete release, a valid previous `current`
-symlink, a systemd `.service` name, and a loopback HTTP health URL. It changes
+symlink, one of the HomeMonitor service units (`homemonitor.service`,
+`homemonitor-poller.service`, or `homemonitor-api.service`), and loopback HTTP
+health/status URLs. VictoriaMetrics must be upgraded separately. It changes
 the symlink only after the candidate binary successfully runs
 `validate-config` against the supplied external inventory and at least 2 GiB
 remain free on the filesystem. Configuration preflight constructs collectors

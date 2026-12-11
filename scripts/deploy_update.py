@@ -19,6 +19,11 @@ from urllib.request import urlopen
 
 
 SERVICE_NAME = re.compile(r"^[A-Za-z0-9_.@-]+\.service$")
+HOME_MONITOR_SERVICES = frozenset({
+    "homemonitor.service",
+    "homemonitor-poller.service",
+    "homemonitor-api.service",
+})
 
 
 def _sha256(path):
@@ -195,8 +200,8 @@ def _switch(current, release):
 
 def update_release(root, candidate, service, health_url, status_url, timeout=30, *, config_path="", data_dir="", minimum_free_bytes=2 << 30, runner=None, health_check=None, status_check=None, candidate_check=None):
     """Activate candidate, then restore and restart the previous release on failure."""
-    if not SERVICE_NAME.fullmatch(service):
-        raise ValueError("service must be a systemd .service unit name")
+    if not SERVICE_NAME.fullmatch(service) or service not in HOME_MONITOR_SERVICES:
+        raise ValueError("service must be a HomeMonitor unit")
     if timeout <= 0 or timeout > 300:
         raise ValueError("health-check timeout must be between 0 and 300 seconds")
     if minimum_free_bytes < 0:
@@ -258,7 +263,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, help="installation root with releases/ and current symlink")
     parser.add_argument("--candidate", required=True, help="prepared release directory under ROOT/releases")
-    parser.add_argument("--service", required=True, help="systemd service unit to restart")
+    parser.add_argument(
+        "--service", required=True, choices=sorted(HOME_MONITOR_SERVICES),
+        help="HomeMonitor service unit to restart; VictoriaMetrics is upgraded separately",
+    )
     parser.add_argument("--health-url", required=True, help="HTTP loopback /healthz endpoint")
     parser.add_argument("--status-url", required=True, help="HTTP loopback /api/v1/status endpoint")
     parser.add_argument("--config", required=True, help="external collector inventory for offline preflight")

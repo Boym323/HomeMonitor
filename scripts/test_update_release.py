@@ -82,6 +82,18 @@ class UpdateReleaseTest(unittest.TestCase):
                 self.runner.assert_not_called()
                 self.candidate_check.assert_not_called()
 
+    def test_rejects_services_outside_home_monitor(self):
+        with self.assertRaisesRegex(ValueError, "service must be a HomeMonitor unit"):
+            update_release(
+                self.root, self.candidate, "victoriametrics.service",
+                "http://127.0.0.1:8080/healthz", "http://127.0.0.1:8080/api/v1/status",
+                config_path="synthetic-config.yaml", data_dir=str(self.data_dir),
+                runner=self.runner, health_check=self.health, status_check=self.status_check,
+                candidate_check=self.candidate_check,
+            )
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.runner.assert_not_called()
+
     def test_unhealthy_candidate_restores_previous_release(self):
         self.health.side_effect = lambda _url: (self.root / "current").resolve() == self.previous
         self.status_check.side_effect = lambda _url: (self.root / "current").resolve() == self.previous
