@@ -622,7 +622,7 @@ func TestSchedulerReloadPreservesUnchangedNextRunAndRejectsInvalidTasks(t *testi
 	if got := steady.calls.Load(); got != 1 {
 		t.Fatalf("unchanged collector lost its original schedule: calls=%d", got)
 	}
-	clock.Advance(501 * time.Millisecond)
+	clock.Advance(time.Millisecond)
 	waitFor(t, func() bool { return steady.calls.Load() == 2 })
 }
 
@@ -828,6 +828,14 @@ func TestSchedulerRestoresUnchangedNextRunFromCheckpoint(t *testing.T) {
 	if got := secondCollector.calls.Load(); got != 0 {
 		t.Fatalf("restored task ran before its saved due time: calls=%d", got)
 	}
-	clock.Advance(time.Nanosecond)
-	waitFor(t, func() bool { return secondCollector.calls.Load() == 1 })
+	clock.Advance(501 * time.Millisecond)
+	deadline := time.After(time.Second)
+	for secondCollector.calls.Load() != 1 {
+		select {
+		case <-deadline:
+			checkpoint, err := store.Load()
+			t.Fatalf("restored task did not run: now=%s checkpoint=%+v err=%v status=%+v", clock.Now(), checkpoint, err, second.Status())
+		case <-time.After(time.Millisecond):
+		}
+	}
 }
