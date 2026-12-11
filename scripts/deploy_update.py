@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import subprocess
 import tempfile
 import time
@@ -47,7 +48,7 @@ def _valid_release(path):
                 return False
             for name in filenames:
                 file_path = parent / name
-                if file_path.is_symlink():
+                if file_path.is_symlink() or not stat.S_ISREG(file_path.stat().st_mode):
                     return False
                 relative = file_path.relative_to(path).as_posix()
                 if relative != "SHA256SUMS.json":

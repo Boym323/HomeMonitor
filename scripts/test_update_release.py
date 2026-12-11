@@ -82,6 +82,14 @@ class UpdateReleaseTest(unittest.TestCase):
             self.update()
         self.runner.assert_not_called()
 
+    def test_rejects_special_file_in_release(self):
+        fifo = self.candidate / "web" / "unexpected-pipe"
+        fifo.parent.mkdir(exist_ok=True)
+        fifo.mkfifo()
+        with self.assertRaisesRegex(ValueError, "candidate"):
+            self.update()
+        self.runner.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
