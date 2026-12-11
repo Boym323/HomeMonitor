@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -311,11 +312,17 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 				return nil, fmt.Errorf("invalid storage response")
 			}
 			for _, row := range matrix.Data.Result {
-				keyBytes, _ := json.Marshal(row.Metric)
+				labels := make(map[string]string, len(row.Metric))
+				for name, value := range row.Metric {
+					if name != "__name__" {
+						labels[name] = value
+					}
+				}
+				keyBytes, _ := json.Marshal(labels)
 				key := string(keyBytes)
 				series := combined[key]
 				if series == nil {
-					series = &graphSeries{Metric: row.Metric}
+					series = &graphSeries{Metric: labels}
 					combined[key] = series
 				}
 				switch res.stat {
@@ -351,6 +358,13 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	for _, item := range combined {
+		item.Avg = alignGraphPoints(item.Avg, queryFrom, queryTo, step)
+		if kind != "state" {
+			item.Min = alignGraphPoints(item.Min, queryFrom, queryTo, step)
+			item.Max = alignGraphPoints(item.Max, queryFrom, queryTo, step)
+		}
+	}
 	keys := make([]string, 0, len(combined))
 	for key := range combined {
 		keys = append(keys, key)
@@ -370,6 +384,33 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
+}
+
+func alignGraphPoints(points [][]json.RawMessage, start, end time.Time, step time.Duration) [][]json.RawMessage {
+	if step <= 0 {
+		return points
+	}
+	byTime := make(map[int64]json.RawMessage, len(points))
+	for _, point := range points {
+		if len(point) < 2 {
+			continue
+		}
+		var timestamp float64
+		if json.Unmarshal(point[0], &timestamp) != nil {
+			continue
+		}
+		byTime[int64(math.Round(timestamp*float64(time.Second)))] = point[1]
+	}
+	out := make([][]json.RawMessage, 0, int(end.Sub(start)/step)+1)
+	for at := start; !at.After(end); at = at.Add(step) {
+		timestamp, _ := json.Marshal(float64(at.UnixNano()) / float64(time.Second))
+		value, ok := byTime[at.UnixNano()]
+		if !ok {
+			value = json.RawMessage("null")
+		}
+		out = append(out, []json.RawMessage{timestamp, value})
+	}
+	return out
 }
 
 type queryMatrix struct {

@@ -2,9 +2,8 @@
   import { onMount } from 'svelte';
   import uPlot from 'uplot';
   import 'uplot/dist/uPlot.min.css';
+  import { prepareChart, type GraphSeries } from './graph-data';
 
-  type Point = [number, string | number | null];
-  type GraphSeries = { metric: Record<string, string>; min?: Point[]; avg?: Point[]; max?: Point[] };
   type QueryResponse = { status: string; data?: { result?: GraphSeries[] }; error?: string };
   type DeviceStatus = { state: 'unknown' | 'available' | 'degraded' | 'unavailable' };
   type StatusResponse = { devices?: Record<string, DeviceStatus> };
@@ -65,38 +64,38 @@
       const response = await fetch(`/api/v1/metrics?${params}`, { signal: controller.signal, headers: { Accept: 'application/json' } });
       if (!response.ok) throw new Error(response.status === 503 ? 'Úložiště metrik není dostupné.' : `Dotaz selhal (HTTP ${response.status}).`);
       const body = await response.json() as QueryResponse;
-      const first = body.data?.result?.find((row) => row.avg?.length);
-      if (!first?.avg?.length) {
+      const rows = body.data?.result ?? [];
+      const prepared = prepareChart(rows);
+      if (!prepared.hasSamples) {
         destroyChart();
         seriesLabel = '';
         error = 'Pro zvolené období nejsou k dispozici žádné vzorky.';
         return;
       }
-      const x = first.avg.map(([timestamp]) => Number(timestamp));
-      const values = (points?: Point[]) => new Map((points ?? []).map(([timestamp, value]) => [Number(timestamp), value === null || value === 'NaN' ? Number.NaN : Number(value)]));
-      const minValues = values(first.min);
-      const avgValues = values(first.avg);
-      const maxValues = values(first.max);
-      const align = (source: Map<number, number>) => x.map((timestamp) => source.get(timestamp) ?? Number.NaN);
-      const unit = first.metric.homemonitor_unit;
-      seriesLabel = Object.entries(first.metric).filter(([key]) => !['__name__', 'device', 'collector', 'homemonitor_kind', 'homemonitor_unit'].includes(key)).map(([key, value]) => `${key}=${value}`).join(', ');
+      const { x, datasets } = prepared;
+      const first = rows.find((row) => row.avg?.some(([, value]) => value !== null && value !== 'NaN'));
+      const unit = first?.metric.homemonitor_unit;
+      seriesLabel = datasets.map((dataset) => dataset.label).join(' · ');
       destroyChart();
       const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
       const axisStroke = dark ? '#b6c4ce' : '#627586';
       const gridStroke = dark ? '#354654' : '#dfe6ec';
-      const chartSeries = kind === 'counter'
-        ? [{}, { label: 'Přírůstek / interval', stroke: '#1677c8', width: 2, points: { show: false } }]
-        : kind === 'state'
-          ? [{}, { label: 'Stav / poslední hodnota', stroke: '#1677c8', width: 2, points: { show: false }, paths: uPlot.paths.stepped?.({ align: 1 }) }]
-          : [
-          {},
-          { label: 'Průměr', stroke: '#1677c8', width: 2, points: { show: false } },
-          { label: 'Minimum', stroke: '#29936a', width: 1, points: { show: false } },
-          { label: 'Maximum', stroke: '#d97706', width: 1, points: { show: false } },
-        ];
-      const chartData: uPlot.AlignedData = kind === 'counter' || kind === 'state'
-        ? [x, align(avgValues)]
-        : [x, align(avgValues), align(minValues), align(maxValues)];
+      const colors = ['#1677c8', '#8b5cf6', '#0f9d83', '#dc5a87', '#b7791f', '#3c7f3f'];
+      const chartSeries = kind === 'gauge'
+        ? [{}, ...datasets.flatMap((dataset, index) => {
+            const color = colors[index % colors.length];
+            return [
+              { label: `${dataset.label} · průměr`, stroke: color, width: 2, points: { show: false } },
+              { label: `${dataset.label} · minimum`, stroke: color, width: 1, dash: [4, 3], points: { show: false } },
+              { label: `${dataset.label} · maximum`, stroke: color, width: 1, dash: [1, 2], points: { show: false } },
+            ];
+          })]
+        : [{}, ...datasets.map((dataset, index) => ({
+            label: `${dataset.label} · ${kind === 'counter' ? 'přírůstek / interval' : 'stav / poslední hodnota'}`,
+            stroke: colors[index % colors.length], width: 2, points: { show: false },
+            ...(kind === 'state' ? { paths: uPlot.paths.stepped?.({ align: 1 }) } : {}),
+          }))];
+      const chartData: uPlot.AlignedData = [x, ...datasets.flatMap((dataset) => kind === 'gauge' ? [dataset.avg, dataset.min, dataset.max] : [dataset.avg])];
       chart = new uPlot({
         width: Math.max(320, chartHost.clientWidth),
         height: 300,

@@ -58,6 +58,58 @@ func TestMetricsDoesNotTrustPartialRollupCoverage(t *testing.T) {
 	t.Fatalf("partially populated rollup hid raw samples; queries=%v", store.queries)
 }
 
+type splitRollupQuery struct{}
+
+func (splitRollupQuery) QueryRange(_ context.Context, q string, from, to time.Time, step time.Duration) ([]byte, error) {
+	name, value := "temperature_celsius:5m_sum_samples", "5"
+	switch {
+	case strings.HasPrefix(q, "min_over_time"):
+		name, value = "temperature_celsius:5m_min", "2"
+	case strings.HasPrefix(q, "max_over_time"):
+		name, value = "temperature_celsius:5m_max", "8"
+	}
+	points := make([][]any, 0)
+	for i, at := 0, from; !at.After(to); i, at = i+1, at.Add(step) {
+		if i == 2 {
+			continue
+		}
+		points = append(points, []any{float64(at.Unix()), value})
+	}
+	body, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{map[string]any{"metric": map[string]string{"__name__": name, "device": "dev-1", "homemonitor_kind": "gauge", "sensor": "indoor"}, "values": points}}}})
+	return body, nil
+}
+
+func TestMetricsUnifiesRollupStatsAndEmitsMissingSlots(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	h := Handler{Store: splitRollupQuery{}, Now: func() time.Time { return now }}
+	r := httptest.NewRequest("GET", "/api/v1/metrics?metric=temperature_celsius&device=dev-1&from="+now.Add(-time.Hour).Format(time.RFC3339)+"&to="+now.Format(time.RFC3339)+"&width=20", nil)
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("request failed: %d %s", w.Code, w.Body.String())
+	}
+	var response graphResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Data.Result) != 1 {
+		t.Fatalf("rollup stats were split into separate series: %+v", response.Data.Result)
+	}
+	got := response.Data.Result[0]
+	if len(got.Min) == 0 || len(got.Avg) == 0 || len(got.Max) == 0 {
+		t.Fatalf("statistics were not attached to the same series: %+v", got)
+	}
+	if len(got.Avg) != len(got.Min) || len(got.Avg) != len(got.Max) {
+		t.Fatalf("series timestamps are not aligned: avg=%d min=%d max=%d", len(got.Avg), len(got.Min), len(got.Max))
+	}
+	if len(got.Avg) < 10 {
+		t.Fatalf("expected regular timestamp grid, got %d slots", len(got.Avg))
+	}
+	if string(got.Avg[2][1]) != "null" {
+		t.Fatalf("missing observation should remain a gap, got %s", got.Avg[2][1])
+	}
+}
+
 func TestRollupQueryWindowsUseUTCAlignedBucketMultiples(t *testing.T) {
 	step := 7 * time.Minute
 	from := time.Date(2026, 1, 1, 12, 2, 0, 0, time.FixedZone("offset", 2*60*60))
