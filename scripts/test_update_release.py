@@ -212,7 +212,27 @@ class UpdateReleaseTest(unittest.TestCase):
             make_opener.return_value.open.return_value = response
             self.assertTrue(deploy_update._health("http://127.0.0.1/healthz"))
         make_proxy.assert_called_once_with({})
-        make_opener.assert_called_once_with(proxy_handler)
+        make_opener.assert_called_once()
+        self.assertEqual(make_opener.call_args.args[0], proxy_handler)
+        self.assertIsInstance(make_opener.call_args.args[1], deploy_update._NoRedirectHandler)
+
+    def test_readiness_probe_rejects_redirects(self):
+        response = MagicMock()
+        proxy_handler = Mock()
+        opener = Mock()
+        opener.open.return_value = response
+        with (
+            patch.object(deploy_update, "ProxyHandler", return_value=proxy_handler),
+            patch.object(deploy_update, "build_opener", return_value=opener) as make_opener,
+        ):
+            deploy_update._loopback_urlopen("http://127.0.0.1/healthz", timeout=1)
+        redirect_handlers = [
+            handler for handler in make_opener.call_args.args
+            if isinstance(handler, deploy_update.HTTPRedirectHandler)
+        ]
+        self.assertEqual(len(redirect_handlers), 1)
+        request = Mock()
+        self.assertIsNone(redirect_handlers[0].redirect_request(request, response, 302, "Found", {}, "https://example.com/"))
 
     def test_rejects_release_with_changed_file_after_manifest_creation(self):
         (self.candidate / "web" / "index.html").write_text("changed\n")

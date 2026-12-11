@@ -16,7 +16,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
-from urllib.request import ProxyHandler, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 
 SERVICE_NAME = re.compile(r"^[A-Za-z0-9_.@-]+\.service$")
@@ -27,6 +27,11 @@ HOME_MONITOR_SERVICES = frozenset({
 })
 MAX_SCHEDULER_CHECKPOINT_BYTES = 256 << 10
 SYSTEMCTL_PATH = "/usr/bin/systemctl"
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, new_url):
+        return None
 
 
 def _secure_directory(path):
@@ -149,8 +154,8 @@ def _runtime_status(url):
 
 
 def _loopback_urlopen(url, timeout):
-    # Do not let HTTP_PROXY/HTTPS_PROXY send local readiness data elsewhere.
-    return build_opener(ProxyHandler({})).open(url, timeout=timeout)
+    # Keep readiness requests on loopback; ignore proxy settings and redirects.
+    return build_opener(ProxyHandler({}), _NoRedirectHandler()).open(url, timeout=timeout)
 
 
 def _fresh_scheduler_checkpoint(data_dir, not_before):
