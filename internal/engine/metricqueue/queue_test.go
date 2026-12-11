@@ -339,3 +339,34 @@ func TestQueueHasSingleProcessOwnership(t *testing.T) {
 		t.Fatal("allowed a second process to own the queue")
 	}
 }
+
+func TestQueueDirectoryCreationSyncsEveryNewDirectoryEntry(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "data", "metrics", "queue")
+	var synced []string
+	if err := ensureQueueDirectory(dir, func(path string) error {
+		synced = append(synced, path)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for current := dir; ; current = filepath.Dir(current) {
+		parent := filepath.Dir(current)
+		want = append(want, parent)
+		if parent == current {
+			break
+		}
+	}
+	if len(synced) != len(want) {
+		t.Fatalf("synced parent directories %v, want %v", synced, want)
+	}
+	for i := range want {
+		if synced[i] != want[i] {
+			t.Fatalf("synced parent directories %v, want %v", synced, want)
+		}
+	}
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		t.Fatalf("queue directory was not created: info=%v err=%v", info, err)
+	}
+}

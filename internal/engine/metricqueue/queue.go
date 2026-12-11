@@ -85,14 +85,7 @@ func Open(dir string, maxBytes int64, downstream Writer) (*Queue, error) {
 	if dir == "" || !filepath.IsAbs(dir) || strings.ContainsRune(dir, '\x00') || maxBytes < 1 || maxBytes > 1<<30 || downstream == nil {
 		return nil, errors.New("invalid metric queue settings")
 	}
-	if _, err := os.Lstat(dir); os.IsNotExist(err) {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			return nil, errors.New("metric queue directory unavailable")
-		}
-		if err := syncDirectory(filepath.Dir(dir)); err != nil {
-			return nil, errors.New("metric queue directory entry could not be synced")
-		}
-	} else if err != nil {
+	if err := ensureQueueDirectory(dir, syncDirectory); err != nil {
 		return nil, errors.New("metric queue directory unavailable")
 	}
 	info, err := os.Lstat(dir)
@@ -119,6 +112,25 @@ func Open(dir string, maxBytes int64, downstream Writer) (*Queue, error) {
 		return nil, err
 	}
 	return q, nil
+}
+
+func ensureQueueDirectory(dir string, syncDir func(string) error) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	// Sync every directory entry along the path. MkdirAll may have created
+	// several ancestors, and syncing only the leaf's parent would not make
+	// those ancestor entries durable. Repeating this on Open also retries a
+	// previously failed directory sync before the queue accepts new samples.
+	for current := dir; ; current = filepath.Dir(current) {
+		parent := filepath.Dir(current)
+		if err := syncDir(parent); err != nil {
+			return err
+		}
+		if parent == current {
+			return nil
+		}
+	}
 }
 
 func (q *Queue) load() error {
