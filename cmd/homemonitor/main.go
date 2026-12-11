@@ -551,11 +551,13 @@ func watchConfigLoop(ctx context.Context, path string, interval time.Duration, o
 				log.Print("configuration watcher cannot stat inventory")
 				continue
 			}
-			if version == observed || version == failedVersion {
+			if version == observed {
 				continue
 			}
 			if err := reload(); err != nil {
-				log.Print(err)
+				if version != failedVersion {
+					log.Print(err)
+				}
 				failedVersion = version
 				continue
 			}

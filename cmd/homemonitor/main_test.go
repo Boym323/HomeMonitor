@@ -369,6 +369,48 @@ func TestWatchConfigRetriesWhenFailedFileChangesAndStopsOnContext(t *testing.T) 
 	cancel()
 }
 
+func TestWatchConfigRetriesTransientFailureWithoutAnotherFileChange(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "inventory.yaml")
+	if err := os.WriteFile(path, []byte("initial"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var calls atomic.Int32
+	failed := make(chan struct{})
+	completed := make(chan struct{})
+	ready := make(chan struct{})
+	go watchConfigWithReady(ctx, path, 10*time.Millisecond, func() error {
+		if calls.Add(1) == 1 {
+			close(failed)
+			return errors.New("synthetic temporary reload failure")
+		}
+		close(completed)
+		return nil
+	}, ready)
+	select {
+	case <-ready:
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not start")
+	}
+	if err := os.WriteFile(path, []byte("new valid config"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-failed:
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not attempt the changed configuration")
+	}
+	select {
+	case <-completed:
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not retry the same configuration after a transient failure")
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("reload attempts=%d, want exactly 2 before success", got)
+	}
+}
+
 func TestConfigFileVersionDetectsContentChangeWithSameSizeAndMtime(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "inventory.yaml")
 	if err := os.WriteFile(path, []byte("aaaa"), 0600); err != nil {
