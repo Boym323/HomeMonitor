@@ -222,6 +222,50 @@ func TestQueueUncertainAcknowledgementIsVisibleAndStopsDelivery(t *testing.T) {
 	}
 }
 
+func TestQueueUncertainEnqueueRemainsVisibleAndReplaysAfterRestart(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "metrics")
+	q, err := Open(dir, 1<<20, &recordingWriter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.syncDir = func(string) error { return errors.New("synthetic directory sync failure") }
+	if err := q.Write(context.Background(), fixtureBatch()); err == nil {
+		t.Fatal("enqueue reported success without a durable directory entry")
+	}
+	if got := q.Status(); !got.Uncertain || got.PendingBatches != 1 {
+		t.Fatalf("uncertain enqueue was not visible: %+v", got)
+	}
+	if err := q.Run(context.Background()); !errors.Is(err, ErrUncertain) {
+		t.Fatalf("uncertain queue continued delivery: %v", err)
+	}
+	if err := q.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	writer := &recordingWriter{}
+	reopened, err := Open(dir, 1<<20, writer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if got := reopened.Status(); got.Uncertain || got.PendingBatches != 1 {
+		t.Fatalf("restart did not recover the durable queued batch: %+v", got)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- reopened.Run(ctx) }()
+	waitFor(t, func() bool { return reopened.Status().PendingBatches == 0 })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
+	if len(writer.batches) != 1 || !writer.batches[0][0].Time.Equal(fixtureBatch()[0].Time) {
+		t.Fatalf("restart did not replay the original batch: %+v", writer.batches)
+	}
+}
+
 func TestQueueDoesNotSilentlyDiscardCorruptBatch(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "metrics")
 	if err := os.Mkdir(dir, 0700); err != nil {
