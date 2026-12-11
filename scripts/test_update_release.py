@@ -244,6 +244,25 @@ class UpdateReleaseTest(unittest.TestCase):
         self.assertEqual((self.root / "current").resolve(), self.previous)
         self.runner.assert_not_called()
 
+    def test_symlinked_update_lock_is_rejected_before_restart(self):
+        target = Path(self.temp.name) / "unrelated-lock-target"
+        target.write_text("synthetic\n")
+        target.chmod(0o600)
+        (self.root / ".update.lock").symlink_to(target)
+        with self.assertRaisesRegex(RuntimeError, "update lock"):
+            self.update()
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.runner.assert_not_called()
+
+    def test_group_readable_update_lock_is_rejected_before_restart(self):
+        lock = self.root / ".update.lock"
+        lock.write_text("")
+        lock.chmod(0o640)
+        with self.assertRaisesRegex(RuntimeError, "update lock"):
+            self.update()
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.runner.assert_not_called()
+
     def test_insecure_data_directory_is_rejected_before_restart(self):
         self.data_dir.chmod(0o755)
         with self.assertRaisesRegex(RuntimeError, "not private"):

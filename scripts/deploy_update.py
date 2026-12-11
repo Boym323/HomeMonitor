@@ -242,6 +242,33 @@ def _switch(current, release):
             os.unlink(temp_name)
 
 
+def _open_update_lock(path):
+    flags = os.O_CREAT | os.O_RDWR
+    no_follow = getattr(os, "O_NOFOLLOW", None)
+    if no_follow is not None:
+        flags |= no_follow
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise RuntimeError("update lock is unavailable or unsafe") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+            raise RuntimeError("update lock is unavailable or unsafe")
+        if no_follow is None:
+            path_info = os.lstat(path)
+            if (
+                not stat.S_ISREG(path_info.st_mode)
+                or path_info.st_mode & 0o077
+                or not os.path.samestat(info, path_info)
+            ):
+                raise RuntimeError("update lock is unavailable or unsafe")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def update_release(
     root, candidate, service, health_url, status_url, timeout=30, *, config_path="", data_dir="",
     minimum_free_bytes=2 << 30, runner=None, health_check=None, status_check=None,
@@ -268,7 +295,7 @@ def update_release(
     checkpoint_check = checkpoint_check or _fresh_scheduler_checkpoint
     handoff_required = service in {"homemonitor.service", "homemonitor-poller.service"}
     lock_path = root / ".update.lock"
-    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    lock_fd = _open_update_lock(lock_path)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError as exc:

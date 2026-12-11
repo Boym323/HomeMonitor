@@ -133,7 +133,9 @@ private checkpoint saved after the update began; the candidate's healthy
 status then confirms that startup completed with that file available. An API
 only restart skips this handoff gate and leaves the poller running. If the
 previous release cannot be restarted and checked, it reports that recovery
-needs attention. A lock prevents overlapping helper invocations.
+needs attention. A private regular mode-0600 lock file prevents overlapping
+helper invocations; symlinked and group/world-accessible lock files are
+rejected.
 
 This operation is not run by the build, CI, or application. It has not been
 validated against the live DEV units; actual restart, timeout, rollback, poller
