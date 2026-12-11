@@ -76,7 +76,8 @@ sudo python3 scripts/deploy_update.py \
   --service homemonitor.service \
   --config /etc/homemonitor/collectors.yaml \
   --data-dir /var/lib/homemonitor \
-  --health-url http://127.0.0.1:8080/healthz
+  --health-url http://127.0.0.1:8080/healthz \
+  --status-url http://127.0.0.1:8080/api/v1/status
 ```
 
 The helper only accepts an existing direct child of `releases/` containing an
@@ -91,7 +92,9 @@ persistent data directory must already exist with private permissions; the
 helper does not create it or alter its contents. The symlink
 is changed atomically and only the named service is restarted. A failed restart
 or unhealthy candidate restores the previous link, restarts that service, and
-checks its health; it returns failure even when rollback succeeds. If the
+checks both process health and a readable poller status with a certain metric
+queue; it returns failure even when rollback succeeds. This status probe does
+not prove that a new collector sample has arrived. If the
 previous release cannot be restarted and checked, it reports that recovery
 needs attention. A lock prevents overlapping helper invocations.
 

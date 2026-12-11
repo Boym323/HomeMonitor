@@ -77,10 +77,42 @@ def _health(url):
         return False
 
 
-def _wait_healthy(url, timeout, health_check):
+def _runtime_status(url):
+    try:
+        with urlopen(url, timeout=1) as response:
+            if response.status != 200:
+                return False
+            data = response.read((1 << 20) + 1)
+        if len(data) > 1 << 20:
+            return False
+        status = json.loads(data)
+        return (
+            isinstance(status, dict)
+            and isinstance(status.get("collectors"), dict)
+            and bool(status["collectors"])
+            and status.get("incident_journal_error") is False
+            and isinstance(status.get("metric_queue"), dict)
+            and status["metric_queue"].get("uncertain") is False
+        )
+    except Exception:
+        return False
+
+
+def _loopback_http_url(url):
+    parsed = urlparse(url)
+    if parsed.scheme != "http" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return False
+    try:
+        addresses = {item[4][0] for item in socket.getaddrinfo(parsed.hostname, parsed.port or 80, type=socket.SOCK_STREAM)}
+    except (OSError, ValueError):
+        return False
+    return bool(addresses) and all(ip.startswith("127.") or ip == "::1" for ip in addresses)
+
+
+def _wait_ready(health_url, status_url, timeout, health_check, status_check):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if health_check(url):
+        if health_check(health_url) and status_check(status_url):
             return True
         time.sleep(min(0.25, max(0, deadline - time.monotonic())))
     return False
@@ -144,7 +176,7 @@ def _switch(current, release):
             os.unlink(temp_name)
 
 
-def update_release(root, candidate, service, health_url, timeout=30, *, config_path="", data_dir="", minimum_free_bytes=2 << 30, runner=None, health_check=None, candidate_check=None):
+def update_release(root, candidate, service, health_url, status_url, timeout=30, *, config_path="", data_dir="", minimum_free_bytes=2 << 30, runner=None, health_check=None, status_check=None, candidate_check=None):
     """Activate candidate, then restore and restart the previous release on failure."""
     if not SERVICE_NAME.fullmatch(service):
         raise ValueError("service must be a systemd .service unit name")
@@ -152,18 +184,14 @@ def update_release(root, candidate, service, health_url, timeout=30, *, config_p
         raise ValueError("health-check timeout must be between 0 and 300 seconds")
     if minimum_free_bytes < 0:
         raise ValueError("minimum free space cannot be negative")
-    parsed = urlparse(health_url)
-    if parsed.scheme != "http" or not parsed.hostname:
+    if not _loopback_http_url(health_url):
         raise ValueError("health endpoint must use HTTP on loopback")
-    try:
-        addresses = {item[4][0] for item in socket.getaddrinfo(parsed.hostname, parsed.port or 80, type=socket.SOCK_STREAM)}
-    except OSError as exc:
-        raise ValueError("health endpoint must use HTTP on loopback") from exc
-    if not addresses or any(not ip.startswith("127.") and ip != "::1" for ip in addresses):
-        raise ValueError("health endpoint must use HTTP on loopback")
+    if not _loopback_http_url(status_url):
+        raise ValueError("status endpoint must use HTTP on loopback")
     root, _, current, previous, candidate = _validated_paths(root, candidate)
     runner = runner or subprocess.run
     health_check = health_check or _health
+    status_check = status_check or _runtime_status
     candidate_check = candidate_check or _preflight
     lock_path = root / ".update.lock"
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -186,14 +214,14 @@ def update_release(root, candidate, service, health_url, timeout=30, *, config_p
             result = runner(["systemctl", "restart", service], check=False, timeout=30)
             if result.returncode != 0:
                 raise RuntimeError("systemd restart returned failure")
-            if _wait_healthy(health_url, timeout, health_check):
+            if _wait_ready(health_url, status_url, timeout, health_check, status_check):
                 return candidate
             raise RuntimeError("candidate health check timed out")
         except Exception as update_error:
             try:
                 _switch(current, previous)
                 rollback = runner(["systemctl", "restart", service], check=False, timeout=30)
-                if rollback.returncode != 0 or not _wait_healthy(health_url, timeout, health_check):
+                if rollback.returncode != 0 or not _wait_ready(health_url, status_url, timeout, health_check, status_check):
                     raise RuntimeError("previous release did not pass rollback health check")
             except Exception as rollback_error:
                 raise RuntimeError(f"update failed ({update_error}); rollback requires attention ({rollback_error})") from update_error
@@ -209,12 +237,13 @@ def main():
     parser.add_argument("--candidate", required=True, help="prepared release directory under ROOT/releases")
     parser.add_argument("--service", required=True, help="systemd service unit to restart")
     parser.add_argument("--health-url", required=True, help="HTTP loopback /healthz endpoint")
+    parser.add_argument("--status-url", required=True, help="HTTP loopback /api/v1/status endpoint")
     parser.add_argument("--config", default=os.environ.get("HOMEMONITOR_CONFIG", ""), help="external collector inventory for offline preflight")
     parser.add_argument("--data-dir", default=os.environ.get("HOMEMONITOR_DATA_DIR", ""), help="persistent data directory required when alert rules are configured")
     parser.add_argument("--timeout", type=float, default=30, help="candidate health-check budget in seconds")
     parser.add_argument("--minimum-free-bytes", type=int, default=2 << 30, help="minimum free filesystem space required before activation")
     args = parser.parse_args()
-    update_release(args.root, args.candidate, args.service, args.health_url, args.timeout, config_path=args.config, data_dir=args.data_dir, minimum_free_bytes=args.minimum_free_bytes)
+    update_release(args.root, args.candidate, args.service, args.health_url, args.status_url, args.timeout, config_path=args.config, data_dir=args.data_dir, minimum_free_bytes=args.minimum_free_bytes)
     print(f"Activated {Path(args.candidate).name}; {args.service} passed health check")
 
 

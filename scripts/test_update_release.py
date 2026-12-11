@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import deploy_update
 from deploy_update import update_release
@@ -27,6 +27,7 @@ class UpdateReleaseTest(unittest.TestCase):
         self.data_dir.mkdir(mode=0o700)
         self.runner = Mock(return_value=SimpleNamespace(returncode=0))
         self.health = Mock(side_effect=lambda _url: (self.root / "current").resolve() == self.candidate)
+        self.status_check = Mock(side_effect=lambda _url: (self.root / "current").resolve() == self.candidate)
         self.candidate_check = Mock(return_value=True)
 
     def make_release(self, name):
@@ -45,9 +46,9 @@ class UpdateReleaseTest(unittest.TestCase):
     def update(self):
         return update_release(
             self.root, self.candidate, "homemonitor.service",
-            "http://127.0.0.1:8080/healthz", timeout=0.01,
+            "http://127.0.0.1:8080/healthz", "http://127.0.0.1:8080/api/v1/status", timeout=0.01,
             config_path="synthetic-config.yaml", data_dir=str(self.data_dir), minimum_free_bytes=0,
-            runner=self.runner, health_check=self.health, candidate_check=self.candidate_check,
+            runner=self.runner, health_check=self.health, status_check=self.status_check, candidate_check=self.candidate_check,
         )
 
     def test_success_switches_current_and_restarts_once(self):
@@ -55,17 +56,46 @@ class UpdateReleaseTest(unittest.TestCase):
         self.assertEqual((self.root / "current").resolve(), self.candidate)
         self.runner.assert_called_once_with(["systemctl", "restart", "homemonitor.service"], check=False, timeout=30)
         self.candidate_check.assert_called_once_with(self.candidate / "homemonitor", "synthetic-config.yaml", str(self.data_dir))
+        self.status_check.assert_called_with("http://127.0.0.1:8080/api/v1/status")
 
     def test_unhealthy_candidate_restores_previous_release(self):
         self.health.side_effect = lambda _url: (self.root / "current").resolve() == self.previous
+        self.status_check.side_effect = lambda _url: (self.root / "current").resolve() == self.previous
         with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
             self.update()
         self.assertEqual((self.root / "current").resolve(), self.previous)
         self.assertEqual(self.runner.call_count, 2)
 
+    def test_unavailable_runtime_status_restores_previous_release(self):
+        self.health.side_effect = lambda _url: True
+        self.status_check.side_effect = lambda _url: (self.root / "current").resolve() == self.previous
+        with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
+            self.update()
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.assertEqual(self.runner.call_count, 2)
+
+    def test_runtime_status_requires_poller_and_certain_queue(self):
+        response = MagicMock(status=200)
+        response.__enter__.return_value = response
+        response.read.return_value = json.dumps({
+            "collectors": {"synthetic": {"running": False}},
+            "metric_queue": {"uncertain": False},
+            "incident_journal_error": False,
+        }).encode()
+        with patch.object(deploy_update, "urlopen", return_value=response):
+            self.assertTrue(deploy_update._runtime_status("http://127.0.0.1/api/v1/status"))
+        response.read.return_value = json.dumps({
+            "collectors": {"synthetic": {}},
+            "metric_queue": {"uncertain": True},
+            "incident_journal_error": False,
+        }).encode()
+        with patch.object(deploy_update, "urlopen", return_value=response):
+            self.assertFalse(deploy_update._runtime_status("http://127.0.0.1/api/v1/status"))
+
     def test_restart_failure_restores_previous_release(self):
         self.runner.side_effect = [RuntimeError("synthetic restart failure"), SimpleNamespace(returncode=0)]
         self.health.side_effect = lambda _url: (self.root / "current").resolve() == self.previous
+        self.status_check.side_effect = lambda _url: (self.root / "current").resolve() == self.previous
         with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
             self.update()
         self.assertEqual((self.root / "current").resolve(), self.previous)
@@ -75,12 +105,17 @@ class UpdateReleaseTest(unittest.TestCase):
         outside = Path(self.temp.name) / "outside"
         outside.mkdir()
         with self.assertRaisesRegex(ValueError, "candidate"):
-            update_release(self.root, outside, "homemonitor.service", "http://127.0.0.1/healthz", runner=self.runner, health_check=self.health)
+            update_release(self.root, outside, "homemonitor.service", "http://127.0.0.1/healthz", "http://127.0.0.1/api/v1/status", runner=self.runner, health_check=self.health)
         self.runner.assert_not_called()
 
     def test_rejects_remote_health_endpoint(self):
         with self.assertRaisesRegex(ValueError, "loopback"):
-            update_release(self.root, self.candidate, "homemonitor.service", "https://example.com/healthz", runner=self.runner, health_check=self.health)
+            update_release(self.root, self.candidate, "homemonitor.service", "https://example.com/healthz", "http://127.0.0.1/api/v1/status", runner=self.runner, health_check=self.health)
+        self.runner.assert_not_called()
+
+    def test_rejects_remote_status_endpoint(self):
+        with self.assertRaisesRegex(ValueError, "status endpoint"):
+            update_release(self.root, self.candidate, "homemonitor.service", "http://127.0.0.1/healthz", "https://example.com/api/v1/status", runner=self.runner, health_check=self.health)
         self.runner.assert_not_called()
 
     def test_rejects_release_with_changed_file_after_manifest_creation(self):
@@ -100,9 +135,9 @@ class UpdateReleaseTest(unittest.TestCase):
         with patch.object(deploy_update.shutil, "disk_usage", return_value=SimpleNamespace(free=10)):
             with self.assertRaisesRegex(RuntimeError, "free space"):
                 update_release(
-                    self.root, self.candidate, "homemonitor.service", "http://127.0.0.1:8080/healthz",
+                    self.root, self.candidate, "homemonitor.service", "http://127.0.0.1:8080/healthz", "http://127.0.0.1:8080/api/v1/status",
                     config_path="synthetic-config.yaml", data_dir=str(self.data_dir), minimum_free_bytes=100,
-                    runner=self.runner, health_check=self.health, candidate_check=self.candidate_check,
+                    runner=self.runner, health_check=self.health, status_check=self.status_check, candidate_check=self.candidate_check,
                 )
         self.assertEqual((self.root / "current").resolve(), self.previous)
         self.runner.assert_not_called()
