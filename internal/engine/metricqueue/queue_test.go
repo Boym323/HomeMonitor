@@ -19,6 +19,14 @@ type recordingWriter struct {
 	failures atomic.Int32
 }
 
+type contextBlockingWriter struct{ started chan struct{} }
+
+func (w contextBlockingWriter) Write(ctx context.Context, _ []series.Sample) error {
+	close(w.started)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 func (w *recordingWriter) Write(_ context.Context, samples []series.Sample) error {
 	if w.failures.Add(-1) >= 0 {
 		return errors.New("synthetic delivery failure")
@@ -81,6 +89,67 @@ func TestQueuePersistsTimestampedBatchAcrossRestartAndAcknowledgesSuccess(t *tes
 	defer writer.mu.Unlock()
 	if len(writer.batches) != 1 || len(writer.batches[0]) != 1 || !writer.batches[0][0].Time.Equal(batch[0].Time) || writer.batches[0][0].Labels["device"] != "test-device" {
 		t.Fatalf("replayed batch lost its original identity or timestamp: %+v", writer.batches)
+	}
+}
+
+func TestQueueCancellationLeavesUndeliveredBatchForRestart(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "metrics")
+	blocked := contextBlockingWriter{started: make(chan struct{})}
+	q, err := Open(dir, 1<<20, blocked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if err := q.Write(context.Background(), fixtureBatch()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- q.Run(ctx) }()
+	select {
+	case <-blocked.started:
+	case <-time.After(time.Second):
+		t.Fatal("queue worker did not begin delivery")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("queue cancellation returned an error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("context-aware delivery did not stop with the queue worker")
+	}
+	if got := q.Status(); got.PendingBatches != 1 || got.Uncertain {
+		t.Fatalf("canceled delivery was not retained as certain pending data: %+v", got)
+	}
+	if err := q.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	replayWriter := &recordingWriter{}
+	reopened, err := Open(dir, 1<<20, replayWriter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if got := reopened.Status(); got.PendingBatches != 1 {
+		t.Fatalf("pending batch did not survive process restart: %+v", got)
+	}
+	replayCtx, replayCancel := context.WithCancel(context.Background())
+	defer replayCancel()
+	replayDone := make(chan error, 1)
+	go func() { replayDone <- reopened.Run(replayCtx) }()
+	waitFor(t, func() bool { return reopened.Status().PendingBatches == 0 })
+	replayCancel()
+	if err := <-replayDone; err != nil {
+		t.Fatal(err)
+	}
+	replayWriter.mu.Lock()
+	defer replayWriter.mu.Unlock()
+	if len(replayWriter.batches) != 1 || !replayWriter.batches[0][0].Time.Equal(fixtureBatch()[0].Time) {
+		t.Fatalf("restarted queue did not replay the original batch: %+v", replayWriter.batches)
 	}
 }
 
