@@ -213,6 +213,26 @@ class SystemdRuntimeTest(unittest.TestCase):
                     shutil.rmtree(state_dir)
                 self.assertFalse(state_dir.exists(), "temporary restore StateDirectory was not cleaned")
 
+    def test_memory_max_kills_process_over_transient_unit_limit(self):
+        unit = f"homemonitor-memory-cap-{uuid.uuid4().hex}.service"
+        allocation = "data=bytearray(64*1024*1024)\nfor i in range(0,len(data),4096): data[i]=1\nimport time; time.sleep(20)"
+        command = [
+            "systemd-run", "--quiet", "--wait", f"--unit={unit}",
+            "--property=Type=oneshot", "--property=User=nobody", "--property=Group=nogroup",
+            "--property=MemoryMax=32M", "--property=RuntimeMaxSec=10s",
+            "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes", "--property=ProtectSystem=strict",
+            "/usr/bin/python3", "-c", allocation,
+        ]
+        try:
+            result = self.run_system(*command, check=False, text=True, capture_output=True, timeout=15)
+            self.assertNotEqual(result.returncode, 0, "process exceeding MemoryMax unexpectedly completed")
+            self.assertEqual(self.show(unit, "Result"), "oom-kill")
+            self.assertEqual(self.show(unit, "ExecMainCode"), "2")
+            self.assertEqual(self.show(unit, "ExecMainStatus"), "9")
+        finally:
+            self.run_system("systemctl", "stop", unit, check=False, capture_output=True)
+            self.run_system("systemctl", "reset-failed", unit, check=False, capture_output=True)
+
 
 if __name__ == "__main__":
     unittest.main()
