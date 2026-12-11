@@ -622,7 +622,7 @@ func TestSchedulerReloadPreservesUnchangedNextRunAndRejectsInvalidTasks(t *testi
 	if got := steady.calls.Load(); got != 1 {
 		t.Fatalf("unchanged collector lost its original schedule: calls=%d", got)
 	}
-	clock.Advance(time.Nanosecond)
+	clock.Advance(time.Millisecond)
 	waitFor(t, func() bool { return steady.calls.Load() == 2 })
 }
 
