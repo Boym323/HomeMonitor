@@ -16,12 +16,12 @@
 - match: '{homemonitor_kind="counter"}'
   interval: 5m
   enable_windows: true
-  outputs: [increase_prometheus]
+  outputs: [increase_prometheus, count_samples]
 - match: '{homemonitor_kind="counter"}'
   interval: 1h
   enable_windows: true
-  outputs: [increase_prometheus]
+  outputs: [increase_prometheus, count_samples]
 - match: '{homemonitor_kind="counter"}'
   interval: 24h
   enable_windows: true
-  outputs: [increase_prometheus]
+  outputs: [increase_prometheus, count_samples]

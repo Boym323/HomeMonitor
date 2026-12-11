@@ -68,10 +68,11 @@ func TestRollupCoverageRequiresEverySourceBucketAndStatistic(t *testing.T) {
 		return []json.RawMessage{stamp, encodedValue}
 	}
 	complete := &graphSeries{
-		Avg:      [][]json.RawMessage{point(start, "10")},
-		Min:      [][]json.RawMessage{point(start, "8")},
-		Max:      [][]json.RawMessage{point(start, "12")},
-		Coverage: [][]json.RawMessage{point(start, "2")},
+		Avg:          [][]json.RawMessage{point(start, "10")},
+		Min:          [][]json.RawMessage{point(start, "8")},
+		Max:          [][]json.RawMessage{point(start, "12")},
+		Coverage:     [][]json.RawMessage{point(start, "2")},
+		Completeness: [][]json.RawMessage{point(start, "0")},
 	}
 	if !hasCompleteRollupCoverage(map[string]*graphSeries{"series": complete}, start, start, time.Hour, 30*time.Minute, "gauge") {
 		t.Fatal("complete two-bucket rollup was rejected")
@@ -81,6 +82,15 @@ func TestRollupCoverageRequiresEverySourceBucketAndStatistic(t *testing.T) {
 		t.Fatal("one source bucket was accepted as a complete one-hour rollup")
 	}
 	complete.Coverage[0][1] = json.RawMessage("2")
+	complete.Completeness[0][1] = json.RawMessage(`"1"`)
+	if hasCompleteRollupCoverage(map[string]*graphSeries{"series": complete}, start, start, time.Hour, 30*time.Minute, "gauge") {
+		t.Fatal("mismatched raw and aggregate sample counts were accepted")
+	}
+	complete.Completeness[0][1] = json.RawMessage(`"not-a-number"`)
+	if hasCompleteRollupCoverage(map[string]*graphSeries{"series": complete}, start, start, time.Hour, 30*time.Minute, "gauge") {
+		t.Fatal("malformed sample-count comparison was accepted")
+	}
+	complete.Completeness[0][1] = json.RawMessage(`"0"`)
 	complete.Max = nil
 	if hasCompleteRollupCoverage(map[string]*graphSeries{"series": complete}, start, start, time.Hour, 30*time.Minute, "gauge") {
 		t.Fatal("rollup missing max statistic was accepted")
@@ -151,6 +161,39 @@ func TestMetricsFallsBackWhenInteriorRollupBucketIsMissing(t *testing.T) {
 	h.Routes().ServeHTTP(w, r)
 	if w.Code != http.StatusOK || !store.rawFallback {
 		t.Fatalf("missing interior bucket was accepted as complete: status=%d rawFallback=%v body=%s", w.Code, store.rawFallback, w.Body.String())
+	}
+}
+
+type incompleteWindowQuery struct{ rawFallback bool }
+
+func (q *incompleteWindowQuery) QueryRange(_ context.Context, query string, from, to time.Time, step time.Duration) ([]byte, error) {
+	if strings.HasPrefix(query, "min_over_time({__name__=\"temperature_celsius\",") {
+		q.rawFallback = true
+	}
+	value := "7"
+	if strings.HasPrefix(query, "count_over_time({__name__=\"temperature_celsius:5m_count_samples\"") {
+		value = "1"
+	}
+	if strings.Contains(query, " - count_over_time(") {
+		value = "1" // one raw point was not included in the existing rollup buckets
+	}
+	points := make([][]any, 0)
+	for at := from; !at.After(to); at = at.Add(step) {
+		points = append(points, []any{float64(at.Unix()), value})
+	}
+	body, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{map[string]any{"metric": map[string]string{"device": "dev-1", "homemonitor_kind": "gauge"}, "values": points}}}})
+	return body, nil
+}
+
+func TestMetricsFallsBackWhenRawSamplesAreMissingFromExistingRollupWindow(t *testing.T) {
+	store := &incompleteWindowQuery{}
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	h := Handler{Store: store, Now: func() time.Time { return now }}
+	r := httptest.NewRequest("GET", "/api/v1/metrics?metric=temperature_celsius&device=dev-1&from="+now.Add(-time.Hour).Format(time.RFC3339)+"&to="+now.Format(time.RFC3339)+"&width=20", nil)
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusOK || !store.rawFallback {
+		t.Fatalf("incomplete rollup was accepted: status=%d rawFallback=%v body=%s", w.Code, store.rawFallback, w.Body.String())
 	}
 }
 
@@ -287,6 +330,9 @@ func TestRollupQueryWindowsUseUTCAlignedBucketMultiples(t *testing.T) {
 
 func (f *fakeQuery) QueryRange(_ context.Context, q string, from, to time.Time, step time.Duration) ([]byte, error) {
 	value := "2"
+	if strings.Contains(q, " - count_over_time(") {
+		value = "0"
+	}
 	if strings.HasPrefix(q, "count_over_time(") {
 		value = "1"
 	}
@@ -331,7 +377,7 @@ func TestMetricsBoundsAndBuildsSafeQuery(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Header().Get("Content-Type"), "application/json") {
 		t.Fatalf("unexpected response %d %q", w.Code, w.Body.String())
 	}
-	if store.CallCount() != 4 || store.step != 5*time.Minute {
+	if store.CallCount() != 5 || store.step != 5*time.Minute {
 		t.Fatalf("unexpected query: %+v", store)
 	}
 	store.mu.Lock()
@@ -430,20 +476,27 @@ func TestCounterGraphUsesResetAwareIncrease(t *testing.T) {
 	r := httptest.NewRequest("GET", "/api/v1/metrics?metric=network_bytes_total&device=router&kind=counter&from="+now.Add(-time.Hour).Format(time.RFC3339)+"&to="+now.Format(time.RFC3339), nil)
 	w := httptest.NewRecorder()
 	h.Routes().ServeHTTP(w, r)
-	if w.Code != http.StatusOK || store.CallCount() != 2 {
+	if w.Code != http.StatusOK || store.CallCount() != 3 {
 		t.Fatalf("unexpected counter response %d (%d queries): %q", w.Code, store.CallCount(), w.Body.String())
 	}
 	store.mu.Lock()
 	queries := append([]string(nil), store.queries...)
 	store.mu.Unlock()
 	foundCounterDelta := false
+	foundSampleCompleteness := false
 	for _, query := range queries {
 		if strings.HasPrefix(query, "sum_over_time({__name__=\"network_bytes_total:5m_increase_prometheus\",device=\"router\",homemonitor_kind=\"counter\"}[5m0s])") {
 			foundCounterDelta = true
 		}
+		if strings.Contains(query, `network_bytes_total:5m_count_samples`) && strings.Contains(query, `count_over_time({__name__="network_bytes_total"`) {
+			foundSampleCompleteness = true
+		}
 	}
 	if !foundCounterDelta {
 		t.Fatalf("counter query does not use reset-aware bucket deltas: %q", queries)
+	}
+	if !foundSampleCompleteness {
+		t.Fatalf("counter query does not compare raw and aggregated sample counts: %q", queries)
 	}
 }
 
@@ -486,7 +539,7 @@ func TestMetricsFallsBackWhenPrecomputedBucketsAreAbsent(t *testing.T) {
 	r := httptest.NewRequest("GET", "/api/v1/metrics?metric=temperature_celsius&device=dev-1&from="+now.Add(-time.Hour).Format(time.RFC3339)+"&to="+now.Format(time.RFC3339)+"&width=20", nil)
 	w := httptest.NewRecorder()
 	h.Routes().ServeHTTP(w, r)
-	if w.Code != http.StatusOK || store.CallCount() != 7 {
+	if w.Code != http.StatusOK || store.CallCount() != 8 {
 		t.Fatalf("missing-rollup fallback failed: status=%d calls=%d %q", w.Code, store.CallCount(), w.Body.String())
 	}
 	store.mu.Lock()

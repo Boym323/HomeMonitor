@@ -25,6 +25,13 @@ the VictoriaMetrics Community adapter.
   retains the raw input and checks every expected rollup timestamp; a missing
   bucket makes the graph query fall back to raw samples. This avoids presenting
   a partial aggregate as complete.
+- For retained data, the API compares raw sample counts with aggregated
+  `count_samples` for each output interval and falls back to raw queries when
+  they differ. This detects late observations omitted from an existing rollup
+  window. It does not identify a replayed duplicate that both raw storage and
+  aggregation accepted; at-least-once delivery is not exactly-once ingestion.
+  The count comparison is unavailable after raw retention expires, so that
+  case remains an acceptance/design limit.
 - Counter decreases are resets. The Community `increase_prometheus` aggregation
   is expected to add the post-reset value and must be checked against raw
   cumulative samples before relying on long windows.

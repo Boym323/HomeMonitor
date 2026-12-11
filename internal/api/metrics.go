@@ -196,11 +196,15 @@ func rollupInterval(step time.Duration) string {
 
 func aggregatedGraphQueries(selector func(string) string, metric, kind, interval string, step time.Duration) map[string]string {
 	window := step.String()
+	countSamples := selector(metric + ":" + interval + "_count_samples")
+	rawSamples := selector(metric)
+	completeness := "sum_over_time(" + countSamples + "[" + window + "]) - count_over_time(" + rawSamples + "[" + window + "])"
 	if kind == "counter" {
 		counterDelta := selector(metric + ":" + interval + "_increase_prometheus")
 		return map[string]string{
-			"avg":      "sum_over_time(" + counterDelta + "[" + window + "])",
-			"coverage": "count_over_time(" + counterDelta + "[" + window + "])",
+			"avg":          "sum_over_time(" + counterDelta + "[" + window + "])",
+			"coverage":     "count_over_time(" + counterDelta + "[" + window + "])",
+			"completeness": completeness,
 		}
 	}
 	minimum := selector(metric + ":" + interval + "_min")
@@ -208,10 +212,11 @@ func aggregatedGraphQueries(selector func(string) string, metric, kind, interval
 	sum := selector(metric + ":" + interval + "_sum_samples")
 	count := selector(metric + ":" + interval + "_count_samples")
 	return map[string]string{
-		"min":      "min_over_time(" + minimum + "[" + window + "])",
-		"avg":      "sum_over_time(" + sum + "[" + window + "]) / sum_over_time(" + count + "[" + window + "])",
-		"max":      "max_over_time(" + maximum + "[" + window + "])",
-		"coverage": "count_over_time(" + count + "[" + window + "])",
+		"min":          "min_over_time(" + minimum + "[" + window + "])",
+		"avg":          "sum_over_time(" + sum + "[" + window + "]) / sum_over_time(" + count + "[" + window + "])",
+		"max":          "max_over_time(" + maximum + "[" + window + "])",
+		"coverage":     "count_over_time(" + count + "[" + window + "])",
+		"completeness": completeness,
 	}
 }
 
@@ -251,7 +256,7 @@ func hasCompleteRollupCoverage(series map[string]*graphSeries, from, to time.Tim
 	found := false
 	for _, item := range series {
 		found = true
-		statistics := [][][]json.RawMessage{item.Avg, item.Coverage}
+		statistics := [][][]json.RawMessage{item.Avg, item.Coverage, item.Completeness}
 		if kind != "counter" {
 			statistics = append(statistics, item.Min, item.Max)
 		}
@@ -281,6 +286,22 @@ func hasCompleteRollupCoverage(series map[string]*graphSeries, from, to time.Tim
 						count, _ = strconv.ParseFloat(text, 64)
 					}
 					if count != float64(step/bucket) {
+						return false
+					}
+				} else if index == 2 {
+					var delta float64
+					if json.Unmarshal(value, &delta) != nil {
+						var text string
+						if json.Unmarshal(value, &text) != nil {
+							return false
+						}
+						parsed, err := strconv.ParseFloat(text, 64)
+						if err != nil {
+							return false
+						}
+						delta = parsed
+					}
+					if math.IsNaN(delta) || math.IsInf(delta, 0) || delta != 0 {
 						return false
 					}
 				}
@@ -433,6 +454,8 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 					series.Max = row.Values
 				case "coverage":
 					series.Coverage = row.Values
+				case "completeness":
+					series.Completeness = row.Values
 				}
 			}
 		}
@@ -530,11 +553,12 @@ type queryMatrix struct {
 	} `json:"data"`
 }
 type graphSeries struct {
-	Metric   map[string]string   `json:"metric"`
-	Min      [][]json.RawMessage `json:"min"`
-	Avg      [][]json.RawMessage `json:"avg"`
-	Max      [][]json.RawMessage `json:"max"`
-	Coverage [][]json.RawMessage `json:"-"`
+	Metric       map[string]string   `json:"metric"`
+	Min          [][]json.RawMessage `json:"min"`
+	Avg          [][]json.RawMessage `json:"avg"`
+	Max          [][]json.RawMessage `json:"max"`
+	Coverage     [][]json.RawMessage `json:"-"`
+	Completeness [][]json.RawMessage `json:"-"`
 }
 type graphData struct {
 	ResultType string        `json:"resultType"`

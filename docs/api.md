@@ -22,8 +22,13 @@ precomputed 5-minute, 1-hour, or 1-day minima, maxima, sums, and counts when
 present; the API selects a level from the requested graph step and weights
 averages by sample count. It also checks that every displayed interval has the
 expected number of source buckets and that gauge min, average, and max are all
-present. Partial or incomplete rollups fall back to bounded query-time rollups
-over raw samples. Counter queries require at
+present. A bounded validation query also compares raw sample counts with the
+sum of rollup `count_samples` for each output interval; missing or unequal
+counts make the API fall back to query-time rollups over raw samples. Counter
+rollup rules must emit both `increase_prometheus` and `count_samples` for this
+check. This detects a sample omitted from a rollup while the corresponding raw
+sample is retained; it cannot detect incomplete rollups after raw data expires.
+Counter queries require at
 least five minutes of history and use reset-aware increases from precomputed
 buckets when available; raw `increase_prometheus()` is the fallback.
 The counter chart is a single delta line; a min/max range is not meaningful for
