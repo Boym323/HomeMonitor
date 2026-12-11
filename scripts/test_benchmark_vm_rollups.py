@@ -1,9 +1,11 @@
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("benchmark_vm_rollups", Path(__file__).with_name("benchmark-vm-rollups.py"))
 benchmark = importlib.util.module_from_spec(SPEC)
@@ -11,6 +13,26 @@ SPEC.loader.exec_module(benchmark)
 
 
 class BenchmarkHelpersTest(unittest.TestCase):
+    def test_query_response_enforces_series_and_point_budgets(self):
+        series = [{"metric": {"series": str(i)}, "values": [[1, "1"]] * 3} for i in range(2)]
+        valid = json.dumps({"status": "success", "data": {"result": series}}).encode()
+        self.assertEqual(benchmark.query_response_summary(valid, 2, 3), (2, 6, len(valid)))
+        too_many_series = json.dumps({"status": "success", "data": {"result": series + [series[0]]}}).encode()
+        with self.assertRaisesRegex(ValueError, "series limit"):
+            benchmark.query_response_summary(too_many_series, 2, 3)
+        too_many_points = json.dumps({"status": "success", "data": {"result": [series[0] | {"values": series[0]["values"] + [[2, "2"]]}]}}).encode()
+        with self.assertRaisesRegex(ValueError, "point limit"):
+            benchmark.query_response_summary(too_many_points, 2, 3)
+
+    def test_query_warmup_retries_empty_result_until_ingest_is_visible(self):
+        empty = json.dumps({"status": "success", "data": {"result": []}}).encode()
+        one_point = json.dumps({"status": "success", "data": {"result": [{"metric": {}, "values": [[1, "1"]]}]}}).encode()
+        responses = iter((empty, one_point))
+        with patch.object(benchmark.time, "sleep"):
+            elapsed, result = benchmark.wait_for_query_response(lambda: next(responses), 1, 1, timeout=1, interval=0)
+        self.assertIsNotNone(elapsed)
+        self.assertEqual(result, (1, 1))
+
     def test_concurrent_writer_measurement_overlaps_all_workers(self):
         lock = threading.Lock()
         active = 0

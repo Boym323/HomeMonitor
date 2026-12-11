@@ -125,6 +125,34 @@ the measured disk capacity, not a long-term project target. Leave the isolated
 data directory in place for inspection; do not point the command at a
 production instance or its data.
 
+## Bounded query response and concurrency probe
+
+Against a disposable, loopback-only instance configured with the
+VictoriaMetrics systemd template's 512 MiB `MemoryMax` and query budgets, this
+probe inserts 300,000 synthetic samples and issues three rounds of four
+simultaneous range queries. Each response is checked for 200 series and 1,500
+points per series, with a 16 MiB response cap. It refuses tmpfs and preserves
+the 2 GiB free-space reserve. The instance must use
+`-memory.allowedPercent=20`, `-search.maxMemoryPerQuery=64MiB`,
+`-search.maxResponseSeries=200`, `-search.maxPointsPerTimeseries=1500`, and
+`-search.maxConcurrentRequests=4`. The 20% memory setting was measured under
+the 512 MiB cgroup limit; it does not establish a general production sizing
+target.
+
+```sh
+python3 scripts/benchmark-vm-rollups.py \
+  --url http://127.0.0.1:8428 \
+  --pid "$VM_PID" \
+  --data-dir /var/lib/victoria-metrics \
+  --query-limit-only
+```
+
+This bounded run measures process CPU/RSS/write bytes, cgroup memory, disk
+growth, insert count, response size, and query latency. Linux process write
+bytes are not host physical I/O. It does not measure 1-hour or 24-hour rollup
+cost or long-term retention sizing. Keep the synthetic data for inspection;
+do not clear an existing data directory to prepare the probe.
+
 ## Offline DEV backup and restore
 
 For a consistent archive, stop both HomeMonitor and VictoriaMetrics first.

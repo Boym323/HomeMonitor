@@ -25,6 +25,14 @@ CONCURRENT_WRITERS = 4
 CONCURRENT_SAMPLES_PER_WRITER = 500
 MIN_FREE_BYTES = 2 * 1024**3
 BENCHMARK_HEADROOM_BYTES = 64 * 1024**2
+QUERY_LIMIT_SERIES = 200
+QUERY_LIMIT_POINTS = 1500
+QUERY_LIMIT_CONCURRENCY = 4
+QUERY_LIMIT_ROUNDS = 3
+QUERY_LIMIT_CHUNK_SAMPLES = 5000
+QUERY_LIMIT_RESPONSE_BYTES = 16 << 20
+QUERY_LIMIT_MEMORY_BYTES = 512 << 20
+QUERY_LIMIT_WARMUP_TIMEOUT_SECONDS = 30
 
 
 def local_origin(raw: str) -> str:
@@ -36,16 +44,87 @@ def local_origin(raw: str) -> str:
     return raw.rstrip("/")
 
 
-def request(base: str, path: str, params=None, body: bytes | None = None) -> bytes:
+def request(base: str, path: str, params=None, body: bytes | None = None, max_response_bytes: int = 2 << 20) -> bytes:
     url = base + path
     if params:
         url += "?" + urlencode(params)
     headers = {"Content-Type": "text/plain; version=0.0.4"} if body else {}
     with urlopen(Request(url, data=body, headers=headers), timeout=30) as response:
-        data = response.read(2 << 20)
+        data = response.read(max_response_bytes + 1)
         if response.status < 200 or response.status >= 300:
             raise RuntimeError(f"VictoriaMetrics returned HTTP {response.status}")
+        if len(data) > max_response_bytes:
+            raise RuntimeError("VictoriaMetrics response exceeded benchmark byte limit")
         return data
+
+
+def query_response_summary(data: bytes, max_series: int, max_points_per_series: int) -> tuple[int, int, int]:
+    try:
+        response = json.loads(data)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("invalid VictoriaMetrics query response") from exc
+    if response.get("status") != "success":
+        raise ValueError("VictoriaMetrics query did not succeed")
+    result = response.get("data", {}).get("result")
+    if not isinstance(result, list):
+        raise ValueError("VictoriaMetrics query response has no result list")
+    if len(result) > max_series:
+        raise ValueError("VictoriaMetrics query series limit exceeded")
+    points = 0
+    for item in result:
+        values = item.get("values", [])
+        if not isinstance(values, list) or len(values) > max_points_per_series:
+            raise ValueError("VictoriaMetrics query point limit exceeded")
+        points += len(values)
+    return len(result), points, len(data)
+
+
+def wait_for_query_response(fetch, expected_series: int, expected_points: int, timeout: float, interval: float = 1.0):
+    deadline = time.monotonic() + timeout
+    last_result = (0, 0)
+    while True:
+        started = time.perf_counter()
+        data = fetch()
+        series, points, _ = query_response_summary(data, expected_series, QUERY_LIMIT_POINTS)
+        last_result = (series, points)
+        if last_result == (expected_series, expected_points):
+            return time.perf_counter() - started, last_result
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, last_result
+        time.sleep(min(interval, remaining))
+
+
+def query_cgroup(pid: int) -> tuple[int, int, int]:
+    proc = Path(f"/proc/{pid}")
+    command = proc.joinpath("cmdline").read_bytes().decode(errors="replace").split("\0")
+    required = {
+        "-search.maxMemoryPerQuery=64MiB",
+        "-search.maxResponseSeries=200",
+        "-search.maxPointsPerTimeseries=1500",
+        "-search.maxConcurrentRequests=4",
+        "-memory.allowedPercent=20",
+    }
+    if not required.issubset(set(command)):
+        raise ValueError("VictoriaMetrics process is missing the expected query and cache budgets")
+    cgroup_path = None
+    for line in proc.joinpath("cgroup").read_text().splitlines():
+        hierarchy, controllers, path = line.split(":", 2)
+        if hierarchy == "0" and controllers == "":
+            cgroup_path = path
+            break
+    if cgroup_path is None:
+        raise ValueError("VictoriaMetrics process is not in a readable cgroup v2")
+    cgroup = Path("/sys/fs/cgroup") / cgroup_path.lstrip("/")
+    memory_max = int((cgroup / "memory.max").read_text().strip())
+    if memory_max != QUERY_LIMIT_MEMORY_BYTES:
+        raise ValueError("query-limit benchmark requires MemoryMax=512 MiB")
+    current = int((cgroup / "memory.current").read_text().strip())
+    try:
+        peak = int((cgroup / "memory.peak").read_text().strip())
+    except OSError:
+        peak = current
+    return memory_max, current, peak
 
 
 def run_concurrent_writes(write, workers: int = CONCURRENT_WRITERS) -> list[float]:
@@ -218,6 +297,124 @@ def run_concurrency_probe(base: str, pid: int, data_dir: Path) -> dict[str, obje
     }
 
 
+def query_limit_history(metric: str, start_ms: int):
+    batch: list[bytes] = []
+    for point in range(QUERY_LIMIT_POINTS):
+        timestamp = start_ms + point * 1000
+        for series in range(QUERY_LIMIT_SERIES):
+            line = (
+                f'{metric}{{device="synthetic-query-limit",homemonitor_kind="gauge",'
+                f'homemonitor_unit="count",series="{series:03d}"}} '
+                f'{(series + point) % 97} {timestamp}\n'
+            ).encode()
+            batch.append(line)
+            if len(batch) == QUERY_LIMIT_CHUNK_SAMPLES:
+                yield b"".join(batch)
+                batch.clear()
+    if batch:
+        yield b"".join(batch)
+
+
+def run_query_limit_probe(base: str, pid: int, data_dir: Path) -> dict[str, object]:
+    disk_before = validate_data_dir(data_dir)
+    memory_max, memory_before, memory_peak_before = query_cgroup(pid)
+    process_before = process_sample(pid)
+    size_before = directory_bytes(str(data_dir))
+    rows_before = storage_inserted_rows(base)
+    suffix = f"{os.getpid():x}{time.time_ns() & 0xFFFFFF:x}"
+    metric = f"hm_query_limit_{suffix}"
+    end_ms = int(time.time()) * 1000 - 1000
+    start_ms = end_ms - (QUERY_LIMIT_POINTS - 1) * 1000
+    write_latencies = []
+    input_samples = 0
+    for payload in query_limit_history(metric, start_ms):
+        disk = validate_data_dir(data_dir)
+        if disk["available_bytes"] < MIN_FREE_BYTES + BENCHMARK_HEADROOM_BYTES:
+            raise RuntimeError("query-limit benchmark stopped to preserve the 2 GiB free-space reserve")
+        started = time.perf_counter()
+        request(base, "/api/v1/import/prometheus", body=payload)
+        write_latencies.append(time.perf_counter() - started)
+        input_samples += payload.count(b"\n")
+
+    expression = f'{metric}{{device="synthetic-query-limit",homemonitor_kind="gauge"}}'
+    params = [
+        ("query", expression),
+        ("start", str(start_ms // 1000)),
+        ("end", str(end_ms // 1000)),
+        ("step", "1s"),
+    ]
+    expected_points = QUERY_LIMIT_SERIES * QUERY_LIMIT_POINTS
+    print(json.dumps({"status": "query_warmup", "metric": metric, "start": start_ms // 1000, "end": end_ms // 1000}, sort_keys=True), flush=True)
+    warmup_latency, last_warmup = wait_for_query_response(
+        lambda: request(base, "/api/v1/query_range", params=params, max_response_bytes=QUERY_LIMIT_RESPONSE_BYTES),
+        QUERY_LIMIT_SERIES, expected_points, QUERY_LIMIT_WARMUP_TIMEOUT_SECONDS,
+    )
+    if warmup_latency is None:
+        raise ValueError(f"single query warmup timed out after {QUERY_LIMIT_WARMUP_TIMEOUT_SECONDS}s with {last_warmup[0]} series and {last_warmup[1]} points; expected {QUERY_LIMIT_SERIES} and {expected_points}")
+    query_latencies: list[float] = []
+    query_response_bytes: list[int] = []
+    query_result_series: list[int] = []
+    query_result_points: list[int] = []
+    rss_samples: list[int] = []
+    sample_lock = threading.Lock()
+
+    def query(_worker: int) -> None:
+        started = time.perf_counter()
+        data = request(base, "/api/v1/query_range", params=params, max_response_bytes=QUERY_LIMIT_RESPONSE_BYTES)
+        series_count, point_count, response_bytes = query_response_summary(data, QUERY_LIMIT_SERIES, QUERY_LIMIT_POINTS)
+        if series_count != QUERY_LIMIT_SERIES or point_count != expected_points:
+            raise ValueError(f"query returned {series_count} series and {point_count} points; expected the configured limits")
+        elapsed = time.perf_counter() - started
+        with sample_lock:
+            query_latencies.append(elapsed)
+            query_response_bytes.append(response_bytes)
+            query_result_series.append(series_count)
+            query_result_points.append(point_count)
+            rss_samples.append(process_sample(pid)["rss_kib"])
+
+    for _ in range(QUERY_LIMIT_ROUNDS):
+        run_concurrent_writes(query, workers=QUERY_LIMIT_CONCURRENCY)
+
+    process_after = process_sample(pid)
+    memory_max_after, memory_after, memory_peak_after = query_cgroup(pid)
+    size_after = directory_bytes(str(data_dir))
+    disk_after = validate_data_dir(data_dir)
+    rows_after = storage_inserted_rows(base)
+    tick_rate = os.sysconf("SC_CLK_TCK")
+    return {
+        "status": "pass",
+        "synthetic": True,
+        "series": QUERY_LIMIT_SERIES,
+        "points_per_series": QUERY_LIMIT_POINTS,
+        "samples_written": input_samples,
+        "write_request_latency_s": {"p50": statistics.median(write_latencies), "p95": percentile(write_latencies, 0.95)},
+        "query_requests": len(query_latencies),
+        "query_warmup_latency_s": warmup_latency,
+        "concurrent_queries": QUERY_LIMIT_CONCURRENCY,
+        "query_latency_s": {"p50": statistics.median(query_latencies), "p95": percentile(query_latencies, 0.95)},
+        "query_response_bytes": {"min": min(query_response_bytes), "max": max(query_response_bytes)},
+        "query_result_series": {"min": min(query_result_series), "max": max(query_result_series)},
+        "query_result_points": {"min": min(query_result_points), "max": max(query_result_points)},
+        "victoriametrics": {
+            "cpu_seconds_delta": (process_after["cpu_ticks"] - process_before["cpu_ticks"]) / tick_rate,
+            "rss_kib_sampled_min": min(rss_samples + [process_before["rss_kib"], process_after["rss_kib"]]),
+            "rss_kib_sampled_max": max(rss_samples + [process_before["rss_kib"], process_after["rss_kib"]]),
+            "process_write_bytes_delta": process_after["write_bytes"] - process_before["write_bytes"],
+            "vm_rows_inserted_prometheus_delta": rows_after - rows_before if rows_before is not None and rows_after is not None else None,
+            "data_dir_bytes_delta": size_after - size_before if size_before is not None and size_after is not None else None,
+            "memory_max_bytes": memory_max_after,
+            "memory_current_before_bytes": memory_before,
+            "memory_current_after_bytes": memory_after,
+            "memory_peak_before_bytes": memory_peak_before,
+            "memory_peak_after_bytes": memory_peak_after,
+            "free_bytes_before": disk_before["available_bytes"],
+            "free_bytes_after": disk_after["available_bytes"],
+            "filesystem_type": disk_before["filesystem_type"],
+        },
+        "limitations": ["Only the max-series/max-points instant-query response was stressed; 1h/24h rollup cost and host physical I/O are not measured."],
+    }
+
+
 def exported_values(base: str, metric: str, device: str, series: str) -> list[float]:
     selector = f'{{__name__="{metric}",device="{device}",series="{series}"}}'
     data = request(base, "/api/v1/export", [("match[]", selector)])
@@ -244,6 +441,7 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path, required=True, help="existing VictoriaMetrics data directory on a disk-backed filesystem")
     parser.add_argument("--max-wait-seconds", type=int, default=900)
     parser.add_argument("--concurrency-only", action="store_true", help="run only the bounded four-writer DEV disk probe")
+    parser.add_argument("--query-limit-only", action="store_true", help="profile four concurrent 200-series x 1500-point queries under the VM cgroup limit")
     args = parser.parse_args()
     if args.pid < 2 or not 1 <= args.max_wait_seconds <= 1800:
         parser.error("pid or max-wait-seconds is outside the allowed range")
@@ -259,6 +457,13 @@ def main() -> None:
             print(json.dumps(run_concurrency_probe(base, args.pid, args.data_dir), sort_keys=True))
         except (OSError, RuntimeError, ValueError) as exc:
             raise SystemExit(f"concurrency probe failed: {exc}") from exc
+        return
+
+    if args.query_limit_only:
+        try:
+            print(json.dumps(run_query_limit_probe(base, args.pid, args.data_dir), sort_keys=True))
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise SystemExit(f"query-limit probe failed: {exc}") from exc
         return
 
     suffix = f"{os.getpid():x}{time.time_ns() & 0xFFFFFF:x}"

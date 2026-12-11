@@ -87,10 +87,10 @@ class SystemdUnitTemplateTest(unittest.TestCase):
             flags[key] = value if separator else ""
         self.assertEqual(flags.get("search.maxMemoryPerQuery"), "64MiB")
         self.assertEqual(flags.get("search.maxConcurrentRequests"), "4")
-        self.assertEqual(flags.get("memory.allowedPercent"), "10")
+        self.assertEqual(flags.get("memory.allowedPercent"), "20")
         service = (REPO / "deploy/victoriametrics.service.example").read_text()
         self.assertIn("MemoryMax=512M", service)
-        cache_budget_mib = 512 * 10 // 100
+        cache_budget_mib = 512 * 20 // 100
         self.assertLess(64 * 4 + cache_budget_mib, 512 * 3 // 4)
 
 
