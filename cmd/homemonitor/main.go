@@ -558,7 +558,7 @@ func reloadPollerConfig(ctx context.Context, path string, scheduler *engine.Sche
 	}
 	var commit func() error
 	if processor != nil {
-		commit = func() error { return processor.ReloadRules(inventory.AlertRules) }
+		commit = func() error { return processor.TryReloadRules(inventory.AlertRules) }
 	}
 	if err := scheduler.ReloadWith(ctx, tasks, commit); err != nil {
 		return fmt.Errorf("configuration reload rejected: %w", err)

@@ -15,6 +15,10 @@ import (
 	"github.com/Boym323/HomeMonitor/internal/series"
 )
 
+// ErrProcessorBusy is returned when TryReloadRules cannot acquire the
+// processor lock without waiting.
+var ErrProcessorBusy = errors.New("alert processor is busy")
+
 // Processor serializes evaluations and replays its journal before accepting data.
 type Processor struct {
 	mu                  sync.Mutex
@@ -73,10 +77,27 @@ func NewWithNotificationSink(rules []Rule, journal Journal, notifier Notificatio
 // ReloadRules swaps a validated rule set. Rules with open incidents cannot be
 // removed, because their recovery policy must survive process restarts.
 func (p *Processor) ReloadRules(rules []Rule) error {
+	return p.reloadRules(rules, false)
+}
+
+// TryReloadRules changes rules only when the processor mutex is immediately
+// available. Configuration watchers can retry contention without blocking the
+// scheduler loop behind incident journal I/O.
+func (p *Processor) TryReloadRules(rules []Rule) error {
+	return p.reloadRules(rules, true)
+}
+
+func (p *Processor) reloadRules(rules []Rule, nonBlocking bool) error {
 	if err := validateRules(rules); err != nil {
 		return err
 	}
-	p.mu.Lock()
+	if nonBlocking {
+		if !p.mu.TryLock() {
+			return ErrProcessorBusy
+		}
+	} else {
+		p.mu.Lock()
+	}
 	defer p.mu.Unlock()
 	oldByID := make(map[string]Rule, len(p.rules))
 	newIDs := make(map[string]bool, len(rules))

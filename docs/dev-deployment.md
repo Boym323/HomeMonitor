@@ -68,9 +68,11 @@ In poller mode, the inventory watcher checks every two seconds and fingerprints
 content and file metadata, including permissions. A permission-only change is
 therefore processed as a reload attempt. Invalid or less-private configuration
 is rejected while the last accepted scheduler configuration remains active;
-restore a private regular file to resume updates. This behavior has unit/CI
-coverage, but its timing and filesystem behavior still need DEV runtime
-acceptance.
+restore a private regular file to resume updates. Alert-rule reload also uses a
+nonblocking processor lock: if incident journal work is in progress, that
+reload attempt is rejected and retried on the next watcher interval instead of
+making the scheduler wait on journal I/O. This behavior has unit/CI coverage,
+but its timing and filesystem behavior still need DEV runtime acceptance.
 
 The split is an initial process boundary, not yet an update-continuity
 acceptance. Poller handoff, configuration reload, persistent metric queue,

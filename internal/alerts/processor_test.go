@@ -98,6 +98,22 @@ func TestReloadRulesRejectsInvalidSetWithoutChangingCurrentRules(t *testing.T) {
 	}
 }
 
+func TestTryReloadRulesReturnsWhenProcessorIsBusy(t *testing.T) {
+	p, err := New(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	err = p.TryReloadRules(nil)
+	p.mu.Unlock()
+	if !errors.Is(err, ErrProcessorBusy) {
+		t.Fatalf("busy processor reload error=%v, want %v", err, ErrProcessorBusy)
+	}
+	if err := p.TryReloadRules(nil); err != nil {
+		t.Fatalf("reload did not succeed after processor became available: %v", err)
+	}
+}
+
 type failingJournal struct{}
 
 func (failingJournal) Read() ([]Event, error) { return nil, nil }
