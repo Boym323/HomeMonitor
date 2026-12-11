@@ -133,6 +133,31 @@ class UpdateReleaseTest(unittest.TestCase):
         self.assertEqual(runtime_status.call_count, 1)
         self.assertEqual(runtime_status.call_args.args[2], checkpoint)
 
+    def test_poller_update_rolls_back_when_handoff_misses_a_scheduled_run(self):
+        checkpoint = {"tasks": [{
+            "id": "synthetic", "status": {"missed_runs": 2, "queue_saturated": 0},
+        }]}
+        self.health.side_effect = None
+        self.health.return_value = True
+        self.status_check.side_effect = None
+        self.status_check.return_value = True
+
+        def runtime_status(_url, _not_before, baseline):
+            self.assertEqual(baseline, checkpoint)
+            return (self.root / "current").resolve() == self.previous
+
+        with patch.object(deploy_update, "_runtime_status", side_effect=runtime_status):
+            with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
+                update_release(
+                    self.root, self.candidate, "homemonitor-poller.service",
+                    "http://127.0.0.1:8080/healthz", "http://127.0.0.1:8080/api/v1/status", timeout=0.01,
+                    config_path="synthetic-config.yaml", data_dir=str(self.data_dir), minimum_free_bytes=0,
+                    runner=self.runner, health_check=self.health, status_check=self.status_check,
+                    candidate_check=self.candidate_check, checkpoint_check=Mock(return_value=checkpoint),
+                )
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.assertEqual(self.runner.call_count, 2)
+
     def test_rollback_requires_collection_after_rollback_restart(self):
         self.health.side_effect = lambda _url: True
         self.status_check.side_effect = lambda _url: True
