@@ -103,6 +103,54 @@ class BackupTest(unittest.TestCase):
             self.assertFalse(destination.exists())
             self.assertEqual(list(root.glob(".homemonitor-restore-*")), [])
 
+    def test_restore_rejects_compressed_size_limit_before_staging(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            archive = root / "backup.tar.gz"
+            with tarfile.open(archive, "w:gz") as output:
+                info = tarfile.TarInfo("data")
+                info.type = tarfile.DIRTYPE
+                output.addfile(info)
+            destination = root / "restore"
+            with mock.patch.object(backup_dev, "MAX_ARCHIVE_BYTES", 1):
+                with self.assertRaisesRegex(ValueError, "archive size"):
+                    backup_dev.restore(archive, destination)
+            self.assertFalse(destination.exists())
+            self.assertEqual(list(root.glob(".homemonitor-restore-*")), [])
+
+    def test_restore_rejects_member_limit_and_cleans_staging(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            archive = root / "too-many-members.tar.gz"
+            with tarfile.open(archive, "w:gz") as output:
+                for name in ("data", "victoriametrics", "config", "data/file"):
+                    info = tarfile.TarInfo(name)
+                    if name in ("data", "victoriametrics", "config"):
+                        info.type = tarfile.DIRTYPE
+                        output.addfile(info)
+                    else:
+                        info.size = 1
+                        import io
+                        output.addfile(info, io.BytesIO(b"x"))
+            destination = root / "restore"
+            with mock.patch.object(backup_dev, "MAX_MEMBERS", 3):
+                with self.assertRaisesRegex(ValueError, "member limit"):
+                    backup_dev.restore(archive, destination)
+            self.assertFalse(destination.exists())
+            self.assertEqual(list(root.glob(".homemonitor-restore-*")), [])
+
+    def test_create_rejects_member_limit_without_publishing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data, config, vm = root / "data", root / "config", root / "vm"
+            data.mkdir(); config.mkdir(); vm.mkdir()
+            (data / "synthetic.txt").write_text("synthetic payload\n")
+            output = root / "backup.tar.gz"
+            with mock.patch.object(backup_dev, "MAX_MEMBERS", 3):
+                with self.assertRaisesRegex(ValueError, "member limit"):
+                    backup_dev.create(data, config, output, vm)
+            self.assertFalse(output.exists())
+
     def test_create_cleans_temporary_archive_after_publish_failure(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
