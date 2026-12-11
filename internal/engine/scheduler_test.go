@@ -577,6 +577,7 @@ func TestSlowResultHandlerDoesNotBlockScheduledCollection(t *testing.T) {
 	callbackEntered := make(chan struct{})
 	releaseCallback := make(chan struct{})
 	var callbackBlocked atomic.Bool
+	var callbackFinished atomic.Bool
 	var fastCalls atomic.Int32
 	slow := &testCollector{}
 	fastStarted := make(chan struct{}, 4)
@@ -600,6 +601,7 @@ func TestSlowResultHandlerDoesNotBlockScheduledCollection(t *testing.T) {
 			if task.ID == "slow-journal" && callbackBlocked.CompareAndSwap(false, true) {
 				close(callbackEntered)
 				<-releaseCallback
+				callbackFinished.Store(true)
 			}
 		},
 	}
@@ -611,6 +613,9 @@ func TestSlowResultHandlerDoesNotBlockScheduledCollection(t *testing.T) {
 		cancel()
 		select {
 		case <-done:
+			if !callbackFinished.Load() {
+				t.Error("scheduler returned before draining the queued result callback")
+			}
 		case <-time.After(time.Second):
 			t.Error("scheduler did not stop after releasing the result handler")
 		}
