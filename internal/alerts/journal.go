@@ -2,6 +2,7 @@ package alerts
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,8 +16,9 @@ const maxJournalBytes = 16 << 20
 
 // FileJournal stores bounded newline-delimited events with owner-only access.
 type FileJournal struct {
-	mu   sync.Mutex
-	path string
+	mu       sync.Mutex
+	path     string
+	maxBytes int64
 }
 
 func NewFileJournal(path string) (*FileJournal, error) {
@@ -34,7 +36,7 @@ func NewFileJournal(path string) (*FileJournal, error) {
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	return &FileJournal{path: path}, nil
+	return &FileJournal{path: path, maxBytes: maxJournalBytes}, nil
 }
 
 func (j *FileJournal) Read() ([]Event, error) {
@@ -52,11 +54,11 @@ func (j *FileJournal) Read() ([]Event, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Size() > maxJournalBytes {
+	if !info.Mode().IsRegular() || info.Size() > j.maxBytes {
 		return nil, errors.New("invalid or oversized incident journal")
 	}
 	out := make([]Event, 0)
-	scan := bufio.NewScanner(io.LimitReader(f, maxJournalBytes+1))
+	scan := bufio.NewScanner(io.LimitReader(f, j.maxBytes+1))
 	scan.Buffer(make([]byte, 4096), 1<<20)
 	for scan.Scan() {
 		var e Event
@@ -86,15 +88,19 @@ func (j *FileJournal) Append(e Event) error {
 		return errors.New("incident event too large")
 	}
 	flags := os.O_WRONLY | os.O_APPEND | os.O_CREATE
-	if info, err := os.Lstat(j.path); err == nil {
+	info, statErr := os.Lstat(j.path)
+	if statErr == nil {
 		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
 			return errors.New("journal must be a regular file")
 		}
-		if info.Size()+int64(len(data)) > maxJournalBytes {
-			return errors.New("incident journal size limit exceeded")
+	} else if !os.IsNotExist(statErr) {
+		return statErr
+	}
+	if info == nil || info.Size()+int64(len(data)) > j.maxBytes {
+		if err := j.compactAndAppend(data); err != nil {
+			return err
 		}
-	} else if !os.IsNotExist(err) {
-		return err
+		return nil
 	}
 	f, err := os.OpenFile(j.path, flags, 0600)
 	if err != nil {
@@ -112,4 +118,103 @@ func (j *FileJournal) Append(e Event) error {
 		return io.ErrShortWrite
 	}
 	return f.Sync()
+}
+
+// compactAndAppend atomically retains just the event needed to replay each
+// currently active incident, then appends the requested transition.
+func (j *FileJournal) compactAndAppend(next []byte) error {
+	var events []Event
+	f, err := os.Open(j.path)
+	if err == nil {
+		scan := bufio.NewScanner(io.LimitReader(f, j.maxBytes+1))
+		scan.Buffer(make([]byte, 4096), 1<<20)
+		for scan.Scan() {
+			var e Event
+			if err := json.Unmarshal(scan.Bytes(), &e); err != nil {
+				f.Close()
+				return errors.New("invalid incident journal record")
+			}
+			events = append(events, e)
+			if len(events) > 100000 {
+				f.Close()
+				return errors.New("incident journal event limit exceeded")
+			}
+		}
+		scanErr := scan.Err()
+		closeErr := f.Close()
+		if scanErr != nil {
+			return scanErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	active := make(map[string]Event)
+	for _, e := range events {
+		switch e.Action {
+		case "opened":
+			active[e.Incident.ID] = e
+		case "resolved":
+			delete(active, e.Incident.ID)
+		default:
+			return errors.New("invalid incident journal action")
+		}
+	}
+	var incoming Event
+	if err := json.Unmarshal(bytes.TrimSpace(next), &incoming); err != nil {
+		return err
+	}
+	if incoming.Action == "resolved" {
+		if opened, ok := active[incoming.Incident.ID]; ok {
+			active[incoming.Incident.ID] = opened
+		}
+	} else if incoming.Action != "opened" {
+		return errors.New("invalid incident journal action")
+	}
+	var compacted []byte
+	for _, e := range active {
+		line, err := json.Marshal(e)
+		if err != nil {
+			return err
+		}
+		compacted = append(compacted, line...)
+		compacted = append(compacted, '\n')
+	}
+	compacted = append(compacted, next...)
+	if int64(len(compacted)) > j.maxBytes {
+		return errors.New("incident journal active set exceeds size limit")
+	}
+	dir := filepath.Dir(j.path)
+	tmp, err := os.CreateTemp(dir, ".incidents-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(compacted); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, j.path); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }

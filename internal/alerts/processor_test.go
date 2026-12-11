@@ -3,6 +3,7 @@ package alerts
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -80,6 +81,38 @@ func TestJournalFailureDoesNotDropMetricBatch(t *testing.T) {
 	}
 	if !p.JournalFailed() {
 		t.Fatal("journal failure was not exposed")
+	}
+}
+
+func TestJournalCompactsAtLimitAndReplaysActiveIncident(t *testing.T) {
+	j := &FileJournal{path: filepath.Join(t.TempDir(), "incidents.jsonl"), maxBytes: 700}
+	incident := Incident{ID: "a", RuleID: "hot", Device: "boiler", Metric: "temperature_celsius", Unit: "C", Severity: Warning, State: "open", StartedAt: time.Now(), Value: 80}
+	if err := j.Append(Event{Action: "opened", At: time.Now(), Incident: incident}); err != nil {
+		t.Fatal(err)
+	}
+	resolved := incident
+	resolved.State = "resolved"
+	at := time.Now()
+	resolved.ResolvedAt = &at
+	if err := j.Append(Event{Action: "resolved", At: at, Incident: resolved}); err != nil {
+		t.Fatal(err)
+	}
+	incident.ID = "b"
+	incident.StartedAt = time.Now()
+	if err := j.Append(Event{Action: "opened", At: incident.StartedAt, Incident: incident}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(j.path)
+	if err != nil || info.Size() > j.maxBytes {
+		t.Fatalf("journal exceeds configured limit: info=%v err=%v", info, err)
+	}
+	p, err := New(nil, j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := p.Active()
+	if len(active) != 1 || active[0].ID != "b" {
+		t.Fatalf("active incidents did not replay after compaction: %+v", active)
 	}
 }
 
