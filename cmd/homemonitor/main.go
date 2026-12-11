@@ -662,11 +662,19 @@ func shutdownProcesses(server, controlServer *http.Server, cancelScheduler conte
 func loadInventory(path string) (config.Inventory, error) {
 	var inventory config.Inventory
 	if path != "" {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+			return inventory, fmt.Errorf("collector inventory unavailable")
+		}
 		file, err := os.Open(path)
 		if err != nil {
 			return inventory, fmt.Errorf("collector inventory unavailable")
 		}
 		defer file.Close()
+		openedInfo, err := file.Stat()
+		if err != nil || !os.SameFile(info, openedInfo) {
+			return inventory, fmt.Errorf("collector inventory unavailable")
+		}
 		inventory, err = config.Load(file)
 		if err != nil {
 			return inventory, fmt.Errorf("collector inventory is invalid")

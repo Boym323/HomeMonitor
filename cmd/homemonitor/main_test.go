@@ -175,6 +175,33 @@ func TestLoadInventoryErrorsDoNotLeakConfiguredValues(t *testing.T) {
 	}
 }
 
+func TestLoadInventoryRejectsNonPrivateConfigAndSymlink(t *testing.T) {
+	valid := []byte("collectors:\n  - id: self\n    module: self\n    target: monitor\n    interval: 30s\n    timeout: 5s\n")
+	t.Run("group-readable", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "inventory.yaml")
+		if err := os.WriteFile(path, valid, 0640); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadInventory(path); err == nil {
+			t.Fatal("accepted group-readable collector configuration")
+		}
+	})
+	t.Run("symlink", func(t *testing.T) {
+		root := t.TempDir()
+		target := filepath.Join(root, "actual.yaml")
+		if err := os.WriteFile(target, valid, 0600); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(root, "inventory.yaml")
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadInventory(path); err == nil {
+			t.Fatal("accepted symlinked collector configuration")
+		}
+	})
+}
+
 func TestLoadInventoryAddsSelfAlongsideHTTPJSON(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "collectors.yaml")
 	data := []byte("collectors:\n  - id: public-json\n    module: http_json\n    target: public-source\n    endpoint: https://example.invalid/metrics.json\n    metrics:\n      - name: example_occupancy\n        unit: persons\n        kind: gauge\n        path: data.occupancy\n    interval: 30s\n    timeout: 5s\n")
