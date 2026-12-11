@@ -85,8 +85,11 @@ class SystemdUnitTemplateTest(unittest.TestCase):
                 content = re.sub(r"EnvironmentFile=/etc/homemonitor/[^\n]+", "EnvironmentFile=/dev/null", content)
                 content = content.replace("WorkingDirectory=/opt/homemonitor/current", f"WorkingDirectory={temp_root}")
                 content = content.replace("ExecStart=/opt/homemonitor/current/homemonitor", "ExecStart=/usr/bin/true")
-                content = content.replace(
-                    "ExecStart=/usr/local/bin/victoria-metrics-prod $VM_ARGS", "ExecStart=/usr/bin/true"
+                content = re.sub(
+                    r"^ExecStart=/usr/local/bin/victoria-metrics-prod\s+.*$",
+                    "ExecStart=/usr/bin/true",
+                    content,
+                    flags=re.MULTILINE,
                 )
                 content = content.replace("ReadWritePaths=/var/lib/homemonitor", f"ReadWritePaths={temp_root}")
                 content = content.replace("ReadWritePaths=/var/lib/victoria-metrics", f"ReadWritePaths={temp_root}")
