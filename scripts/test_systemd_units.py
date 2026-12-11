@@ -78,6 +78,21 @@ class SystemdUnitTemplateTest(unittest.TestCase):
             result = subprocess.run([analyzer, "verify", *unit_paths], text=True, capture_output=True, check=False)
             self.assertEqual(result.returncode, 0, f"systemd-analyze verify failed:\n{result.stdout}{result.stderr}")
 
+    def test_victoriametrics_query_memory_has_a_separate_bounded_budget(self):
+        env = (REPO / "deploy/victoriametrics.env.example").read_text().strip()
+        self.assertTrue(env.startswith("VM_ARGS="))
+        flags = {}
+        for item in env.split("=", 1)[1].split():
+            key, separator, value = item[1:].partition("=")
+            flags[key] = value if separator else ""
+        self.assertEqual(flags.get("search.maxMemoryPerQuery"), "64MiB")
+        self.assertEqual(flags.get("search.maxConcurrentRequests"), "4")
+        self.assertEqual(flags.get("memory.allowedPercent"), "10")
+        service = (REPO / "deploy/victoriametrics.service.example").read_text()
+        self.assertIn("MemoryMax=512M", service)
+        cache_budget_mib = 512 * 10 // 100
+        self.assertLess(64 * 4 + cache_budget_mib, 512 * 3 // 4)
+
 
 if __name__ == "__main__":
     unittest.main()

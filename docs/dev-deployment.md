@@ -30,6 +30,10 @@ measured production sizing. VictoriaMetrics has a separate example unit and
 argument file. Its sample retention is one day for DEV only; set a deliberate
 retention period after capacity planning. It binds to loopback, uses its own
 state directory, and has independent 512 MiB/50% CPU caps.
+Its example arguments also cap each query at 64 MiB with at most four
+concurrent searches. The resulting 256 MiB aggregate query budget is separate
+from the 10% cache allowance and leaves headroom under the service cgroup cap;
+this guard does not replace workload measurements.
 
 `python3 -m unittest discover -s scripts -p 'test_*.py'` checks both service
 templates with `systemd-analyze verify` against temporary copies and asserts
