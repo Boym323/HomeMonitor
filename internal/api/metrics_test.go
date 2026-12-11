@@ -563,6 +563,51 @@ func TestStatusExposesIncidentJournalFailure(t *testing.T) {
 	}
 }
 
+type statusProviderStub struct {
+	status  RuntimeStatus
+	err     error
+	history any
+}
+
+func (s statusProviderStub) RuntimeStatus(context.Context) (RuntimeStatus, error) {
+	return s.status, s.err
+}
+
+func (s statusProviderStub) IncidentHistory(context.Context, int) (any, error) {
+	return s.history, s.err
+}
+
+func TestStatusUsesRemoteProviderAndReportsItsFailure(t *testing.T) {
+	provider := statusProviderStub{status: RuntimeStatus{
+		Collectors: map[string]any{"synthetic": map[string]any{"running": true}},
+		Devices:    map[string]any{"fixture": map[string]string{"state": "available"}},
+		Incidents:  []string{"open"},
+	}}
+	h := Handler{StatusProvider: provider}
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/status", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"state":"available"`) || !strings.Contains(w.Body.String(), `"incidents":["open"]`) {
+		t.Fatalf("remote status was not returned: %d %q", w.Code, w.Body.String())
+	}
+
+	provider.err = errors.New("synthetic unavailable")
+	h.StatusProvider = provider
+	w = httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/status", nil))
+	if w.Code != http.StatusServiceUnavailable || strings.Contains(w.Body.String(), "synthetic unavailable") {
+		t.Fatalf("provider failure was not safely reported: %d %q", w.Code, w.Body.String())
+	}
+}
+
+func TestIncidentHistoryUsesRemoteProvider(t *testing.T) {
+	h := Handler{StatusProvider: statusProviderStub{history: []string{"oldest", "newest"}}}
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/incidents?limit=2", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"incidents":["oldest","newest"]`) {
+		t.Fatalf("remote incident history was not returned: %d %q", w.Code, w.Body.String())
+	}
+}
+
 func TestReadinessRequiresVictoriaMetrics(t *testing.T) {
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {

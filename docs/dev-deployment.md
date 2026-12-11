@@ -41,6 +41,24 @@ their isolation and resource-limit directives. It does not install or start
 systemd services or verify live cgroup enforcement; those remain DEV runtime
 checks before accepting the service deployment.
 
+The binary also supports separate `poller` and `api` process modes. The
+`homemonitor-poller.service.example` owns collector configuration, incident
+history, and the scheduler. It exposes read-only status and incident history
+through a mode-0600 Unix socket in `/run/homemonitor-control/`. The
+`homemonitor-api.service.example` serves the loopback API and static web files
+and reads that status through the socket; it does not read collector
+configuration or the incident journal. Restarting the API unit therefore
+does not restart the poller. Both units use the same unprivileged account so
+the API can access the private socket. The existing `homemonitor.service`
+continues to use the combined process mode by default for compatibility.
+
+The split is an initial process boundary, not yet an update-continuity
+acceptance. Poller handoff, configuration reload, persistent metric queue,
+automated rollback, and runtime/systemd restart behavior still require their
+own tests and DEV acceptance before replacing the running combined unit.
+Templates and sanitized environment examples are included in build artifacts;
+review and install them only in a separately approved DEV change.
+
 `deploy/aggregation.yaml.example` configures 5-minute, 1-hour, and 1-day gauge
 levels (`min`, `max`, `sum_samples`, `count_samples`) and reset-aware counter
 increases. `-streamAggr.keepInput` retains raw samples as well. The Go writer

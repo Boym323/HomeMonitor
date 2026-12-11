@@ -1,5 +1,6 @@
 import shutil
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -13,6 +14,20 @@ UNITS = {
         "state": "homemonitor",
         "memory": "256M",
         "readwrite": "/var/lib/homemonitor",
+    },
+    "homemonitor-poller.service": {
+        "path": REPO / "deploy/homemonitor-poller.service.example",
+        "user": "homemonitor",
+        "state": "homemonitor",
+        "memory": "256M",
+        "readwrite": "/var/lib/homemonitor",
+        "cpu": "50%",
+    },
+    "homemonitor-api.service": {
+        "path": REPO / "deploy/homemonitor-api.service.example",
+        "user": "homemonitor",
+        "memory": "128M",
+        "cpu": "25%",
     },
     "victoriametrics.service": {
         "path": REPO / "deploy/victoriametrics.service.example",
@@ -47,11 +62,14 @@ class SystemdUnitTemplateTest(unittest.TestCase):
                     self.assertIn(directive, content)
                 self.assertIn(f"User={expected['user']}", content)
                 self.assertIn(f"Group={expected['user']}", content)
-                self.assertIn(f"StateDirectory={expected['state']}", content)
-                self.assertIn(f"MemoryMax={expected['memory']}", content)
-                self.assertIn("CPUQuota=50%", content)
-                self.assertIn(f"ReadWritePaths={expected['readwrite']}", content)
-                self.assertIn("StateDirectoryMode=0700", content)
+                if expected.get("state"):
+                    self.assertIn(f"StateDirectory={expected['state']}", content)
+                    self.assertIn("StateDirectoryMode=0700", content)
+                if expected.get("memory"):
+                    self.assertIn(f"MemoryMax={expected['memory']}", content)
+                self.assertIn(f"CPUQuota={expected.get('cpu', '50%')}", content)
+                if expected.get("readwrite"):
+                    self.assertIn(f"ReadWritePaths={expected['readwrite']}", content)
                 self.assertIn("UMask=0077", content)
 
     def test_systemd_analyzer_accepts_templates_in_temporary_directory(self):
@@ -62,8 +80,7 @@ class SystemdUnitTemplateTest(unittest.TestCase):
             unit_paths = []
             for name, expected in UNITS.items():
                 content = expected["path"].read_text()
-                content = content.replace("EnvironmentFile=/etc/homemonitor/homemonitor.env", "EnvironmentFile=/dev/null")
-                content = content.replace("EnvironmentFile=/etc/homemonitor/victoriametrics.env", "EnvironmentFile=/dev/null")
+                content = re.sub(r"EnvironmentFile=/etc/homemonitor/[^\n]+", "EnvironmentFile=/dev/null", content)
                 content = content.replace("WorkingDirectory=/opt/homemonitor", f"WorkingDirectory={temp_root}")
                 content = content.replace("ExecStart=/opt/homemonitor/homemonitor", "ExecStart=/usr/bin/true")
                 content = content.replace(
@@ -92,6 +109,18 @@ class SystemdUnitTemplateTest(unittest.TestCase):
         self.assertIn("MemoryMax=512M", service)
         cache_budget_mib = 512 * 20 // 100
         self.assertLess(64 * 4 + cache_budget_mib, 512 * 3 // 4)
+
+    def test_api_and_poller_units_have_independent_lifecycles(self):
+        poller = (REPO / "deploy/homemonitor-poller.service.example").read_text()
+        api = (REPO / "deploy/homemonitor-api.service.example").read_text()
+        self.assertIn("HOMEMONITOR_PROCESS_MODE=poller", poller)
+        self.assertIn("RuntimeDirectory=homemonitor-control", poller)
+        self.assertIn("RuntimeDirectoryMode=0700", poller)
+        self.assertIn("HOMEMONITOR_PROCESS_MODE=api", api)
+        self.assertIn("Wants=homemonitor-poller.service", api)
+        self.assertIn("After=network.target victoriametrics.service homemonitor-poller.service", api)
+        self.assertNotIn("HOMEMONITOR_CONFIG", api)
+        self.assertNotIn("HOMEMONITOR_DATA_DIR", api)
 
 
 if __name__ == "__main__":

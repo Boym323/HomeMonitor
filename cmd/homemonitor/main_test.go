@@ -132,3 +132,15 @@ func TestLoadInventoryAddsSelfAlongsideHTTPJSON(t *testing.T) {
 		t.Fatalf("self collector missing: %+v", inventory)
 	}
 }
+
+func TestProcessModeDefaultsToCombinedAndRejectsUnknownModes(t *testing.T) {
+	for input, want := range map[string]string{"": "all", "all": "all", "api": "api", "poller": "poller"} {
+		got, err := processMode(input)
+		if err != nil || got != want {
+			t.Errorf("processMode(%q)=(%q,%v), want %q", input, got, err, want)
+		}
+	}
+	if _, err := processMode("unknown"); err == nil {
+		t.Fatal("accepted unknown process mode")
+	}
+}

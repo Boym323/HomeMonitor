@@ -1,0 +1,114 @@
+package control
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/Boym323/HomeMonitor/internal/api"
+)
+
+func TestUnixControlRoundTripAndSocketPermissions(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "control.sock")
+	wantStatus := api.RuntimeStatus{
+		Collectors: map[string]any{"synthetic": map[string]any{"running": true}},
+		Devices:    map[string]any{"fixture": map[string]string{"state": "available"}},
+		Incidents:  []any{"open"}, IncidentJournalError: true,
+	}
+	server, listener, err := NewServer(socket, func() (api.RuntimeStatus, error) {
+		return wantStatus, nil
+	}, func(limit int) (any, error) {
+		if limit != 2 {
+			return nil, errors.New("unexpected limit")
+		}
+		return []string{"oldest", "newest"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = server.Shutdown(ctx)
+		select {
+		case <-serveDone:
+		case <-time.After(time.Second):
+			t.Error("control server did not stop")
+		}
+	})
+
+	info, err := os.Stat(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("socket permissions=%#o want 0600", info.Mode().Perm())
+	}
+	client := Client{SocketPath: socket}
+	ctx := context.Background()
+	gotStatus, err := client.RuntimeStatus(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(gotStatus, wantStatus) {
+		t.Fatalf("status=%+v want %+v", gotStatus, wantStatus)
+	}
+	gotHistory, err := client.IncidentHistory(ctx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(gotHistory, []any{"oldest", "newest"}) {
+		t.Fatalf("history=%#v", gotHistory)
+	}
+}
+
+func TestNewServerDoesNotReplaceExistingPath(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "control.sock")
+	if err := os.WriteFile(socket, []byte("preserve"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := NewServer(socket, nil, nil)
+	if err == nil {
+		t.Fatal("accepted an existing path")
+	}
+	got, readErr := os.ReadFile(socket)
+	if readErr != nil || string(got) != "preserve" {
+		t.Fatalf("existing path was changed: data=%q err=%v", got, readErr)
+	}
+}
+
+func TestNewServerRequiresPrivateDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := NewServer(filepath.Join(dir, "control.sock"), nil, nil)
+	if err == nil {
+		t.Fatal("accepted a socket directory accessible to other users")
+	}
+}
+
+func TestControlEndpointsRejectInvalidRequests(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "control.sock")
+	server, listener, err := NewServer(socket, func() (api.RuntimeStatus, error) {
+		return api.RuntimeStatus{}, nil
+	}, func(limit int) (any, error) { return nil, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	go server.Serve(listener)
+	client := Client{SocketPath: socket}
+	if _, err := client.IncidentHistory(context.Background(), 0); err == nil {
+		t.Fatal("accepted invalid history limit")
+	}
+	if err := client.CheckHealth(context.Background()); err != nil {
+		t.Fatalf("health endpoint failed: %v", err)
+	}
+}

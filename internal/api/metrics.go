@@ -19,9 +19,23 @@ import (
 type Querier interface {
 	QueryRange(ctx context.Context, query string, start, end time.Time, step time.Duration) ([]byte, error)
 }
+
+type RuntimeStatus struct {
+	Collectors           any  `json:"collectors"`
+	Devices              any  `json:"devices"`
+	Incidents            any  `json:"incidents"`
+	IncidentJournalError bool `json:"incident_journal_error"`
+}
+
+type StatusProvider interface {
+	RuntimeStatus(context.Context) (RuntimeStatus, error)
+	IncidentHistory(context.Context, int) (any, error)
+}
+
 type Handler struct {
 	Store                Querier
 	Now                  func() time.Time
+	StatusProvider       StatusProvider
 	CollectorStatus      func() any
 	DeviceStatus         func() any
 	IncidentStatus       func() any
@@ -69,7 +83,16 @@ func (h Handler) Routes() http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ready\n"))
 	})
-	mux.HandleFunc("GET /api/v1/status", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		if h.StatusProvider != nil {
+			status, err := h.StatusProvider.RuntimeStatus(r.Context())
+			if err != nil {
+				http.Error(w, "collector status unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			writeJSON(w, http.StatusOK, status)
+			return
+		}
 		status := any(map[string]string{})
 		if h.CollectorStatus != nil {
 			status = h.CollectorStatus()
@@ -95,10 +118,6 @@ func (h Handler) Routes() http.Handler {
 				return
 			}
 		}
-		if h.IncidentHistory == nil {
-			writeJSON(w, http.StatusOK, map[string]any{"incidents": []string{}})
-			return
-		}
 		limit := 100
 		if raw := r.URL.Query().Get("limit"); raw != "" {
 			n, err := strconv.Atoi(raw)
@@ -107,6 +126,19 @@ func (h Handler) Routes() http.Handler {
 				return
 			}
 			limit = n
+		}
+		if h.StatusProvider != nil {
+			items, err := h.StatusProvider.IncidentHistory(r.Context(), limit)
+			if err != nil {
+				http.Error(w, "incident history unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"incidents": items})
+			return
+		}
+		if h.IncidentHistory == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"incidents": []string{}})
+			return
 		}
 		items, err := h.IncidentHistory(limit)
 		if err != nil {

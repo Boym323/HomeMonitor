@@ -1,0 +1,34 @@
+[Unit]
+Description=HomeMonitor DEV API and web
+After=network.target victoriametrics.service homemonitor-poller.service
+Wants=victoriametrics.service homemonitor-poller.service
+
+[Service]
+Type=simple
+User=homemonitor
+Group=homemonitor
+WorkingDirectory=/opt/homemonitor
+EnvironmentFile=/etc/homemonitor/api.env
+Environment=HOMEMONITOR_PROCESS_MODE=api
+ExecStart=/opt/homemonitor/homemonitor
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+CapabilityBoundingSet=
+MemoryMax=128M
+CPUQuota=25%
+
+[Install]
+WantedBy=multi-user.target
