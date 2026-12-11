@@ -86,6 +86,13 @@ def next_utc_day_boundary(unix_seconds: int) -> int:
     return (unix_seconds // 86400 + 1) * 86400
 
 
+def next_full_utc_day_boundary(first_sample_utc: int) -> int:
+    # The first day bucket after VM startup is incomplete and is dropped by
+    # VictoriaMetrics. Collect through the following midnight to observe a
+    # complete 24h aggregation window.
+    return next_utc_day_boundary(first_sample_utc) + 86400
+
+
 def stream_aggregation_output_samples(exposition: str) -> dict[str, float]:
     samples = {}
     for line in exposition.splitlines():
@@ -465,7 +472,7 @@ def run_daily_window_probe(base: str, pid: int, data_dir: Path) -> dict[str, obj
     gauge = f"hm_a4_window_gauge_{suffix}"
     counter = f"hm_a4_window_counter_total_{suffix}"
     next_sample = (int(time.time()) // DAILY_WINDOW_SAMPLE_PERIOD_SECONDS + 1) * DAILY_WINDOW_SAMPLE_PERIOD_SECONDS
-    boundary = next_utc_day_boundary(int(time.time()))
+    boundary = next_full_utc_day_boundary(next_sample)
     if boundary - next_sample < 2 * DAILY_WINDOW_SAMPLE_PERIOD_SECONDS:
         raise ValueError("daily-window probe needs at least two minutes before the next UTC day boundary")
     latencies: list[float] = []

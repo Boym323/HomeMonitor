@@ -37,6 +37,20 @@ class BenchmarkHelpersTest(unittest.TestCase):
         now = 1_796_986_356
         self.assertEqual(benchmark.next_utc_day_boundary(now), 1_797_033_600)
 
+    def test_daily_window_probe_skips_first_incomplete_utc_day(self):
+        first_sample = 1_796_988_660  # 2026-12-11 11:31:00 UTC
+        self.assertEqual(
+            benchmark.next_full_utc_day_boundary(first_sample),
+            1_797_120_000,  # 2026-12-13 00:00:00 UTC
+        )
+
+    def test_daily_window_probe_skips_first_incomplete_utc_day_near_midnight(self):
+        first_sample = 1_797_033_060  # 2026-12-11 23:51:00 UTC
+        self.assertEqual(
+            benchmark.next_full_utc_day_boundary(first_sample),
+            1_797_120_000,  # 2026-12-13 00:00:00 UTC
+        )
+
     def test_benchmark_data_path_must_match_process_storage_path(self):
         configured = benchmark.configured_storage_dir(["victoria-metrics", "-storageDataPath=/var/lib/vm-bench"])
         self.assertEqual(configured, Path("/var/lib/vm-bench"))
