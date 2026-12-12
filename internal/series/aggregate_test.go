@@ -57,6 +57,16 @@ func TestAggregateRejectsInvalidInput(t *testing.T) {
 	}
 }
 
+func TestRollupRejectsInfiniteBucketExtrema(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, value := range []float64{math.Inf(-1), math.Inf(1)} {
+		bucket := Bucket{Start: start, End: start.Add(time.Minute), Min: value, Max: value, Sum: 1, Count: 1}
+		if _, err := Rollup([]Bucket{bucket}, 5*time.Minute); err == nil {
+			t.Errorf("Rollup accepted infinite extrema %v", value)
+		}
+	}
+}
+
 func TestMetricContractRejectsInvalidSeriesAndMixedAggregation(t *testing.T) {
 	valid := Sample{Metric: "temperature_celsius", Unit: "celsius", Kind: Gauge, Labels: map[string]string{"device": "synthetic"}, Time: time.Now(), Value: 20}
 	if err := ValidateSamples([]Sample{valid}); err != nil {

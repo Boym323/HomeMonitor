@@ -152,7 +152,7 @@ func Rollup(input []Bucket, width time.Duration) ([]Bucket, error) {
 	out := make([]Bucket, 0, len(ordered))
 	var previousEnd time.Time
 	for _, b := range ordered {
-		if b.Count == 0 || !b.End.After(b.Start) || math.IsNaN(b.Min) || math.IsNaN(b.Max) || b.Min > b.Max || math.IsNaN(b.Sum) || math.IsInf(b.Sum, 0) || b.End.Sub(b.Start) > width {
+		if b.Count == 0 || !b.End.After(b.Start) || math.IsNaN(b.Min) || math.IsNaN(b.Max) || math.IsInf(b.Min, 0) || math.IsInf(b.Max, 0) || b.Min > b.Max || math.IsNaN(b.Sum) || math.IsInf(b.Sum, 0) || b.End.Sub(b.Start) > width {
 			return nil, errors.New("invalid bucket")
 		}
 		if !previousEnd.IsZero() && b.Start.Before(previousEnd) {
