@@ -570,6 +570,10 @@ type synchronizedStringWriter struct {
 	value strings.Builder
 }
 
+type discardingMetricSink struct{}
+
+func (discardingMetricSink) Write(context.Context, []series.Sample) error { return nil }
+
 func (w *synchronizedStringWriter) Write(data []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -647,6 +651,86 @@ func TestConfigWatcherLogsStatFailureOnceUntilRecovery(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("configuration watcher did not stop")
 	}
+}
+
+func TestConfigWatcherReloadsRunningSchedulerAfterAtomicInventoryReplace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "inventory.yaml")
+	writeInventory := func(path string, interval string) {
+		t.Helper()
+		contents := "collectors:\n  - id: self\n    module: self\n    target: monitor\n    interval: " + interval + "\n    timeout: 5s\n"
+		if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeInventory(path, "30s")
+	inventory, configVersion, err := loadInventorySnapshot(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks, err := buildInitialTasks(inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := &engine.Scheduler{Tasks: tasks, Sink: discardingMetricSink{}, Workers: 1}
+	schedulerCtx, cancelScheduler := context.WithCancel(context.Background())
+	schedulerDone := make(chan error, 1)
+	go func() { schedulerDone <- scheduler.Run(schedulerCtx) }()
+	t.Cleanup(func() {
+		cancelScheduler()
+		select {
+		case err := <-schedulerDone:
+			if err != nil {
+				t.Errorf("scheduler stopped with error: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Error("scheduler did not stop")
+		}
+	})
+	deadline := time.After(time.Second)
+	for {
+		if err := scheduler.Reload(context.Background(), tasks); err == nil {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("scheduler did not start")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if got := scheduler.MaxTaskInterval(); got != 30*time.Second {
+		t.Fatalf("initial scheduler interval=%s, want 30s", got)
+	}
+	watcherCtx, cancelWatcher := context.WithCancel(context.Background())
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		watchConfigFromVersion(watcherCtx, path, 10*time.Millisecond, configVersion, func() error {
+			return reloadPollerConfig(watcherCtx, path, scheduler, nil)
+		})
+	}()
+	t.Cleanup(func() {
+		cancelWatcher()
+		select {
+		case <-watcherDone:
+		case <-time.After(time.Second):
+			t.Error("configuration watcher did not stop")
+		}
+	})
+	temporary := path + ".next"
+	writeInventory(temporary, "45s")
+	if err := os.Rename(temporary, path); err != nil {
+		t.Fatal(err)
+	}
+	reloadDeadline := time.After(time.Second)
+	for scheduler.MaxTaskInterval() != 45*time.Second {
+		select {
+		case <-reloadDeadline:
+			t.Fatal("running scheduler did not adopt atomically replaced inventory")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancelWatcher()
+	<-watcherDone
 }
 
 func TestConfigFileVersionDetectsContentChangeWithSameSizeAndMtime(t *testing.T) {
