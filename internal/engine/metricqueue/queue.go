@@ -30,6 +30,10 @@ const (
 	QueueSchemaVersion = 1
 )
 
+// Keep this marker format stable so an automatic rollback to an older release
+// can still recognize an uncertain queue instead of rejecting an unknown file.
+const uncertaintyMarker = "drop counter durability is uncertain\n"
+
 var (
 	ErrFull          = errors.New("metric queue capacity reached")
 	ErrBatchTooLarge = errors.New("metric batch exceeds queue record limit")
@@ -183,12 +187,11 @@ func (q *Queue) load() error {
 				continue
 			}
 			if name == ".uncertain" {
-				const marker = "drop counter durability is uncertain\n"
-				if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 || info.Size() != int64(len(marker)) {
+				if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 || info.Size() != int64(len(uncertaintyMarker)) {
 					return errors.New("metric queue uncertainty marker is invalid")
 				}
 				data, err := os.ReadFile(path)
-				if err != nil || string(data) != marker {
+				if err != nil || string(data) != uncertaintyMarker {
 					return errors.New("metric queue uncertainty marker is invalid")
 				}
 				q.uncertain = true
@@ -374,11 +377,13 @@ func (q *Queue) Write(ctx context.Context, samples []series.Sample) error {
 	q.pendingBytes += int64(len(data))
 	if err := q.syncDir(q.dir); err != nil {
 		q.uncertain = true
+		q.lastError = true
+		q.persistUncertaintyLocked(uncertaintyMarker)
 		select {
 		case q.notify <- struct{}{}:
 		default:
 		}
-		return errors.New("metric queue directory sync failed after enqueue")
+		return fmt.Errorf("metric queue directory sync failed after enqueue: %w", ErrUncertain)
 	}
 	select {
 	case q.notify <- struct{}{}:
@@ -423,7 +428,10 @@ func (q *Queue) persistDroppedLocked() error {
 }
 
 func (q *Queue) persistDropUncertaintyLocked() {
-	const marker = "drop counter durability is uncertain\n"
+	q.persistUncertaintyLocked(uncertaintyMarker)
+}
+
+func (q *Queue) persistUncertaintyLocked(marker string) {
 	tmp, err := os.CreateTemp(q.dir, ".tmp-uncertain-")
 	if err != nil {
 		return
