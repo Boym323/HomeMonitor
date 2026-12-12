@@ -95,6 +95,22 @@ class BackupTest(unittest.TestCase):
             backup_dev.restore(archive, destination)
             self.assertEqual((destination / "data/nested/manifest.json").read_text(), "synthetic payload\n")
 
+    def test_restore_rejects_destination_below_symlinked_ancestor(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data, config, vm = root / "data", root / "config", root / "vm"
+            data.mkdir(); config.mkdir(); vm.mkdir()
+            archive = root / "backup.tar.gz"
+            backup_dev.create(data, config, archive, vm)
+            real_destination = root / "real-destination"
+            real_destination.mkdir()
+            alias = root / "destination-alias"
+            alias.symlink_to(real_destination, target_is_directory=True)
+            destination = alias / "nested" / "restore"
+            with self.assertRaisesRegex(ValueError, "destination"):
+                backup_dev.restore(archive, destination)
+            self.assertFalse((real_destination / "nested").exists())
+
     def test_create_member_limit_matches_actual_tar_members(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

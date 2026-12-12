@@ -29,6 +29,11 @@ def reject_symlinks(root: Path) -> None:
             raise ValueError(f"backup input contains a special file: {path.name}")
 
 
+def has_symlink_component(path: Path) -> bool:
+    absolute = Path(os.path.abspath(path))
+    return any(component.is_symlink() for component in (absolute, *absolute.parents))
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -43,7 +48,7 @@ def create(data: Path, config: Path, output: Path, victoria_data: Path | None = 
     if victoria_data is None:
         raise ValueError("VictoriaMetrics data directory is required for a complete backup")
     output = Path(os.path.abspath(output))
-    if output.exists() or output.is_symlink() or any(parent.is_symlink() for parent in output.parents):
+    if output.exists() or has_symlink_component(output):
         raise ValueError("output must be a new file in a real directory")
     data, config, victoria_data = data.resolve(), config.resolve(), victoria_data.resolve()
     inputs = (data, config, victoria_data)
@@ -106,7 +111,8 @@ def restore(archive_path: Path, destination: Path) -> None:
         raise ValueError("archive must be a regular file")
     if archive_path.stat().st_size > MAX_ARCHIVE_BYTES:
         raise ValueError("archive size limit exceeded")
-    if destination.is_symlink() or destination.exists() or destination.parent.is_symlink():
+    destination = Path(os.path.abspath(destination))
+    if destination.exists() or has_symlink_component(destination):
         raise ValueError("restore destination must not already exist")
     destination.parent.mkdir(parents=True, exist_ok=True)
     disk = os.statvfs(destination.parent)
