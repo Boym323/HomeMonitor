@@ -351,6 +351,32 @@ func TestBuildTasksFingerprintsEffectiveCollectorConfiguration(t *testing.T) {
 	}
 }
 
+func TestBuildTasksFingerprintChangesWhenCredentialEnvironmentChanges(t *testing.T) {
+	definition := config.Collector{
+		ID: "synthetic-http", Module: "http_json", Target: "synthetic-source",
+		Endpoint: "https://example.invalid/metrics.json", TokenEnv: "HOMEMONITOR_TEST_TOKEN",
+		Metrics:  []config.Metric{{Name: "synthetic_value", Unit: "count", Kind: "gauge", Path: "data.value"}},
+		Interval: config.Duration(30 * time.Second), Timeout: config.Duration(5 * time.Second),
+	}
+	inventory := config.Inventory{Collectors: []config.Collector{definition}}
+	t.Setenv("HOMEMONITOR_TEST_TOKEN", "synthetic-first-value")
+	first, err := buildTasks(inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOMEMONITOR_TEST_TOKEN", "synthetic-second-value")
+	second, err := buildTasks(inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != 1 || len(second) != 1 || first[0].ConfigFingerprint == second[0].ConfigFingerprint {
+		t.Fatal("credential rotation did not change the collector configuration fingerprint")
+	}
+	if strings.Contains(first[0].ConfigFingerprint, "synthetic-first-value") || strings.Contains(second[0].ConfigFingerprint, "synthetic-second-value") {
+		t.Fatal("collector fingerprint contains a credential value instead of only its digest")
+	}
+}
+
 func TestInitialAndReloadTasksKeepUnchangedFingerprint(t *testing.T) {
 	inventory := config.Inventory{Collectors: []config.Collector{{
 		ID: "self", Module: "self", Target: "monitor",
