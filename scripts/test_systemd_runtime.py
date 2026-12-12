@@ -1,5 +1,6 @@
 """Exercise the built HomeMonitor process under a temporary systemd unit."""
 
+import grp
 import hashlib
 import io
 import json
@@ -77,6 +78,121 @@ class SystemdRuntimeTest(unittest.TestCase):
                 self.fail(f"transient HomeMonitor unit became {state} before readiness")
             time.sleep(0.1)
         self.fail("transient HomeMonitor unit did not serve /healthz")
+
+    def wait_split_status(self, api_unit, poller_unit, url):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(url, timeout=0.5) as response:
+                    status = json.loads(response.read())
+                if (
+                    response.status == 200
+                    and isinstance(status, dict)
+                    and isinstance(status.get("collectors"), dict)
+                    and status.get("metric_queue") is not None
+                ):
+                    return status
+            except (OSError, TimeoutError, ValueError):
+                pass
+            for unit in (api_unit, poller_unit):
+                if self.show(unit, "ActiveState") in ("failed", "inactive"):
+                    self.fail(f"split HomeMonitor unit {unit} stopped before status readiness")
+            time.sleep(0.1)
+        self.fail("split API did not return status from the poller control socket")
+
+    def test_api_and_poller_restart_independently(self):
+        with tempfile.TemporaryDirectory(prefix="homemonitor-split-runtime-", dir="/run") as temp:
+            root = Path(temp)
+            root.chmod(0o755)
+            web_dir = root / "web"
+            web_dir.mkdir(mode=0o755)
+            binary = root / "homemonitor"
+            subprocess.run(["go", "build", "-o", str(binary), "./cmd/homemonitor"], cwd=REPO, check=True)
+            binary.chmod(0o755)
+
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                port = listener.getsockname()[1]
+
+            user = pwd.getpwnam("nobody")
+            group = grp.getgrgid(user.pw_gid).gr_name
+            state_name = f"homemonitor-split-{uuid.uuid4().hex}"
+            runtime_name = f"homemonitor-control-{uuid.uuid4().hex}"
+            state_dir = Path("/var/lib") / state_name
+            runtime_dir = Path("/run") / runtime_name
+            socket_path = runtime_dir / "control.sock"
+            self.assertFalse(state_dir.exists(), "randomized transient StateDirectory already exists")
+            self.assertFalse(runtime_dir.exists(), "randomized transient RuntimeDirectory already exists")
+
+            poller = f"homemonitor-poller-runtime-{uuid.uuid4().hex}.service"
+            api_unit = f"homemonitor-api-runtime-{uuid.uuid4().hex}.service"
+            status_url = f"http://127.0.0.1:{port}/api/v1/status"
+            hardening = [
+                "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes", "--property=PrivateDevices=yes",
+                "--property=ProtectSystem=strict", "--property=ProtectHome=yes",
+                "--property=ProtectKernelTunables=yes", "--property=ProtectKernelModules=yes",
+                "--property=ProtectControlGroups=yes", "--property=LockPersonality=yes",
+                "--property=RestrictSUIDSGID=yes", "--property=RestrictRealtime=yes",
+                "--property=CapabilityBoundingSet=", "--property=UMask=0077",
+            ]
+            poller_command = [
+                "systemd-run", "--quiet", f"--unit={poller}", "--collect",
+                "--setenv=HOMEMONITOR_PROCESS_MODE=poller", "--setenv=HOMEMONITOR_CONFIG=",
+                f"--setenv=HOMEMONITOR_DATA_DIR={state_dir}",
+                "--setenv=HOMEMONITOR_VICTORIA_URL=http://127.0.0.1:8428",
+                f"--setenv=HOMEMONITOR_CONTROL_SOCKET={socket_path}",
+                "--property=Type=simple", f"--property=User={user.pw_name}", f"--property=Group={group}",
+                "--property=Restart=on-failure", "--property=RestartSec=1s", "--property=TimeoutStopSec=15s",
+                f"--property=StateDirectory={state_name}", "--property=StateDirectoryMode=0700",
+                f"--property=RuntimeDirectory={runtime_name}", "--property=RuntimeDirectoryMode=0750",
+                f"--property=ReadWritePaths={state_dir}", "--property=MemoryMax=256M", "--property=CPUQuota=50%",
+                *hardening, str(binary),
+            ]
+            api_command = [
+                "systemd-run", "--quiet", f"--unit={api_unit}", "--collect",
+                "--setenv=HOMEMONITOR_PROCESS_MODE=api", "--setenv=HOMEMONITOR_CONFIG=",
+                "--setenv=HOMEMONITOR_VICTORIA_URL=http://127.0.0.1:8428",
+                f"--setenv=HOMEMONITOR_CONTROL_SOCKET={socket_path}",
+                f"--setenv=HOMEMONITOR_LISTEN_ADDR=127.0.0.1:{port}",
+                f"--setenv=HOMEMONITOR_WEB_DIR={web_dir}",
+                "--property=Type=simple", f"--property=User={user.pw_name}", f"--property=Group={group}",
+                "--property=Restart=on-failure", "--property=RestartSec=1s", "--property=TimeoutStopSec=15s",
+                "--property=MemoryMax=128M", "--property=CPUQuota=25%", *hardening, str(binary),
+            ]
+            try:
+                self.run_system(*poller_command)
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and not socket_path.exists():
+                    if self.show(poller, "ActiveState") in ("failed", "inactive"):
+                        self.fail("poller stopped before creating its control socket")
+                    time.sleep(0.1)
+                self.assertTrue(socket_path.exists(), "poller control socket was not created")
+                self.run_system(*api_command)
+                self.wait_split_status(api_unit, poller, status_url)
+                poller_invocation = self.show(poller, "InvocationID")
+                api_invocation = self.show(api_unit, "InvocationID")
+
+                self.run_system("systemctl", "restart", poller)
+                self.wait_split_status(api_unit, poller, status_url)
+                self.assertNotEqual(poller_invocation, self.show(poller, "InvocationID"))
+                self.assertEqual(api_invocation, self.show(api_unit, "InvocationID"))
+
+                poller_invocation = self.show(poller, "InvocationID")
+                self.run_system("systemctl", "restart", api_unit)
+                self.wait_split_status(api_unit, poller, status_url)
+                self.assertEqual(poller_invocation, self.show(poller, "InvocationID"))
+                self.assertNotEqual(api_invocation, self.show(api_unit, "InvocationID"))
+            finally:
+                self.run_system("systemctl", "stop", api_unit, check=False, capture_output=True)
+                self.run_system("systemctl", "stop", poller, check=False, capture_output=True)
+                self.run_system("systemctl", "reset-failed", api_unit, check=False, capture_output=True)
+                self.run_system("systemctl", "reset-failed", poller, check=False, capture_output=True)
+                if state_dir.exists():
+                    shutil.rmtree(state_dir)
+                if runtime_dir.exists():
+                    shutil.rmtree(runtime_dir)
+                self.assertFalse(state_dir.exists(), "temporary poller StateDirectory was not cleaned")
+                self.assertFalse(runtime_dir.exists(), "temporary poller RuntimeDirectory was not cleaned")
 
     def test_homemonitor_restarts_and_stops_under_transient_systemd_unit(self):
         with tempfile.TemporaryDirectory(prefix="homemonitor-systemd-runtime-", dir="/run") as temp:
