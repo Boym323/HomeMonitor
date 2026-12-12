@@ -456,6 +456,59 @@ func TestQueueUncertainAcknowledgementIsVisibleAndStopsDelivery(t *testing.T) {
 	}
 }
 
+func TestQueueAcknowledgementUncertaintySurvivesRestart(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "metrics")
+	writer := &recordingWriter{}
+	q, err := Open(dir, 1<<20, writer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Write(context.Background(), fixtureBatch()); err != nil {
+		t.Fatal(err)
+	}
+	var syncCalls atomic.Int32
+	q.syncDir = func(path string) error {
+		if syncCalls.Add(1) == 1 {
+			return errors.New("synthetic acknowledgement directory sync failure")
+		}
+		return syncDirectory(path)
+	}
+	done := make(chan error, 1)
+	go func() { done <- q.Run(context.Background()) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("uncertain acknowledgement did not stop the queue worker")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queue worker did not report the uncertain acknowledgement")
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".uncertain")); err != nil {
+		t.Fatalf("acknowledgement uncertainty marker was not persisted: %v", err)
+	}
+	if err := q.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopenedWriter := &recordingWriter{}
+	reopened, err := Open(dir, 1<<20, reopenedWriter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if got := reopened.Status(); !got.Uncertain || !got.LastDeliveryError {
+		t.Fatalf("restart forgot acknowledgement uncertainty: %+v", got)
+	}
+	if err := reopened.Run(context.Background()); !errors.Is(err, ErrUncertain) {
+		t.Fatalf("reopened uncertain queue run error=%v want %v", err, ErrUncertain)
+	}
+	reopenedWriter.mu.Lock()
+	defer reopenedWriter.mu.Unlock()
+	if len(reopenedWriter.batches) != 0 {
+		t.Fatalf("uncertain queue delivered data after restart: %+v", reopenedWriter.batches)
+	}
+}
+
 func TestQueueUncertainEnqueueRemainsVisibleAndBlocksAfterRestart(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "metrics")
 	q, err := Open(dir, 1<<20, &recordingWriter{})

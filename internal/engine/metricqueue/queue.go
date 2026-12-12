@@ -596,11 +596,13 @@ func (q *Queue) ack(item entry) error {
 	if err := os.Remove(filepath.Join(q.dir, item.name)); err != nil {
 		q.uncertain = true
 		q.lastError = true
+		q.persistUncertaintyLocked(uncertaintyMarker)
 		return errors.New("metric queue acknowledgement is uncertain")
 	}
 	if err := q.syncDir(q.dir); err != nil {
 		q.uncertain = true
 		q.lastError = true
+		q.persistUncertaintyLocked(uncertaintyMarker)
 		return errors.New("metric queue acknowledgement durability is uncertain")
 	}
 	q.entries = q.entries[1:]

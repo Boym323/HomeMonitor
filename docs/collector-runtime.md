@@ -99,11 +99,15 @@ TCP JSON fixture test. Chrony uses an executable fixture; SNMP uses a synthetic 
 UDP agent. A sanitized Proxmox REST configuration example is provided, but no
 live Proxmox, Chrony, GPSD, or SNMP integration has been configured or
 verified. Metric batches use the bounded persistent at-least-once queue
-described in the README; the VictoriaMetrics service example configures 1 ms
-ingestion/aggregation and query/merge deduplication for retry timestamps, but
-an ambiguous acknowledgement replay across VictoriaMetrics restart remains a
-runtime acceptance item. Push collection and external alert delivery are
-outside this stage.
+described in the README; an ambiguous downstream acknowledgement replays the
+original timestamped batch. If queue acknowledgement or its directory sync is
+uncertain, the queue persists a fail-closed marker when possible and refuses
+further delivery after restart until an operator reviews the state. The
+VictoriaMetrics service example configures 1 ms ingestion/aggregation and
+query/merge deduplication for retry timestamps, but ambiguous replay across a
+VictoriaMetrics restart still needs runtime acceptance; these settings do not
+prove exactly-once stream aggregation. Push collection and external alert
+delivery are outside this stage.
 
 Collector result callbacks that update alert health and its journal run on a
 separate serial worker so a slow local journal write does not immediately stop
