@@ -236,7 +236,9 @@ func TestFullIncidentJournalDoesNotDropMetricBatchAndReplaysActiveIncident(t *te
 		t.Fatal(err)
 	}
 	lineBytes := int64(len(line) + 1)
-	journal.maxBytes = 2*lineBytes - 1
+	// Leave room for timestamp-length variation in one real event while keeping
+	// the capacity well below the minimum needed for two active events.
+	journal.maxBytes = lineBytes + lineBytes/2
 	p, err := New([]Rule{rule}, journal)
 	if err != nil {
 		t.Fatal(err)
