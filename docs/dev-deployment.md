@@ -107,7 +107,9 @@ does not acquire this lock. The lock file is owned by the service identity and
 must remain a regular mode-0600 file in a mode-0700 data directory; the kernel
 releases the lock when the process exits. Unit and CI coverage does not replace
 checking the installed directory ownership and lock behavior during DEV runtime
-acceptance.
+acceptance. The persistent data directory and its existing ancestor components
+must not use symlinks; the metric queue and scheduler checkpoint reject paths
+that traverse symlinked ancestors before opening or creating persistent state.
 
 ## Explicit update with automatic rollback
 
