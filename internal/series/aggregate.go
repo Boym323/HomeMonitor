@@ -107,8 +107,10 @@ func Aggregate(samples []Sample, width time.Duration) ([]Bucket, error) {
 		if math.IsNaN(sample.Value) || math.IsInf(sample.Value, 0) {
 			return nil, errors.New("sample value must be finite")
 		}
-		unixNano := sample.Time.UnixNano()
-		bucketNano := unixNano - unixNano%int64(width)
+		bucketNano, err := alignedBucketStart(sample.Time.UnixNano(), int64(width))
+		if err != nil {
+			return nil, err
+		}
 		start := time.Unix(0, bucketNano).UTC()
 		if len(buckets) == 0 || !buckets[len(buckets)-1].Start.Equal(start) {
 			buckets = append(buckets, Bucket{Start: start, End: start.Add(width), Min: sample.Value, Max: sample.Value})
@@ -127,6 +129,19 @@ func Aggregate(samples []Sample, width time.Duration) ([]Bucket, error) {
 		b.Count++
 	}
 	return buckets, nil
+}
+
+func alignedBucketStart(unixNano, width int64) (int64, error) {
+	remainder := unixNano % width
+	start := unixNano - remainder
+	if remainder < 0 {
+		const minInt64 = -1 << 63
+		if start < minInt64+width {
+			return 0, errors.New("bucket start is outside the timestamp range")
+		}
+		start -= width
+	}
+	return start, nil
 }
 
 func equalLabels(a, b map[string]string) bool {
@@ -159,8 +174,11 @@ func Rollup(input []Bucket, width time.Duration) ([]Bucket, error) {
 			return nil, errors.New("overlapping buckets")
 		}
 		previousEnd = b.End
-		n := b.Start.UnixNano()
-		start := time.Unix(0, n-n%int64(width)).UTC()
+		startNano, err := alignedBucketStart(b.Start.UnixNano(), int64(width))
+		if err != nil {
+			return nil, err
+		}
+		start := time.Unix(0, startNano).UTC()
 		if b.Start.Before(start) || b.End.After(start.Add(width)) {
 			return nil, errors.New("bucket crosses rollup boundary")
 		}

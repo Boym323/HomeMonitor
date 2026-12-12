@@ -32,6 +32,18 @@ func TestAggregateCountsDuplicateTimestampsAsDistinctSamples(t *testing.T) {
 	}
 }
 
+func TestAggregateAlignsPreEpochSamplesDownward(t *testing.T) {
+	sampleTime := time.Date(1969, 12, 31, 23, 59, 59, 0, time.UTC)
+	buckets, err := Aggregate([]Sample{{Time: sampleTime, Value: 7}}, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStart := time.Date(1969, 12, 31, 23, 55, 0, 0, time.UTC)
+	if len(buckets) != 1 || !buckets[0].Start.Equal(wantStart) || !sampleTime.Before(buckets[0].End) {
+		t.Fatalf("pre-epoch sample was not placed in its containing bucket: %+v", buckets)
+	}
+}
+
 func TestRollupWeightsByCountAndKeepsMissingIntervals(t *testing.T) {
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	children := []Bucket{
@@ -45,6 +57,24 @@ func TestRollupWeightsByCountAndKeepsMissingIntervals(t *testing.T) {
 	}
 	if len(b) != 2 || b[0].Count != 5 || b[0].Avg() != 22.0/5 || b[0].Min != 0 || b[0].Max != 10 {
 		t.Fatalf("unexpected rollup: %+v", b)
+	}
+}
+
+func TestRollupAlignsPreEpochBucketsDownward(t *testing.T) {
+	start := time.Date(1969, 12, 31, 23, 59, 0, 0, time.UTC)
+	buckets, err := Rollup([]Bucket{{Start: start, End: start.Add(time.Minute), Min: 1, Max: 1, Sum: 1, Count: 1}}, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStart := time.Date(1969, 12, 31, 23, 55, 0, 0, time.UTC)
+	if len(buckets) != 1 || !buckets[0].Start.Equal(wantStart) {
+		t.Fatalf("pre-epoch bucket did not roll into its containing interval: %+v", buckets)
+	}
+}
+
+func TestAlignedBucketStartRejectsUnderflow(t *testing.T) {
+	if _, err := alignedBucketStart(-1<<63, 3); err == nil {
+		t.Fatal("accepted a floor-aligned start before the timestamp range")
 	}
 }
 
