@@ -81,6 +81,15 @@ class ExportedPointsTest(unittest.TestCase):
         self.assertIn("-streamAggr.dedupInterval=1ms", template)
         self.assertIn("-dedup.minScrapeInterval=1ms", template)
 
+    def test_rollup_rules_preserve_device_and_unit_identity(self):
+        config = (SCRIPT.parents[1] / "deploy" / "aggregation.yaml.example").read_text()
+        rules = [part for part in config.split("- match:")[1:]]
+        self.assertEqual(len(rules), 6)
+        for rule in rules:
+            with self.subTest(rule=rule.splitlines()[0]):
+                self.assertRegex(rule, r"(?m)^  by: \[.*\bdevice\b.*\]")
+                self.assertRegex(rule, r"(?m)^  by: \[.*\bhomemonitor_unit\b.*\]")
+
     def test_parser_rejects_mismatched_values_and_timestamps(self):
         response = b'{"metric":{"device":"synthetic"},"values":[10],"timestamps":[]}\n'
         with self.assertRaisesRegex(ValueError, "mismatched"):

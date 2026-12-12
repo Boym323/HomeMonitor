@@ -181,8 +181,9 @@ touch VictoriaMetrics data.
 
 `deploy/aggregation.yaml.example` configures 5-minute, 1-hour, and 1-day gauge
 levels (`min`, `max`, `sum_samples`, `count_samples`) and reset-aware counter
-increases. `-streamAggr.keepInput` retains raw samples as well. The Go writer
-adds bounded `homemonitor_kind` and `homemonitor_unit` labels. The graph API
+increases, grouped by device and unit so output identities survive aggregation.
+`-streamAggr.keepInput` retains raw samples as well. The Go writer adds bounded
+`homemonitor_kind` and `homemonitor_unit` labels. The graph API
 selects a level from the requested range and can fall back to raw samples.
 Aggregation state is held in memory and is lost on VictoriaMetrics restart; a
 restart may leave an incomplete bucket or a counter delta gap. The raw series

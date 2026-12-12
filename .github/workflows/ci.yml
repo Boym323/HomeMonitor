@@ -75,10 +75,12 @@ jobs:
           - match: '{homemonitor_kind="gauge"}'
             interval: 10s
             enable_windows: true
+            by: [device]
             outputs: [min, max, sum_samples, count_samples]
           - match: '{homemonitor_kind="counter"}'
             interval: 10s
             enable_windows: true
+            by: [device]
             outputs: [increase_prometheus, count_samples]
           EOF
           "$vm" \
