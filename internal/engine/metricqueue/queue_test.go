@@ -1,11 +1,13 @@
 package metricqueue
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -58,6 +60,33 @@ func (w *recordingWriter) Write(_ context.Context, samples []series.Sample) erro
 
 func fixtureBatch() []series.Sample {
 	return []series.Sample{{Metric: "synthetic_temperature", Unit: "C", Kind: series.Gauge, Labels: map[string]string{"device": "test-device"}, Time: time.Date(2026, 12, 11, 12, 0, 0, 123000000, time.UTC), Value: 21.5}}
+}
+
+func TestEncodeRecordStopsAtPersistentBatchLimit(t *testing.T) {
+	value := strings.Repeat("x", 256)
+	samples := make([]series.Sample, 10000)
+	for i := range samples {
+		samples[i] = series.Sample{Metric: "synthetic_value", Unit: "count", Kind: series.Gauge, Labels: map[string]string{"payload": value}, Time: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC), Value: 1}
+	}
+	_, err := encodeRecord(record{EnqueuedAt: time.Now().UTC(), Samples: samples})
+	if !errors.Is(err, ErrBatchTooLarge) {
+		t.Fatalf("oversized record error=%v want %v", err, ErrBatchTooLarge)
+	}
+}
+
+func TestEncodeRecordPreservesJSONRecordFormat(t *testing.T) {
+	batch := record{EnqueuedAt: time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC), Samples: fixtureBatch()}
+	want, err := json.Marshal(batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := encodeRecord(batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("encoded persistent record changed format:\n got %s\nwant %s", got, want)
+	}
 }
 
 func waitFor(t *testing.T, condition func() bool) {

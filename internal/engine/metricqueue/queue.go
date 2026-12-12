@@ -202,6 +202,48 @@ func decodeRecord(data []byte) (record, error) {
 	return batch, nil
 }
 
+func encodeRecord(batch record) ([]byte, error) {
+	var output bytes.Buffer
+	write := func(data []byte) error {
+		if len(data) > maxBatchBytes-output.Len() {
+			return ErrBatchTooLarge
+		}
+		_, err := output.Write(data)
+		return err
+	}
+	enqueuedAt, err := json.Marshal(batch.EnqueuedAt)
+	if err != nil {
+		return nil, err
+	}
+	if err := write([]byte(`{"enqueued_at":`)); err != nil {
+		return nil, err
+	}
+	if err := write(enqueuedAt); err != nil {
+		return nil, err
+	}
+	if err := write([]byte(`,"samples":[`)); err != nil {
+		return nil, err
+	}
+	for i, sample := range batch.Samples {
+		if i > 0 {
+			if err := write([]byte{','}); err != nil {
+				return nil, err
+			}
+		}
+		encoded, err := json.Marshal(sample)
+		if err != nil {
+			return nil, err
+		}
+		if err := write(encoded); err != nil {
+			return nil, err
+		}
+	}
+	if err := write([]byte(`]}`)); err != nil {
+		return nil, err
+	}
+	return output.Bytes(), nil
+}
+
 func validateRecord(batch record) error {
 	if batch.EnqueuedAt.IsZero() || len(batch.Samples) == 0 || series.ValidateSamples(batch.Samples) != nil {
 		return errors.New("invalid metric queue record contents")
@@ -220,12 +262,12 @@ func (q *Queue) Write(ctx context.Context, samples []series.Sample) error {
 		return nil
 	}
 	enqueuedAt := time.Now().UTC()
-	data, err := json.Marshal(record{EnqueuedAt: enqueuedAt, Samples: samples})
+	data, err := encodeRecord(record{EnqueuedAt: enqueuedAt, Samples: samples})
 	if err != nil {
+		if errors.Is(err, ErrBatchTooLarge) {
+			return ErrBatchTooLarge
+		}
 		return errors.New("metric batch cannot be encoded")
-	}
-	if len(data) > maxBatchBytes {
-		return ErrBatchTooLarge
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
