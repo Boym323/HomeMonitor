@@ -1,0 +1,11 @@
+groups:
+  - name: homemonitor-benchmark
+    interval: 30s
+    rules:
+      - alert: SyntheticGaugeHigh
+        expr: homemonitor_benchmark_gauge > 80
+        for: 1m
+        labels:
+          severity: test
+        annotations:
+          summary: Synthetic benchmark threshold exceeded

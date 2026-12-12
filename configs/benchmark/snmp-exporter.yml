@@ -1,0 +1,14 @@
+# Template for a synthetic local SNMP simulator only. Keep the community public
+# only inside an isolated disposable test network; never use real credentials.
+auths:
+  homemonitor_v2c:
+    version: 2
+    community: public
+
+modules:
+  homemonitor_synthetic:
+    get:
+      - 1.3.6.1.2.1.1.3.0 # sysUpTime.0
+    max_repetitions: 5
+    retries: 0
+    timeout: 2s

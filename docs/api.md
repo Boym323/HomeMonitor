@@ -81,10 +81,11 @@ persisted across poller restarts. The queue is bounded to 64 MiB; saturation
 returns a storage error to the collector status and does not fabricate samples.
 Retries are at-least-once: an interrupted import may have reached VictoriaMetrics
 before its response was lost. The repository's VictoriaMetrics service example
-enables 1 ms ingestion/aggregation deduplication and 1 ms query/merge
-deduplication for exact retry timestamps. Replay behavior, especially across a
-VictoriaMetrics restart, still requires the pending isolated runtime acceptance
-tests; this is not an exactly-once guarantee. If queue acknowledgement or its
+enables 1 ms query/merge deduplication for raw samples, but does not enable
+stream-aggregation deduplication. Exact retry timestamps may therefore be
+counted again by rollups. Replay behavior, especially across a VictoriaMetrics
+restart, still requires isolated runtime acceptance; this is not an
+exactly-once guarantee. If queue acknowledgement or its
 directory sync is uncertain, the worker stops and status exposes `uncertain`;
 A restart reconstructs queued batches from disk. For an uncertain enqueue or
 acknowledgement, a batch accepted downstream before its acknowledgement became

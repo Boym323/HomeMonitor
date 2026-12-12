@@ -1,0 +1,492 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/homemonitor/benchmark-result.schema.json",
+  "title": "HomeMonitor architecture benchmark run",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "run_id",
+    "phase",
+    "candidate",
+    "status",
+    "workload",
+    "environment",
+    "interval",
+    "metrics",
+    "correctness",
+    "acceptance",
+    "notes"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "candidate": {
+      "type": "string",
+      "enum": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "pass",
+        "partial",
+        "fail",
+        "blocked"
+      ]
+    },
+    "workload": {
+      "type": "object",
+      "required": [
+        "devices",
+        "series",
+        "samples_expected",
+        "scrape_interval_seconds",
+        "config_sha256"
+      ],
+      "properties": {
+        "devices": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "series": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "samples_expected": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scrape_interval_seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "config_sha256": {
+          "type": "string"
+        },
+        "gauge_series": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "counter_series": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "environment": {
+      "type": "object",
+      "required": [
+        "architecture",
+        "cpu_limit",
+        "memory_limit_bytes",
+        "storage_type",
+        "filesystem",
+        "software_versions"
+      ],
+      "properties": {
+        "architecture": {
+          "type": "string"
+        },
+        "cpu_limit": {
+          "type": "string"
+        },
+        "memory_limit_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "storage_type": {
+          "type": "string"
+        },
+        "filesystem": {
+          "type": "string"
+        },
+        "software_versions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "interval": {
+      "type": "object",
+      "required": [
+        "start_utc",
+        "end_utc"
+      ],
+      "properties": {
+        "start_utc": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "end_utc": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "required": [
+        "cpu.total_seconds",
+        "cpu.average_one_vcpu_pct",
+        "memory.cgroup_average_bytes",
+        "memory.cgroup_peak_bytes",
+        "io.read_iops",
+        "io.write_iops",
+        "io.read_bytes",
+        "io.write_bytes",
+        "io.physical_host_write_bytes",
+        "io.write_latency_seconds",
+        "io.fsync_latency_seconds",
+        "disk.data_bytes",
+        "disk.queue_bytes",
+        "disk.backup_bytes",
+        "disk.free_start_bytes",
+        "disk.free_end_bytes",
+        "disk.peak_used_bytes",
+        "latency.write_seconds",
+        "latency.query_main_seconds",
+        "latency.query_day_seconds",
+        "latency.query_year_seconds",
+        "latency.alert_transition_seconds",
+        "latency.backup_seconds",
+        "latency.restore_seconds"
+      ],
+      "properties": {
+        "cpu.total_seconds": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in s."
+        },
+        "cpu.average_one_vcpu_pct": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in %."
+        },
+        "memory.cgroup_peak_bytes": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in bytes."
+        },
+        "io.read_iops": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in IOPS."
+        },
+        "io.write_iops": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in IOPS."
+        },
+        "io.read_bytes": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in bytes."
+        },
+        "io.write_bytes": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in bytes."
+        },
+        "io.physical_host_write_bytes": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in bytes."
+        },
+        "io.write_latency_seconds": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in s."
+        },
+        "io.fsync_latency_seconds": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in s."
+        },
+        "disk.data_bytes": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in bytes."
+        },
+        "disk.queue_bytes": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in bytes."
+        },
+        "disk.backup_bytes": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in bytes."
+        },
+        "disk.free_start_bytes": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in bytes."
+        },
+        "disk.free_end_bytes": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in bytes."
+        },
+        "disk.peak_used_bytes": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in bytes."
+        },
+        "latency.write_seconds": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in s."
+        },
+        "latency.query_main_seconds": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in s."
+        },
+        "latency.query_day_seconds": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in s."
+        },
+        "latency.query_year_seconds": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in s."
+        },
+        "latency.alert_transition_seconds": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in s."
+        },
+        "latency.backup_seconds": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in s."
+        },
+        "latency.restore_seconds": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in s."
+        },
+        "memory.cgroup_average_bytes": {
+          "$ref": "#/$defs/measurement",
+          "description": "Measurement in bytes."
+        }
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/measurement"
+      }
+    },
+    "correctness": {
+      "type": "object",
+      "required": [
+        "scheduled_jobs_expected",
+        "scheduled_jobs_observed",
+        "scheduled_jobs_missed",
+        "samples_expected",
+        "samples_observed",
+        "samples_missing",
+        "samples_duplicate",
+        "samples_stale",
+        "labels_equal",
+        "timestamps_equal",
+        "values_equal",
+        "rollups_equal",
+        "alerts_equal",
+        "restore_equal"
+      ],
+      "properties": {
+        "samples_expected": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "samples_observed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "samples_missing": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "samples_duplicate": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "samples_stale": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "labels_equal": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "timestamps_equal": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "values_equal": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "rollups_equal": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "alerts_equal": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "restore_equal": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "scheduled_jobs_expected": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scheduled_jobs_observed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scheduled_jobs_missed": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "phase": {
+      "type": "string",
+      "enum": [
+        "elimination",
+        "steady_state",
+        "outage_recovery",
+        "queue_saturation",
+        "rollup_restart",
+        "snmp",
+        "alerting",
+        "backup_restore"
+      ]
+    },
+    "acceptance": {
+      "type": "object",
+      "required": [
+        "performance_targets_pass",
+        "data_correctness_pass",
+        "zero_missed_jobs",
+        "queue_limit_enforced",
+        "physical_io_verified",
+        "all_hard_gates_pass",
+        "decision_rationale"
+      ],
+      "properties": {
+        "performance_targets_pass": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "data_correctness_pass": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "zero_missed_jobs": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "queue_limit_enforced": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "physical_io_verified": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "all_hard_gates_pass": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "decision_rationale": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "measurement": {
+      "type": "object",
+      "required": [
+        "value",
+        "unit",
+        "method",
+        "verification"
+      ],
+      "properties": {
+        "value": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "unit": {
+          "type": "string",
+          "enum": [
+            "%",
+            "IOPS",
+            "bytes",
+            "s"
+          ]
+        },
+        "method": {
+          "type": "string"
+        },
+        "verification": {
+          "type": "string",
+          "enum": [
+            "verified",
+            "unverified",
+            "not_available"
+          ]
+        },
+        "p50": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "p95": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "p99": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

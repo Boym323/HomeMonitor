@@ -17,16 +17,12 @@ the VictoriaMetrics Community adapter.
   failures are recorded as collector health separately from device health.
 - Counters are stored as observed cumulative values. A decrease is a reset;
   rates must not bridge it. Gauge rollups retain min, max, sum, and count.
-- Without ingestion deduplication, duplicate observations remain distinct:
-  VictoriaMetrics Community preserves repeated samples with the same timestamp
-  as separate raw values, and min/max/sum/count rollups count each accepted
-  value. The repository's VictoriaMetrics systemd example now enables both
-  `-streamAggr.dedupInterval=1ms` (before aggregation/storage) and
-  `-dedup.minScrapeInterval=1ms` (query and background-merge deduplication), so exact
-  same-series retry timestamps are intended to be idempotent at 1 ms resolution.
-  Distinct observations of one series in the same 1 ms bucket are also
-  coalesced; the configured collector intervals are much wider, but the
-  trade-off must remain documented.
+- The repository's VictoriaMetrics service example does not configure
+  stream-aggregation deduplication. Repeated observations can therefore be
+  counted more than once by rollups. It enables only
+  `-dedup.minScrapeInterval=1ms` for query and background-merge deduplication
+  of raw samples at that resolution; this does not make stream rollups
+  idempotent and does not provide exactly-once delivery.
 - Stream aggregation can reject late samples after a bucket closes. HomeMonitor
   retains the raw input and checks every expected rollup timestamp; a missing
   bucket makes the graph query fall back to raw samples. This avoids presenting
@@ -34,10 +30,9 @@ the VictoriaMetrics Community adapter.
 - For retained data, the API compares raw sample counts with aggregated
   `count_samples` for each output interval and falls back to raw queries when
   they differ. This detects late observations omitted from an existing rollup
-  window and retry duplicates that appear in a rollup but are deduplicated in
-  raw query results. Stream-aggregation dedup state is not persisted across a
-  VictoriaMetrics restart, however, so a replay after restart may be accepted
-  again. The count comparison is unavailable after raw retention expires; that
+  window. Query-time raw deduplication can make raw counts differ from rollup
+  counts when retries are present. A replay after restart may be counted again
+  by stream aggregation. The count comparison is unavailable after raw retention expires; that
   case remains an acceptance/design limit, and at-least-once delivery is not an
   exactly-once guarantee.
 - The deduplication order and interval semantics are documented in the
