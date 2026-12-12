@@ -42,9 +42,10 @@ def create(data: Path, config: Path, output: Path, victoria_data: Path | None = 
         raise ValueError("backup input root cannot be a symlink")
     if victoria_data is None:
         raise ValueError("VictoriaMetrics data directory is required for a complete backup")
-    data, config, victoria_data, output = data.resolve(), config.resolve(), victoria_data.resolve(), output.resolve()
-    if output.exists() or output.parent.is_symlink():
+    output = Path(os.path.abspath(output))
+    if output.exists() or output.is_symlink() or any(parent.is_symlink() for parent in output.parents):
         raise ValueError("output must be a new file in a real directory")
+    data, config, victoria_data = data.resolve(), config.resolve(), victoria_data.resolve()
     inputs = (data, config, victoria_data)
     if len(set(inputs)) != len(inputs):
         raise ValueError("backup inputs must be distinct directories")

@@ -14,6 +14,21 @@ spec.loader.exec_module(backup_dev)
 
 
 class BackupTest(unittest.TestCase):
+    def test_create_rejects_output_under_symlinked_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data, config, vm = root / "data", root / "config", root / "vm"
+            data.mkdir(); config.mkdir(); vm.mkdir()
+            real_output = root / "real-output"
+            real_output.mkdir()
+            alias = root / "output-alias"
+            alias.symlink_to(real_output, target_is_directory=True)
+            output = alias / "backup.tar.gz"
+            with self.assertRaisesRegex(ValueError, "output"):
+                backup_dev.create(data, config, output, vm)
+            self.assertFalse((real_output / "backup.tar.gz").exists())
+            self.assertEqual(list(real_output.glob(".homemonitor-backup-*")), [])
+
     def test_create_rejects_special_file_before_publishing(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

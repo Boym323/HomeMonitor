@@ -375,10 +375,11 @@ members, is created mode 0600, and applies the same 1 GiB compressed and
 uncompressed limits and 100,000-member limit during creation and restore.
 Creation publishes the archive only after closing and checking it. Restore
 verifies into a private staging directory and renames it into place only after
-the manifest matches. Both operations preserve at least 2 GiB free space. Use an encrypted, access-controlled backup
-destination according to the host's security policy; this script does not
-encrypt data. Check free disk before creating an archive because temporary
-space is needed.
+the manifest matches. The backup output must be a new path without symlinked
+parent components. Both operations preserve at least 2 GiB free space. Use an
+encrypted, access-controlled backup destination according to the host's
+security policy; this script does not encrypt data. Check free disk before
+creating an archive because temporary space is needed.
 
 Restore only into a new empty isolated directory, for example:
 
