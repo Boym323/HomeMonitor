@@ -232,6 +232,17 @@ func TestQueueUncertainDropCountPersistenceIsVisible(t *testing.T) {
 	if err := q.Run(context.Background()); !errors.Is(err, ErrUncertain) {
 		t.Fatalf("queue permitted delivery after uncertain drop persistence: %v", err)
 	}
+	if err := q.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(q.dir, 1, &recordingWriter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if status := reopened.Status(); !status.Uncertain || status.DroppedBatches != 1 {
+		t.Fatalf("restart forgot uncertain loss accounting: %+v", status)
+	}
 }
 
 func TestQueuePersistsDroppedBatchCountAcrossRestart(t *testing.T) {

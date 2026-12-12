@@ -169,6 +169,15 @@ func (q *Queue) load() error {
 			q.dropped = binary.BigEndian.Uint64(data)
 			continue
 		}
+		if name == ".uncertain" {
+			data, err := os.ReadFile(path)
+			if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 || err != nil || string(data) != "drop counter durability is uncertain\n" {
+				return errors.New("metric queue uncertainty marker is invalid")
+			}
+			q.uncertain = true
+			q.lastError = true
+			continue
+		}
 		seq, parseErr := strconv.ParseUint(strings.TrimSuffix(name, ".batch"), 10, 64)
 		if !strings.HasSuffix(name, ".batch") || parseErr != nil || fmt.Sprintf("%020d.batch", seq) != name || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
 			return errors.New("unexpected metric queue entry")
@@ -296,6 +305,7 @@ func (q *Queue) Write(ctx context.Context, samples []series.Sample) error {
 		if err := q.persistDroppedLocked(); err != nil {
 			q.uncertain = true
 			q.lastError = true
+			q.persistDropUncertaintyLocked()
 			select {
 			case q.notify <- struct{}{}:
 			default:
@@ -386,6 +396,38 @@ func (q *Queue) persistDroppedLocked() error {
 		return err
 	}
 	return q.syncDir(q.dir)
+}
+
+func (q *Queue) persistDropUncertaintyLocked() {
+	const marker = "drop counter durability is uncertain\n"
+	tmp, err := os.CreateTemp(q.dir, ".tmp-uncertain-")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	if tmp.Chmod(0600) != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if n, writeErr := io.WriteString(tmp, marker); writeErr != nil || n != len(marker) {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if tmp.Sync() != nil || tmp.Close() != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if os.Rename(tmpName, filepath.Join(q.dir, ".uncertain")) != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	// This is a best-effort recovery barrier. The original directory sync
+	// already failed, so a failed second sync must not hide that uncertainty
+	// from the live process or replace the original Write error.
+	_ = q.syncDir(q.dir)
 }
 
 func (q *Queue) Run(ctx context.Context) error {
