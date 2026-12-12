@@ -223,11 +223,11 @@ def main() -> None:
         request(base, "/api/v1/import/prometheus", body=line.encode())
 
     outputs = {
-        "minimum": gauge + f":{args.interval}_min",
-        "maximum": gauge + f":{args.interval}_max",
-        "sum": gauge + f":{args.interval}_sum_samples",
-        "count": gauge + f":{args.interval}_count_samples",
-        "counter_delta": counter + f":{args.interval}_increase_prometheus",
+        "minimum": gauge + f":{args.interval}_by_device_min",
+        "maximum": gauge + f":{args.interval}_by_device_max",
+        "sum": gauge + f":{args.interval}_by_device_sum_samples",
+        "count": gauge + f":{args.interval}_by_device_count_samples",
+        "counter_delta": counter + f":{args.interval}_by_device_increase_prometheus",
     }
     expected = {"minimum": 5, "maximum": 20, "sum": 50, "count": 4, "counter_delta": 18}
     deadline = time.monotonic() + args.wait_seconds

@@ -13,6 +13,12 @@ import (
 	"time"
 )
 
+func TestRollupMetricNameIncludesConfiguredIdentityLabels(t *testing.T) {
+	if got, want := rollupMetricName("temperature_celsius", "5m", "min"), "temperature_celsius:5m_by_device_homemonitor_unit_min"; got != want {
+		t.Fatalf("unexpected grouped rollup name: got %q want %q", got, want)
+	}
+}
+
 type fakeQuery struct {
 	mu             sync.Mutex
 	query          string
@@ -33,7 +39,7 @@ func (f *coverageQuery) QueryRange(_ context.Context, q string, from, to time.Ti
 	f.queries = append(f.queries, q)
 	f.mu.Unlock()
 	values := [][]any{{float64(to.Unix()), "7"}}
-	if strings.Contains(q, `__name__="temperature_celsius:5m_`) {
+	if strings.Contains(q, `__name__="temperature_celsius:5m_by_device_homemonitor_unit_`) {
 		values = [][]any{{float64(to.Add(-5 * time.Minute).Unix()), "5"}}
 	}
 	data, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{map[string]any{"metric": map[string]string{"device": "dev-1", "homemonitor_kind": "gauge"}, "values": values}}}})
@@ -133,11 +139,11 @@ func (q *missingInteriorRollupQuery) QueryRange(_ context.Context, query string,
 	if strings.HasPrefix(query, "min_over_time({__name__=\"temperature_celsius\",") {
 		q.rawFallback = true
 	}
-	name := "temperature_celsius:5m_sum_samples"
+	name := "temperature_celsius:5m_by_device_homemonitor_unit_sum_samples"
 	if strings.HasPrefix(query, "min_over_time") {
-		name = "temperature_celsius:5m_min"
+		name = "temperature_celsius:5m_by_device_homemonitor_unit_min"
 	} else if strings.HasPrefix(query, "max_over_time") {
-		name = "temperature_celsius:5m_max"
+		name = "temperature_celsius:5m_by_device_homemonitor_unit_max"
 	}
 	values := make([][]any, 0)
 	for i, at := 0, from; !at.After(to); i, at = i+1, at.Add(step) {
@@ -171,7 +177,7 @@ func (q *incompleteWindowQuery) QueryRange(_ context.Context, query string, from
 		q.rawFallback = true
 	}
 	value := "7"
-	if strings.HasPrefix(query, "count_over_time({__name__=\"temperature_celsius:5m_count_samples\"") {
+	if strings.HasPrefix(query, "count_over_time({__name__=\"temperature_celsius:5m_by_device_homemonitor_unit_count_samples\"") {
 		value = "1"
 	}
 	if strings.Contains(query, " - count_over_time(") {
@@ -204,7 +210,7 @@ func (q *incompleteCounterWindowQuery) QueryRange(_ context.Context, query strin
 		q.rawFallback = true
 	}
 	value := "7"
-	if strings.HasPrefix(query, "count_over_time({__name__=\"network_bytes_total:5m_increase_prometheus\"") {
+	if strings.HasPrefix(query, "count_over_time({__name__=\"network_bytes_total:5m_by_device_homemonitor_unit_increase_prometheus\"") {
 		value = "1"
 	}
 	if strings.Contains(query, " - count_over_time(") {
@@ -266,12 +272,12 @@ func TestMetricsKeepsWideRangeStepsWithinStorageLimit(t *testing.T) {
 type splitRollupQuery struct{}
 
 func (splitRollupQuery) QueryRange(_ context.Context, q string, from, to time.Time, step time.Duration) ([]byte, error) {
-	name, value := "temperature_celsius:5m_sum_samples", "5"
+	name, value := "temperature_celsius:5m_by_device_homemonitor_unit_sum_samples", "5"
 	switch {
 	case strings.HasPrefix(q, "min_over_time"):
-		name, value = "temperature_celsius:5m_min", "2"
+		name, value = "temperature_celsius:5m_by_device_homemonitor_unit_min", "2"
 	case strings.HasPrefix(q, "max_over_time"):
-		name, value = "temperature_celsius:5m_max", "8"
+		name, value = "temperature_celsius:5m_by_device_homemonitor_unit_max", "8"
 	}
 	points := make([][]any, 0)
 	for i, at := 0, from; !at.After(to); i, at = i+1, at.Add(step) {
@@ -423,7 +429,7 @@ func TestMetricsBoundsAndBuildsSafeQuery(t *testing.T) {
 	for stat, output := range map[string]string{"min_over_time": "min", "sum_over_time": "sum_samples", "max_over_time": "max"} {
 		found := false
 		for _, query := range queries {
-			if strings.HasPrefix(query, stat+"({__name__=\"temperature_celsius:5m_"+output+"\",device=\"dev-1\",homemonitor_kind=\"gauge\"}[5m0s])") {
+			if strings.HasPrefix(query, stat+"({__name__=\"temperature_celsius:5m_by_device_homemonitor_unit_"+output+"\",device=\"dev-1\",homemonitor_kind=\"gauge\"}[5m0s])") {
 				found = true
 			}
 		}
@@ -518,10 +524,10 @@ func TestCounterGraphUsesResetAwareIncrease(t *testing.T) {
 	foundCounterDelta := false
 	foundSampleCompleteness := false
 	for _, query := range queries {
-		if strings.HasPrefix(query, "sum_over_time({__name__=\"network_bytes_total:5m_increase_prometheus\",device=\"router\",homemonitor_kind=\"counter\"}[5m0s])") {
+		if strings.HasPrefix(query, "sum_over_time({__name__=\"network_bytes_total:5m_by_device_homemonitor_unit_increase_prometheus\",device=\"router\",homemonitor_kind=\"counter\"}[5m0s])") {
 			foundCounterDelta = true
 		}
-		if strings.Contains(query, `network_bytes_total:5m_count_samples`) && strings.Contains(query, `count_over_time({__name__="network_bytes_total"`) {
+		if strings.Contains(query, `network_bytes_total:5m_by_device_homemonitor_unit_count_samples`) && strings.Contains(query, `count_over_time({__name__="network_bytes_total"`) {
 			foundSampleCompleteness = true
 		}
 	}
@@ -560,7 +566,7 @@ func TestAdaptiveRollupIntervalSelection(t *testing.T) {
 		}
 	}
 	queries := aggregatedGraphQueries(func(name string) string { return `{__name__="` + name + `"}` }, "network_bytes_total", "counter", "24h", 24*time.Hour)
-	if got := queries["avg"]; !strings.Contains(got, `network_bytes_total:24h_increase_prometheus`) {
+	if got := queries["avg"]; !strings.Contains(got, `network_bytes_total:24h_by_device_homemonitor_unit_increase_prometheus`) {
 		t.Fatalf("24-hour counter query does not use the daily aggregate: %s", got)
 	}
 }

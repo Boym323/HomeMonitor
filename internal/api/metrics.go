@@ -194,23 +194,27 @@ func rollupInterval(step time.Duration) string {
 	}
 }
 
+func rollupMetricName(metric, interval, output string) string {
+	return metric + ":" + interval + "_by_device_homemonitor_unit_" + output
+}
+
 func aggregatedGraphQueries(selector func(string) string, metric, kind, interval string, step time.Duration) map[string]string {
 	window := step.String()
-	countSamples := selector(metric + ":" + interval + "_count_samples")
+	countSamples := selector(rollupMetricName(metric, interval, "count_samples"))
 	rawSamples := selector(metric)
 	completeness := "sum_over_time(" + countSamples + "[" + window + "]) - count_over_time(" + rawSamples + "[" + window + "])"
 	if kind == "counter" {
-		counterDelta := selector(metric + ":" + interval + "_increase_prometheus")
+		counterDelta := selector(rollupMetricName(metric, interval, "increase_prometheus"))
 		return map[string]string{
 			"avg":          "sum_over_time(" + counterDelta + "[" + window + "])",
 			"coverage":     "count_over_time(" + counterDelta + "[" + window + "])",
 			"completeness": completeness,
 		}
 	}
-	minimum := selector(metric + ":" + interval + "_min")
-	maximum := selector(metric + ":" + interval + "_max")
-	sum := selector(metric + ":" + interval + "_sum_samples")
-	count := selector(metric + ":" + interval + "_count_samples")
+	minimum := selector(rollupMetricName(metric, interval, "min"))
+	maximum := selector(rollupMetricName(metric, interval, "max"))
+	sum := selector(rollupMetricName(metric, interval, "sum_samples"))
+	count := selector(rollupMetricName(metric, interval, "count_samples"))
 	return map[string]string{
 		"min":          "min_over_time(" + minimum + "[" + window + "])",
 		"avg":          "sum_over_time(" + sum + "[" + window + "]) / sum_over_time(" + count + "[" + window + "])",
