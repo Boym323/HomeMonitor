@@ -68,7 +68,9 @@ def request(base: str, path: str, query: dict[str, str] | None = None, body: byt
         url += "?" + urlencode(query)
     headers = {"Content-Type": "text/plain; version=0.0.4"} if body else {}
     with _open_request(Request(url, data=body, headers=headers), timeout=5) as response:
-        data = response.read(2 << 20)
+        data = response.read((2 << 20) + 1)
+        if len(data) > 2 << 20:
+            raise RuntimeError("VictoriaMetrics response exceeds 2 MiB")
         if response.status < 200 or response.status >= 300:
             raise RuntimeError(f"VictoriaMetrics returned HTTP {response.status}")
         return data

@@ -31,6 +31,13 @@ def _fake_opener(*responses):
 
 
 class ExportedPointsTest(unittest.TestCase):
+    def test_vm_export_response_over_limit_is_rejected(self):
+        response = _http_response(b"x" * ((2 << 20) + 1))
+        with patch.object(ACCEPTANCE, "_open_request", return_value=response):
+            with self.assertRaisesRegex(RuntimeError, "response exceeds 2 MiB"):
+                ACCEPTANCE.request("http://127.0.0.1:8428", "/api/v1/export")
+        response.read.assert_called_once_with((2 << 20) + 1)
+
     def test_http_requests_disable_proxies_and_redirects(self):
         vm_response = _http_response(b"accepted")
         api_response = _http_response(
