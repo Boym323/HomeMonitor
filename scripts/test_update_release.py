@@ -128,6 +128,69 @@ class UpdateReleaseTest(unittest.TestCase):
         self.assertEqual((self.root / "current").resolve(), self.previous)
         self.assertEqual(self.runner.call_count, 2)
 
+    def test_poller_update_rolls_back_when_a_due_collector_has_not_resumed(self):
+        now = datetime.now(timezone.utc)
+        previous_time = now - timedelta(minutes=2)
+
+        def collector(last_run, last_success):
+            return {
+                "last_run": last_run.isoformat(), "last_success": last_success.isoformat(),
+                "queue_lag_ms": 0, "failures": 0, "running": False,
+                "collector_error": False, "storage_error": False,
+                "sample_count": 1, "missed_runs": 0, "queue_saturated": 0,
+            }
+
+        baseline = {
+            "collectors": {
+                "first": collector(previous_time, previous_time),
+                "second": collector(previous_time, previous_time),
+            },
+            "metric_queue": queue_status(previous_time.isoformat()),
+            "incident_journal_error": False,
+        }
+        checkpoint = {
+            "saved_at": previous_time.isoformat(),
+            "tasks": [
+                {"id": task_id, "next_run": (now - timedelta(seconds=30)).isoformat(), "status": {
+                    "failures": 0, "missed_runs": 0, "queue_saturated": 0,
+                    "collector_error": False, "storage_error": False,
+                }}
+                for task_id in ("first", "second")
+            ],
+        }
+        self.health.side_effect = lambda _url: True
+        self.status_check.side_effect = lambda _url: True
+        self.runtime_status_reader.return_value = baseline
+        self.checkpoint_check.return_value = checkpoint
+
+        def live_status(_url):
+            completed = datetime.now(timezone.utc)
+            second = collector(previous_time, previous_time)
+            if (self.root / "current").resolve() == self.previous:
+                second = collector(completed, completed)
+            return {
+                "collectors": {
+                    "first": collector(completed, completed),
+                    "second": second,
+                },
+                "metric_queue": queue_status(completed.isoformat()),
+                "incident_journal_error": False,
+            }
+
+        with patch.object(deploy_update, "_read_runtime_status", side_effect=live_status):
+            with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
+                update_release(
+                    self.root, self.candidate, "homemonitor-poller.service",
+                    "http://127.0.0.1:8080/healthz", "http://127.0.0.1:8080/api/v1/status",
+                    timeout=0.01, config_path="synthetic-config.yaml", data_dir=str(self.data_dir),
+                    minimum_free_bytes=0, runner=self.runner, health_check=self.health,
+                    status_check=self.status_check, candidate_check=self.candidate_check,
+                    checkpoint_check=self.checkpoint_check, collection_check=None,
+                    runtime_status_reader=self.runtime_status_reader,
+                )
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.assertEqual(self.runner.call_count, 2)
+
     def test_poller_readiness_receives_pre_handoff_schedule_baseline(self):
         checkpoint = {"tasks": [{
             "id": "synthetic", "status": {"missed_runs": 2, "queue_saturated": 0},
