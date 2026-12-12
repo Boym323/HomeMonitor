@@ -129,6 +129,24 @@ func openQueueLockFile(path string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), path), nil
 }
 
+func readQueueFile(path string, maxBytes int64) ([]byte, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(fd), path)
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > maxBytes {
+		return nil, errors.New("metric queue file is not regular or exceeds its limit")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	if err != nil || int64(len(data)) > maxBytes {
+		return nil, errors.New("metric queue file cannot be read within its limit")
+	}
+	return data, nil
+}
+
 func ensureQueueDirectory(dir string, syncDir func(string) error) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -187,7 +205,7 @@ func (q *Queue) load() error {
 				if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 || info.Size() != 8 {
 					return errors.New("metric queue drop count is invalid")
 				}
-				data, err := os.ReadFile(path)
+				data, err := readQueueFile(path, 8)
 				if err != nil || len(data) != 8 {
 					return errors.New("metric queue drop count cannot be read")
 				}
@@ -198,7 +216,7 @@ func (q *Queue) load() error {
 				if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 || info.Size() != int64(len(uncertaintyMarker)) {
 					return errors.New("metric queue uncertainty marker is invalid")
 				}
-				data, err := os.ReadFile(path)
+				data, err := readQueueFile(path, int64(len(uncertaintyMarker)))
 				if err != nil || string(data) != uncertaintyMarker {
 					return errors.New("metric queue uncertainty marker is invalid")
 				}
@@ -213,7 +231,7 @@ func (q *Queue) load() error {
 			if info.Size() < 1 || info.Size() > maxBatchBytes || q.pendingBytes+info.Size() > q.capacity {
 				return errors.New("metric queue record or capacity is invalid")
 			}
-			data, err := os.ReadFile(path)
+			data, err := readQueueFile(path, maxBatchBytes)
 			if err != nil {
 				return errors.New("metric queue record cannot be read")
 			}
@@ -539,7 +557,7 @@ func (q *Queue) peek() ([]series.Sample, entry, bool, error) {
 		return nil, entry{}, false, nil
 	}
 	item := q.entries[0]
-	data, err := os.ReadFile(filepath.Join(q.dir, item.name))
+	data, err := readQueueFile(filepath.Join(q.dir, item.name), maxBatchBytes)
 	if err != nil {
 		return nil, entry{}, false, errors.New("metric queue record disappeared")
 	}

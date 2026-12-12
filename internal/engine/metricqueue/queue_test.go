@@ -93,6 +93,21 @@ func TestOpenQueueLockDoesNotFollowSymlinks(t *testing.T) {
 	}
 }
 
+func TestReadQueueFileDoesNotFollowSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("synthetic"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "record.batch")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readQueueFile(link, 32); err == nil {
+		t.Fatal("queue record open followed a symlink")
+	}
+}
+
 func TestEncodeRecordPreservesJSONRecordFormat(t *testing.T) {
 	batch := record{EnqueuedAt: time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC), Samples: fixtureBatch()}
 	want, err := json.Marshal(batch)
