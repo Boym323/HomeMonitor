@@ -51,6 +51,73 @@ jobs:
       - run: python3 --version
       - run: python3 -m unittest discover -s scripts -p 'test_*.py'
 
+  vm_acceptance:
+    name: VictoriaMetrics stream acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Download pinned VictoriaMetrics Community binary
+        run: |
+          archive="$RUNNER_TEMP/victoria-metrics.tar.gz"
+          curl --fail --location --silent --show-error --max-time 90 \
+            https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/v1.158.0/victoria-metrics-linux-amd64-v1.158.0.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' 'e79ed8a7f4c83d5ec11f14e701120ed79d6724a8d613b82c3bcc1505edb0c311' "$archive" | sha256sum --check --status
+          tar -xzf "$archive" -C "$RUNNER_TEMP" victoria-metrics-prod
+      - name: Run isolated replay and rollup acceptance
+        run: |
+          vm="$RUNNER_TEMP/victoria-metrics-prod"
+          data="$RUNNER_TEMP/vm-data"
+          config="$RUNNER_TEMP/aggregation.yaml"
+          mkdir -m 700 "$data"
+          cat > "$config" <<'EOF'
+          - match: '{homemonitor_kind="gauge"}'
+            interval: 10s
+            enable_windows: true
+            outputs: [min, max, sum_samples, count_samples]
+          - match: '{homemonitor_kind="counter"}'
+            interval: 10s
+            enable_windows: true
+            outputs: [increase_prometheus, count_samples]
+          EOF
+          "$vm" \
+            -storageDataPath="$data" \
+            -httpListenAddr=127.0.0.1:18428 \
+            -retentionPeriod=1d \
+            -streamAggr.config="$config" \
+            -streamAggr.keepInput \
+            -streamAggr.dedupInterval=1ms \
+            -dedup.minScrapeInterval=1ms \
+            -loggerLevel=ERROR > "$RUNNER_TEMP/vm.log" 2>&1 &
+          vm_pid=$!
+          cleanup() {
+            kill "$vm_pid" 2>/dev/null || true
+            wait "$vm_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          ready=0
+          for attempt in $(seq 1 60); do
+            if ! kill -0 "$vm_pid" 2>/dev/null; then
+              cat "$RUNNER_TEMP/vm.log"
+              exit 1
+            fi
+            if curl --fail --silent --max-time 1 http://127.0.0.1:18428/health >/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            cat "$RUNNER_TEMP/vm.log"
+            exit 1
+          fi
+          python3 scripts/test-vm-stream-aggregation.py \
+            --url http://127.0.0.1:18428 \
+            --confirm-disposable-vm \
+            --interval 10s \
+            --wait-seconds 45
+
   secrets:
     name: Secret scan
     runs-on: ubuntu-latest

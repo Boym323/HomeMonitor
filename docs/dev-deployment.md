@@ -146,9 +146,12 @@ persistent data directory must already exist with private permissions; the
 helper does not create it or alter its contents. Candidate and previous
 releases must declare matching metric-queue, scheduler-checkpoint, and
 incident-journal schema versions; incompatible data changes need a separately
-reviewed migration. The symlink
-is changed atomically and only the named service is restarted. A failed restart
-or unhealthy candidate restores the previous link, restarts that service, and
+reviewed migration. The symlink is changed atomically and only the named
+service is changed. If that service is active, the helper stops it, verifies
+that systemd reports a completed stop and a successful process result, then
+starts the candidate. A failed old-process stop is treated as an update failure
+even when `systemctl restart` would mask the exit status. A failed start or
+unhealthy candidate restores the previous link, restarts that service, and
 checks both process health and a readable poller status with a certain metric
 queue; it returns failure even when rollback succeeds. For a combined or poller
 restart, the helper also requires `scheduler-state.json` to contain a valid,
@@ -216,6 +219,14 @@ check remains pending until it can run against an isolated instance.
 Use a shorter interval and wait only with a separate throwaway instance whose
 config is adjusted to that interval. This check does not alter a production
 instance or prove long-term resource sizing.
+
+GitHub CI runs the same replay and rollup check against a disposable vmsingle
+using a 10-second synthetic rule. The workflow downloads the pinned VictoriaMetrics
+Community v1.158.0 Linux amd64 archive and verifies its SHA-256 before execution.
+The instance binds only to runner loopback, uses temporary storage, and is stopped
+when the job exits. This verifies protocol and aggregation behavior remotely; it
+does not replace acceptance against the deployed DEV version or test late-window
+replay, API fallback, restart, or long-term resource use.
 
 ## Short six-rule rollup benchmark
 
