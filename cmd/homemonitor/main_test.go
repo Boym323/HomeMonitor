@@ -18,6 +18,7 @@ import (
 	"github.com/Boym323/HomeMonitor/internal/config"
 	"github.com/Boym323/HomeMonitor/internal/engine"
 	"github.com/Boym323/HomeMonitor/internal/engine/metricqueue"
+	"github.com/Boym323/HomeMonitor/internal/series"
 )
 
 func TestShutdownWaitsForSchedulerAndHTTP(t *testing.T) {
@@ -78,10 +79,51 @@ func TestShutdownWaitsForSchedulerAndHTTP(t *testing.T) {
 	}
 }
 
+type checkpointFailingStore struct{}
+
+func (checkpointFailingStore) Load() (engine.Checkpoint, error) { return engine.Checkpoint{}, nil }
+func (checkpointFailingStore) Save(engine.Checkpoint) error {
+	return errors.New("synthetic checkpoint sync failure")
+}
+
+type idleCollector struct{}
+
+func (idleCollector) Collect(context.Context, string) ([]series.Sample, error) { return nil, nil }
+
+type idleSink struct{}
+
+func (idleSink) Write(context.Context, []series.Sample) error { return nil }
+
 func TestQuiesceSchedulerReturnsCheckpointFailure(t *testing.T) {
-	err := quiesceScheduler(&engine.Scheduler{})
-	if err == nil || !strings.Contains(err.Error(), "scheduler quiesce failed; planned handoff is not checkpointed") {
-		t.Fatalf("quiesceScheduler() error = %v, want scheduler handoff failure", err)
+	scheduler := &engine.Scheduler{
+		Tasks: []engine.Task{{ID: "synthetic", Target: "synthetic", Interval: time.Minute, Timeout: time.Second, Collector: idleCollector{}}},
+		Sink:  idleSink{}, Workers: 1, StateStore: checkpointFailingStore{},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- scheduler.Run(ctx) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		err := quiesceScheduler(scheduler)
+		if err != nil && strings.Contains(err.Error(), "synthetic checkpoint sync failure") {
+			if !strings.Contains(err.Error(), "planned handoff is not checkpointed") {
+				t.Fatalf("quiesceScheduler() error = %v, want checkpoint failure", err)
+			}
+			break
+		}
+		if err != nil && !strings.Contains(err.Error(), "scheduler is not running") {
+			t.Fatalf("quiesceScheduler() error = %v, want checkpoint failure", err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("quiesce unexpectedly succeeded despite checkpoint sync failure")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(time.Second):
+		t.Fatal("scheduler did not stop after failed handoff")
 	}
 }
 
