@@ -522,6 +522,15 @@ class UpdateReleaseTest(unittest.TestCase):
         self.assertEqual((self.root / "current").resolve(), self.previous)
         self.assertEqual(self.runner.call_count, 2)
 
+    def test_failed_rollback_restart_reports_required_operator_attention(self):
+        self.runner.side_effect = [SimpleNamespace(returncode=0), SimpleNamespace(returncode=1)]
+        self.health.side_effect = lambda _url: False
+        self.status_check.side_effect = lambda _url: False
+        with self.assertRaisesRegex(RuntimeError, "rollback requires attention"):
+            self.update()
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.assertEqual(self.runner.call_count, 2)
+
     def test_candidate_switch_directory_sync_failure_restores_previous_before_restart(self):
         self.health.side_effect = lambda _url: True
         self.status_check.side_effect = lambda _url: True
