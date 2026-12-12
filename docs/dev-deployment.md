@@ -92,6 +92,13 @@ combined unit.
 Templates and sanitized environment examples are included in build artifacts;
 review and install them only in a separately approved DEV change.
 
+The privileged transient-systemd suite in `scripts/test_systemd_runtime.py` is
+opt-in even when the caller is root. Normal `make check` skips it. To run it
+deliberately on an isolated test host, use
+`HOMEMONITOR_REQUIRE_SYSTEMD_RUNTIME=1 python3 -m unittest discover -s scripts -p 'test_systemd_runtime.py'`.
+It builds the service and creates, starts, and removes uniquely named transient
+units; keep this suite pending while the daily benchmark is active.
+
 Combined and poller-only processes acquire a nonblocking exclusive lock at
 `.poller.lock` in the private persistent data directory before opening the
 incident journal, metric queue, or scheduler checkpoint. A second poller using

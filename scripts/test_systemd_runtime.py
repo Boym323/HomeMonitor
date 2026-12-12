@@ -26,7 +26,21 @@ import deploy_update
 
 
 REPO = Path(__file__).resolve().parents[1]
-REQUIRED = os.environ.get("HOMEMONITOR_REQUIRE_SYSTEMD_RUNTIME") == "1"
+
+
+def runtime_tests_enabled():
+    return os.environ.get("HOMEMONITOR_REQUIRE_SYSTEMD_RUNTIME") == "1"
+
+
+class SystemdRuntimeGateTest(unittest.TestCase):
+    def test_systemd_runtime_requires_explicit_opt_in(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("HOMEMONITOR_REQUIRE_SYSTEMD_RUNTIME", None)
+            self.assertFalse(runtime_tests_enabled())
+        with mock.patch.dict(os.environ, {"HOMEMONITOR_REQUIRE_SYSTEMD_RUNTIME": "1"}):
+            self.assertTrue(runtime_tests_enabled())
+        with mock.patch.dict(os.environ, {"HOMEMONITOR_REQUIRE_SYSTEMD_RUNTIME": "true"}):
+            self.assertFalse(runtime_tests_enabled())
 
 
 def _write_synthetic_update_release(releases, name, port, response_code, *, stop_marker=None):
@@ -80,10 +94,10 @@ def _write_synthetic_update_release(releases, name, port, response_code, *, stop
 class SystemdRuntimeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if not runtime_tests_enabled():
+            raise unittest.SkipTest("set HOMEMONITOR_REQUIRE_SYSTEMD_RUNTIME=1 to run transient systemd integration tests")
         if os.geteuid() != 0:
-            if REQUIRED:
-                raise RuntimeError("the required transient systemd test must run as root")
-            raise unittest.SkipTest("transient systemd integration test requires root")
+            raise RuntimeError("the required transient systemd test must run as root")
         cls.privileged = []
         missing = [name for name in ("systemd-run", "systemctl", "go") if shutil.which(name) is None]
         if missing:
@@ -99,7 +113,7 @@ class SystemdRuntimeTest(unittest.TestCase):
 
     @classmethod
     def _unavailable(cls, reason):
-        if REQUIRED:
+        if runtime_tests_enabled():
             raise RuntimeError(reason)
         raise unittest.SkipTest(reason)
 
