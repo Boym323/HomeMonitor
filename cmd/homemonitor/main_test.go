@@ -78,6 +78,13 @@ func TestShutdownWaitsForSchedulerAndHTTP(t *testing.T) {
 	}
 }
 
+func TestQuiesceSchedulerReturnsCheckpointFailure(t *testing.T) {
+	err := quiesceScheduler(&engine.Scheduler{})
+	if err == nil || !strings.Contains(err.Error(), "scheduler quiesce failed; planned handoff is not checkpointed") {
+		t.Fatalf("quiesceScheduler() error = %v, want scheduler handoff failure", err)
+	}
+}
+
 func TestValidateConfigurationDoesNotContactSources(t *testing.T) {
 	valid := `collectors:
   - id: public-source

@@ -229,8 +229,9 @@ func runAll() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	workerErr := waitForStopOrWorkerFailure(stop, workerFailure)
-	quiesceScheduler(scheduler)
+	quiesceErr := quiesceScheduler(scheduler)
 	shutdownErr := shutdownService(server, cancelRun, workersDone, 10*time.Second)
+	shutdownErr = errors.Join(shutdownErr, quiesceErr)
 	if shutdownErr != nil {
 		log.Printf("graceful shutdown failed: %v", shutdownErr)
 	}
@@ -360,8 +361,9 @@ func runSeparated(mode string) {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	workerErr := waitForStopOrWorkerFailure(stop, workerFailure)
-	quiesceScheduler(scheduler)
+	quiesceErr := quiesceScheduler(scheduler)
 	shutdownErr := shutdownProcesses(server, controlServer, cancelRun, workersDone, 10*time.Second)
+	shutdownErr = errors.Join(shutdownErr, quiesceErr)
 	if shutdownErr != nil {
 		log.Printf("graceful shutdown failed: %v", shutdownErr)
 	}
@@ -436,15 +438,16 @@ func newPoller(vmURL string) (*engine.Scheduler, *alerts.Processor, *metricqueue
 	return scheduler, alertProcessor, metricQueue, configVersion, nil
 }
 
-func quiesceScheduler(scheduler *engine.Scheduler) {
+func quiesceScheduler(scheduler *engine.Scheduler) error {
 	if scheduler == nil {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := scheduler.Quiesce(ctx); err != nil {
-		log.Printf("scheduler quiesce failed; planned handoff is not checkpointed: %v", err)
+		return fmt.Errorf("scheduler quiesce failed; planned handoff is not checkpointed: %w", err)
 	}
+	return nil
 }
 
 func superviseWorkers(ctx context.Context, workers ...<-chan error) (<-chan error, <-chan error) {
