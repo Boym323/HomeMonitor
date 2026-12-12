@@ -1235,6 +1235,124 @@ func TestSeparatedAPIStartsWithoutPollerState(t *testing.T) {
 	}
 }
 
+func TestSeparatedAPIShutdownLeavesPollerAvailable(t *testing.T) {
+	if os.Getenv("HOMEMONITOR_TEST_API_POLLERS_HELPER") == "api" {
+		os.Setenv("HOMEMONITOR_PROCESS_MODE", "api")
+		runSeparated("api")
+		return
+	}
+	if os.Getenv("HOMEMONITOR_TEST_API_POLLERS_HELPER") == "poller" {
+		runSeparated("poller")
+		return
+	}
+	dataDir := t.TempDir()
+	if err := os.Chmod(dataDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	socketDir := filepath.Join(dataDir, "control")
+	if err := os.Mkdir(socketDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	controlSocket := filepath.Join(socketDir, "control.sock")
+	vm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer vm.Close()
+	poller := exec.Command(os.Args[0], "-test.run=^TestSeparatedAPIShutdownLeavesPollerAvailable$")
+	poller.Env = []string{
+		"HOMEMONITOR_TEST_API_POLLERS_HELPER=poller",
+		"HOMEMONITOR_DATA_DIR=" + dataDir,
+		"HOMEMONITOR_CONTROL_SOCKET=" + controlSocket,
+		"HOMEMONITOR_VICTORIA_URL=" + vm.URL,
+	}
+	if err := poller.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if poller.ProcessState == nil {
+			_ = poller.Process.Kill()
+			_ = poller.Wait()
+		}
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if info, err := os.Lstat(controlSocket); err == nil && info.Mode()&os.ModeSocket != 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if info, err := os.Lstat(controlSocket); err != nil || info.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("poller control socket was not created: info=%v err=%v", info, err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	apiProcess := exec.Command(os.Args[0], "-test.run=^TestSeparatedAPIShutdownLeavesPollerAvailable$")
+	apiProcess.Env = []string{
+		"HOMEMONITOR_TEST_API_POLLERS_HELPER=api",
+		"HOMEMONITOR_LISTEN_ADDR=" + addr,
+		"HOMEMONITOR_VICTORIA_URL=" + vm.URL,
+		"HOMEMONITOR_CONTROL_SOCKET=" + controlSocket,
+	}
+	if err := apiProcess.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if apiProcess.ProcessState == nil {
+			_ = apiProcess.Process.Kill()
+			_ = apiProcess.Wait()
+		}
+	})
+	client := &http.Client{Timeout: 250 * time.Millisecond}
+	statusURL := "http://" + addr + "/api/v1/status"
+	deadline = time.Now().Add(2 * time.Second)
+	var response *http.Response
+	for time.Now().Before(deadline) {
+		response, err = client.Get(statusURL)
+		if err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("API did not read status from the running poller: %v", err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("API poller status code=%d want %d", response.StatusCode, http.StatusOK)
+	}
+	if err := apiProcess.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := apiProcess.Wait(); err != nil {
+		t.Fatalf("API process did not stop cleanly: %v", err)
+	}
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 250 * time.Millisecond}).DialContext(ctx, "unix", controlSocket)
+	}}
+	controlClient := &http.Client{Transport: transport, Timeout: time.Second}
+	defer transport.CloseIdleConnections()
+	response, err = controlClient.Get("http://homemonitor/v1/healthz")
+	if err != nil {
+		t.Fatalf("poller stopped with API process: %v", err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("poller health after API shutdown=%d want %d", response.StatusCode, http.StatusOK)
+	}
+	if err := poller.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := poller.Wait(); err != nil {
+		t.Fatalf("poller did not stop cleanly: %v", err)
+	}
+}
+
 func TestPollerSIGTERMCheckpointsAndKeepsUndeliveredMetricBatch(t *testing.T) {
 	if os.Getenv("HOMEMONITOR_TEST_POLLER_HELPER") == "1" {
 		runSeparated("poller")
