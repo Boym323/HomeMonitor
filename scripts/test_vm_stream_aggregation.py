@@ -89,7 +89,7 @@ class ExportedPointsTest(unittest.TestCase):
             with self.subTest(rule=rule.splitlines()[0]):
                 self.assertRegex(rule, r"(?m)^  by: \[.*\bdevice\b.*\]")
                 self.assertRegex(rule, r"(?m)^  by: \[.*\bhomemonitor_unit\b.*\]")
-                self.assertRegex(rule, r"(?m)^  dedup_interval: 1s$")
+                self.assertNotRegex(rule, r"(?m)^  dedup_interval:")
 
     def test_parser_rejects_mismatched_values_and_timestamps(self):
         response = b'{"metric":{"device":"synthetic"},"values":[10],"timestamps":[]}\n'

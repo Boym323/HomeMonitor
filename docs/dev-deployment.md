@@ -184,9 +184,10 @@ levels (`min`, `max`, `sum_samples`, `count_samples`) and reset-aware counter
 increases, grouped by device and unit so output identities survive aggregation.
 VictoriaMetrics appends `_by_device_homemonitor_unit` to each derived metric;
 the graph API queries this same label-group suffix.
-Each rule uses a one-second input deduplication window; the global VM dedup
-interval stays unset so it does not schedule a 1ms aggregation flush loop. This
-is below the five-second minimum collector interval and coalesces exact retries.
+No stream aggregation dedup interval is configured: the global 1ms setting
+caused excessive dedup flushes, and a per-rule interval collapsed distinct
+samples in the disposable check. Storage-level dedup remains enabled for exact
+raw timestamps. It does not provide exactly-once semantics to stream rollups.
 `-streamAggr.keepInput` retains raw samples as well. The Go writer adds bounded
 `homemonitor_kind` and `homemonitor_unit` labels. The graph API
 selects a level from the requested range and can fall back to raw samples.
@@ -223,13 +224,12 @@ in the following interval because VictoriaMetrics discards its incomplete
 startup aggregation interval;
 the 660-second default covers the maximum wait for a 5-minute rule plus its
 deduplication and sample-write delays.
-The duplicate-replay case uses the per-rule dedup interval plus the storage
-`-dedup.minScrapeInterval=1ms` flag from `deploy/victoriametrics.service.example`;
-it expects repeated raw timestamp pairs to be stored once and excluded from
-gauge sum/count rollups. The harness waits just over one second between distinct
-samples for the same series so it models the dedup interval; exact retries are
-sent immediately. This runtime check remains pending until it can run against
-an isolated instance.
+The harness checks gauge/counter rollups from distinct samples and separately
+replays an unmatched raw series to verify storage-level exact timestamp dedup
+from the `-dedup.minScrapeInterval=1ms` flag in
+`deploy/victoriametrics.service.example`. This does not claim that a retried
+write is deduplicated before stream aggregation; duplicate influence on rollups
+remains an acceptance limitation.
 Use a shorter interval and wait only with a separate throwaway instance whose
 config is adjusted to that interval. This check does not alter a production
 instance or prove long-term resource sizing.

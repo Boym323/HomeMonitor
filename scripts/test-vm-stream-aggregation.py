@@ -207,23 +207,18 @@ def main() -> None:
     device = "synthetic-" + suffix
     gauge = "homemonitor_test_gauge_" + suffix
     counter = "homemonitor_test_counter_total_" + suffix
+    replay_metric = "homemonitor_test_replay_" + suffix
 
     # Keep samples in the current or next fixed window. A fixed five-second
     # offset can cross into an already closed window for short CI intervals.
     base_timestamp = complete_window_baseline_timestamp_ms(int(time.time() * 1000), interval_ms)
-    gauge_replayed_at = base_timestamp
-    counter_replayed_at = base_timestamp + 2500
     samples = [
-        (gauge, "gauge", 10, gauge_replayed_at),
-        # Simulate a queue retry after an ambiguous acknowledgement. VM's
-        # configured pre-aggregation deduplication must make this idempotent.
-        (gauge, "gauge", 10, gauge_replayed_at),
+        (gauge, "gauge", 10, base_timestamp),
         (gauge, "gauge", 20, base_timestamp + 1500),
         (gauge, "gauge", 5, base_timestamp + 3000),
         (gauge, "gauge", 15, base_timestamp + 4500),
         (counter, "counter", 100, base_timestamp + 1000),
-        (counter, "counter", 110, counter_replayed_at),
-        (counter, "counter", 110, counter_replayed_at),
+        (counter, "counter", 110, base_timestamp + 2500),
         (counter, "counter", 5, base_timestamp + 4000),
         (counter, "counter", 8, base_timestamp + 5500),
     ]
@@ -235,6 +230,13 @@ def main() -> None:
         line = f'{metric}{{device="{device}",homemonitor_kind="{kind}"}} {value} {timestamp}\n'
         request(base, "/api/v1/import/prometheus", body=line.encode())
         last_timestamp_by_metric[metric] = timestamp
+
+    # Test storage dedup on an unmatched raw series. Stream aggregation itself
+    # has no exactly-once dedup guarantee, so retries are not mixed into rollups.
+    replay_timestamp = base_timestamp + 7000
+    replay_line = f'{replay_metric}{{device="{device}",homemonitor_kind="replay"}} 42 {replay_timestamp}\n'.encode()
+    request(base, "/api/v1/import/prometheus", body=replay_line)
+    request(base, "/api/v1/import/prometheus", body=replay_line)
 
     outputs = {
         "minimum": gauge + f":{args.interval}_by_device_min",
@@ -265,11 +267,14 @@ def main() -> None:
     ])
     expected_counter = sorted([
         (base_timestamp + 1000, 100.0),
-        (counter_replayed_at, 110.0),
+        (base_timestamp + 2500, 110.0),
         (base_timestamp + 4000, 5.0), (base_timestamp + 5500, 8.0),
     ])
     if sorted(raw_gauge) != expected_gauge or sorted(raw_counter) != expected_counter:
         errors.append(f"raw samples were not kept: gauge={raw_gauge} counter={raw_counter}")
+    raw_replay = exported_points(base, replay_metric, device)
+    if raw_replay != [(replay_timestamp, 42.0)]:
+        errors.append(f"storage did not deduplicate exact raw replay: {raw_replay}")
     if any(not observed[name] for name in outputs):
         errors.append(f"available metric names: {exported_metric_names(base)}")
         errors.append(f"stream aggregation self-metrics: {stream_aggr_metrics(base)}")
