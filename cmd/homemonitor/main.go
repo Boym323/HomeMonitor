@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -295,14 +296,14 @@ func runSeparated(mode string) {
 				log.Printf("metric queue stopped: %v", err)
 			}
 		}()
-		workerFailure, workersDone = superviseWorkers(runCtx, schedulerDone, queueDone)
 		configPath := os.Getenv("HOMEMONITOR_CONFIG")
 		if configPath != "" {
 			go watchConfigFromVersion(runCtx, configPath, 2*time.Second, configVersion, func() error {
 				return reloadPollerConfig(runCtx, configPath, scheduler, alertProcessor)
 			})
 		}
-		controlServer, listener, err := control.NewServer(os.Getenv("HOMEMONITOR_CONTROL_SOCKET"), func() (api.RuntimeStatus, error) {
+		var listener net.Listener
+		controlServer, listener, err = control.NewServer(os.Getenv("HOMEMONITOR_CONTROL_SOCKET"), func() (api.RuntimeStatus, error) {
 			status := api.RuntimeStatus{Collectors: scheduler.Status(), Devices: scheduler.DeviceStatuses(time.Now()), Incidents: []string{}, MetricQueue: metricQueue.Status()}
 			if alertProcessor != nil {
 				status.Incidents = alertProcessor.Active()
@@ -322,11 +323,8 @@ func runSeparated(mode string) {
 		// Shutdown can race with Serve starting. Closing the listener explicitly
 		// guarantees the Unix socket path is removed even if Serve never accepted it.
 		defer listener.Close()
-		go func() {
-			if err := controlServer.Serve(listener); err != nil && err != http.ErrServerClosed {
-				log.Printf("poller control server stopped: %v", err)
-			}
-		}()
+		controlDone := serveControlServer(controlServer, listener)
+		workerFailure, workersDone = superviseWorkers(runCtx, schedulerDone, queueDone, controlDone)
 	} else {
 		addr := os.Getenv("HOMEMONITOR_LISTEN_ADDR")
 		if addr == "" {
@@ -457,6 +455,18 @@ func shutdownAfterQuiesce(scheduler *engine.Scheduler, shutdown func() error) er
 	quiesceErr := quiesceScheduler(scheduler)
 	shutdownErr := shutdown()
 	return errors.Join(shutdownErr, quiesceErr)
+}
+
+func serveControlServer(server *http.Server, listener net.Listener) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		err := server.Serve(listener)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		done <- err
+	}()
+	return done
 }
 
 func superviseWorkers(ctx context.Context, workers ...<-chan error) (<-chan error, <-chan error) {

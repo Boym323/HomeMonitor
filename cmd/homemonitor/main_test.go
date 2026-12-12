@@ -306,6 +306,29 @@ func TestUnexpectedCleanWorkerExitIsReported(t *testing.T) {
 	}
 }
 
+type failingAcceptListener struct{ err error }
+
+func (l failingAcceptListener) Accept() (net.Conn, error) { return nil, l.err }
+func (failingAcceptListener) Close() error                { return nil }
+func (failingAcceptListener) Addr() net.Addr              { return &net.TCPAddr{} }
+
+func TestPollerControlServerFailureIsSupervised(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serveErr := errors.New("synthetic control listener failure")
+	controlDone := serveControlServer(&http.Server{}, failingAcceptListener{err: serveErr})
+	failure, allDone := superviseWorkers(ctx, controlDone)
+	if err := waitForStopOrWorkerFailure(nil, failure); !errors.Is(err, serveErr) {
+		t.Fatalf("reported control server failure=%v, want %v", err, serveErr)
+	}
+	cancel()
+	select {
+	case <-allDone:
+	case <-time.After(time.Second):
+		t.Fatal("control server supervisor did not finish after shutdown")
+	}
+}
+
 func TestShutdownDoesNotReturnBeforeSchedulerStops(t *testing.T) {
 	server := &http.Server{}
 	stopCtx, stop := context.WithCancel(context.Background())
