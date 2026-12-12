@@ -612,6 +612,23 @@ func (s *Scheduler) Run(ctx context.Context) error {
 				tryQuiesce()
 				continue
 			}
+			if st.retired {
+				// The result still completed its collection and storage attempt,
+				// but its configuration is no longer active. Do not let stale
+				// status or incident callbacks contaminate the replacement task.
+				st.busy = false
+				if p, ok := pending[r.id]; ok {
+					if p == nil {
+						delete(states, r.id)
+					} else {
+						states[r.id] = p
+					}
+					delete(pending, r.id)
+					updateTasks()
+				}
+				tryQuiesce()
+				continue
+			}
 			st.busy = false
 			t := r.task
 			now := clock.Now()

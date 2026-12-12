@@ -843,6 +843,78 @@ func TestSchedulerReloadWaitsForChangedCollectorBeforeStartingReplacement(t *tes
 	}
 }
 
+func TestSchedulerReloadDoesNotApplyInFlightResultToChangedConfiguration(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewFileStateStore(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan int, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseOld := func() { releaseOnce.Do(func() { close(release) }) }
+	oldCollector := &gateCollector{started: started, release: release}
+	oldTask := Task{ID: "reloadable", Target: "old_target", Interval: time.Second, Timeout: time.Second, Collector: oldCollector, ConfigFingerprint: "v1"}
+	callbacks := make(chan string, 2)
+	s := &Scheduler{Tasks: []Task{oldTask}, Sink: &testSink{}, Workers: 1, Clock: clock, StateStore: store, OnResult: func(task Task, _ time.Time, _ bool) { callbacks <- task.ConfigFingerprint }}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	defer func() {
+		cancel()
+		releaseOld()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("scheduler did not stop")
+		}
+	}()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
+	clock.Advance(0)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("old collector did not start")
+	}
+	replacement := oldTask
+	replacement.Target = "new_target"
+	replacement.ConfigFingerprint = "v2"
+	if err := s.Reload(ctx, []Task{replacement}); err != nil {
+		t.Fatal(err)
+	}
+	releaseOld()
+	waitFor(t, func() bool {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return len(s.Tasks) == 1 && s.Tasks[0].ConfigFingerprint == "v2" && oldCollector.active.Load() == 0
+	})
+	if status := s.Status()[replacement.ID]; status != (Status{}) {
+		t.Fatalf("in-flight result from old configuration polluted replacement status: %+v", status)
+	}
+	select {
+	case fingerprint := <-callbacks:
+		t.Fatalf("in-flight result from old configuration emitted callback %q", fingerprint)
+	default:
+	}
+	quiesceCtx, cancelQuiesce := context.WithTimeout(ctx, time.Second)
+	defer cancelQuiesce()
+	if err := s.Quiesce(quiesceCtx); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, ok := checkpoint.Task(replacement.ID)
+	if !ok || saved.ConfigFingerprint != replacement.ConfigFingerprint || saved.Status != (Status{}) {
+		t.Fatalf("checkpoint retained stale in-flight status: %+v, found=%v", saved, ok)
+	}
+}
+
 func TestSchedulerReloadResetsStatusForChangedCollectorConfiguration(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)}
 	dir := t.TempDir()
