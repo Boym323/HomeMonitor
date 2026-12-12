@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"math/rand/v2"
 	"regexp"
 	"sync"
@@ -372,6 +373,11 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	if clock == nil {
 		clock = realClock{}
 	}
+	now := clock.Now()
+	if checkpoint.Version == SchedulerStateSchemaVersion && checkpoint.SavedAt.After(now.Add(5*time.Second)) {
+		log.Print("scheduler checkpoint timestamp is in the future; discarding restored schedule")
+		checkpoint = Checkpoint{Version: SchedulerStateSchemaVersion}
+	}
 	jobs := make(chan job, s.Workers)
 	done := make(chan result, s.Workers)
 	var callbacks chan resultCallback
@@ -447,7 +453,6 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	states := make(map[string]*taskState, len(s.Tasks))
 	order := make([]string, 0, len(s.Tasks))
 	pending := make(map[string]*taskState)
-	now := clock.Now()
 	for _, t := range s.Tasks {
 		st := &taskState{task: t, generation: 1, next: now.Add(durationJitter(s.Jitter)), backoff: t.Interval}
 		if saved, ok := checkpoint.Task(t.ID); ok && saved.ConfigFingerprint == t.ConfigFingerprint {

@@ -1209,6 +1209,45 @@ func TestSchedulerRecordsMissedRunsFromCheckpointBeforeCollectionResult(t *testi
 	}
 }
 
+func TestSchedulerIgnoresCheckpointSavedInTheFuture(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	clock := &fakeClock{now: now}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewFileStateStore(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := Task{ID: "restored", Target: "synthetic", Interval: time.Second, Timeout: 900 * time.Millisecond, Collector: &testCollector{}, ConfigFingerprint: "restored-v1"}
+	future := now.Add(time.Minute)
+	if err := store.Save(Checkpoint{Version: SchedulerStateSchemaVersion, SavedAt: future, Tasks: []TaskCheckpoint{{
+		ID: task.ID, ConfigFingerprint: task.ConfigFingerprint, NextRun: future.Add(30 * time.Second), Backoff: time.Second,
+		Status: Status{LastRun: future, LastSuccess: future, SampleCount: 1},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	scheduler := &Scheduler{Tasks: []Task{task}, Sink: &testSink{}, Workers: 1, Clock: clock, StateStore: store}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- scheduler.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("scheduler did not stop")
+		}
+	}()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
+	if got := scheduler.Status()[task.ID]; got.LastSuccess.After(now) || got.SampleCount != 0 {
+		t.Fatalf("scheduler restored a future-dated checkpoint status: %+v", got)
+	}
+	clock.Advance(0)
+	waitFor(t, func() bool { return task.Collector.(*testCollector).calls.Load() == 1 })
+}
+
 func TestSaturatingAddUint64(t *testing.T) {
 	maximum := ^uint64(0)
 	cases := []struct {
