@@ -508,6 +508,63 @@ class UpdateReleaseTest(unittest.TestCase):
                 "a collector whose preserved schedule is still in the future need not run for readiness",
             )
 
+    def test_runtime_status_requires_collector_that_becomes_due_during_wait(self):
+        started = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+        first_success = started + timedelta(seconds=1)
+
+        class FrozenDateTime(datetime):
+            current = started + timedelta(seconds=2)
+
+            @classmethod
+            def now(cls, tz=None):
+                if tz is None:
+                    return cls.current.replace(tzinfo=None)
+                return cls.current.astimezone(tz)
+
+        def collector(last_run, last_success):
+            return {
+                "last_run": last_run.isoformat(), "last_success": last_success.isoformat(),
+                "queue_lag_ms": 0, "failures": 0, "running": False,
+                "collector_error": False, "storage_error": False,
+                "sample_count": 1, "missed_runs": 0, "queue_saturated": 0,
+            }
+
+        response = MagicMock(status=200)
+        response.__enter__.return_value = response
+        status = {
+            "collectors": {
+                "fast": collector(first_success, first_success),
+                "slow": collector(started - timedelta(seconds=1), started - timedelta(seconds=1)),
+            },
+            "metric_queue": queue_status(first_success.isoformat()),
+            "incident_journal_error": False,
+        }
+        checkpoint = {
+            "saved_at": started.isoformat(),
+            "tasks": [
+                {"id": "fast", "next_run": (started - timedelta(seconds=1)).isoformat(), "status": {}},
+                {"id": "slow", "next_run": (started + timedelta(seconds=5)).isoformat(), "status": {}},
+            ],
+        }
+        response.read.return_value = json.dumps(status).encode()
+        with patch.object(deploy_update, "datetime", FrozenDateTime), patch.object(
+            deploy_update, "_loopback_urlopen", return_value=response,
+        ):
+            self.assertTrue(deploy_update._runtime_status(
+                "http://127.0.0.1/api/v1/status", started, checkpoint,
+            ))
+            FrozenDateTime.current = started + timedelta(seconds=6)
+            self.assertFalse(
+                deploy_update._runtime_status("http://127.0.0.1/api/v1/status", started, checkpoint),
+                "a collector becoming due during readiness must not be skipped",
+            )
+            status["collectors"]["slow"] = collector(FrozenDateTime.current, FrozenDateTime.current)
+            status["metric_queue"] = queue_status(FrozenDateTime.current.isoformat())
+            response.read.return_value = json.dumps(status).encode()
+            self.assertTrue(deploy_update._runtime_status(
+                "http://127.0.0.1/api/v1/status", started, checkpoint,
+            ))
+
     def test_runtime_status_rejects_missed_schedule_after_handoff(self):
         started = datetime.now(timezone.utc)
         response = MagicMock(status=200)
