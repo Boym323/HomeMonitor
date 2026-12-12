@@ -627,14 +627,26 @@ def update_release(
             if not _valid_runtime_status(handoff_baseline):
                 raise RuntimeError("current poller status is unavailable for update baseline")
         handoff_started_at = datetime.now(timezone.utc)
+        handoff_checkpoint = None
 
-        def readiness_check(not_before):
-            if not handoff_required:
-                return True
+        def read_checkpoint(not_before):
+            nonlocal handoff_checkpoint
             checkpoint = checkpoint_check(data_dir, not_before)
             if not checkpoint:
-                return False
-            if isinstance(checkpoint, dict) and not _checkpoint_matches_runtime_baseline(checkpoint, handoff_baseline):
+                return None
+            if isinstance(checkpoint, dict):
+                if not _checkpoint_matches_runtime_baseline(checkpoint, handoff_baseline):
+                    return None
+                handoff_checkpoint = checkpoint
+            return checkpoint
+
+        def readiness_check(not_before, *, use_handoff_checkpoint=False):
+            if not handoff_required:
+                return True
+            checkpoint = read_checkpoint(not_before)
+            if checkpoint is None and use_handoff_checkpoint:
+                checkpoint = handoff_checkpoint
+            if not checkpoint:
                 return False
             if collection_check is None and not isinstance(checkpoint, dict):
                 return False
@@ -662,13 +674,17 @@ def update_release(
                 activation_unchanged = False
             if activation_unchanged:
                 raise RuntimeError(f"update failed before release activation: {update_error}") from update_error
+            if handoff_required and handoff_checkpoint is None:
+                # The candidate may fail before its first readiness probe. Its
+                # predecessor's clean stop still wrote the handoff checkpoint.
+                read_checkpoint(handoff_started_at)
             try:
                 _switch(current, previous)
                 rollback_started_at = datetime.now(timezone.utc)
                 rollback = runner([SYSTEMCTL_PATH, "restart", service], check=False, timeout=30)
                 if rollback.returncode != 0 or not _wait_ready(
                     health_url, status_url, timeout, health_check, status_check,
-                    lambda: readiness_check(rollback_started_at),
+                    lambda: readiness_check(rollback_started_at, use_handoff_checkpoint=True),
                 ):
                     raise RuntimeError("previous release did not pass rollback health check")
             except Exception as rollback_error:

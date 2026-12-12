@@ -186,8 +186,11 @@ collector whose checkpointed next-run time is due when readiness is evaluated
 must have such a successful collection; collectors with future next-run times
 may remain idle until due. The required set is reevaluated while readiness
 waits, so a collector that becomes due must also complete successfully before
-the update is accepted. Existing counter values are retained and allowed. An
-API-only restart skips this handoff gate and leaves the poller running. If the
+the update is accepted. Existing counter values are retained and allowed. During
+automatic rollback, the helper reuses the already validated handoff checkpoint
+if the candidate failed before it could save a newer one; rollback still needs a
+successful collection and queue delivery after the previous release restarts.
+An API-only restart skips this handoff gate and leaves the poller running. If the
 previous release cannot be restarted and checked, it reports that recovery
 needs attention. A private
 regular mode-0600 lock file prevents overlapping helper invocations; symlinked

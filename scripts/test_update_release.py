@@ -287,6 +287,36 @@ class UpdateReleaseTest(unittest.TestCase):
         self.assertTrue(rollback_checks, "rollback readiness was not checked")
         self.assertGreater(rollback_checks[0], candidate_checks[0])
 
+    def test_poller_rollback_reuses_checkpoint_saved_before_failed_candidate_start(self):
+        self.start_returncode = 1
+        self.health.side_effect = lambda _url: True
+        self.status_check.side_effect = lambda _url: True
+        checkpoint_saved_at = None
+        checkpoint_status = {
+            "failures": 0, "missed_runs": 0, "queue_saturated": 0,
+            "collector_error": False, "storage_error": False,
+        }
+
+        def runner(args, **kwargs):
+            nonlocal checkpoint_saved_at
+            if args[1] == "stop":
+                checkpoint_saved_at = datetime.now(timezone.utc)
+            return self.fake_systemctl(args, **kwargs)
+
+        def checkpoint_check(_data_dir, not_before):
+            if checkpoint_saved_at is None or checkpoint_saved_at < not_before:
+                return False
+            return {"tasks": [{"id": "synthetic", "status": checkpoint_status}]}
+
+        self.runner.side_effect = runner
+        self.checkpoint_check.side_effect = checkpoint_check
+        with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
+            self.update("homemonitor-poller.service")
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        commands = [call.args[0][1] for call in self.runner.call_args_list]
+        self.assertEqual(commands.count("start"), 1)
+        self.assertEqual(commands.count("restart"), 1)
+
     def test_stale_scheduler_checkpoint_rolls_back_poller_update(self):
         self.health.side_effect = lambda _url: True
         self.status_check.side_effect = lambda _url: True
