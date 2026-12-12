@@ -193,6 +193,10 @@ func (c Client) get(ctx context.Context, path string, out any) error {
 	if err != nil || len(data) > maxResponseBytes {
 		return errors.New("poller control response exceeds size limit or cannot be read")
 	}
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || data[0] != '{' {
+		return errors.New("poller control response is invalid")
+	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	if err := decoder.Decode(out); err != nil {
 		return errors.New("poller control response is invalid")

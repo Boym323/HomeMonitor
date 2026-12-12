@@ -95,6 +95,12 @@ func TestClientRejectsTrailingControlJSON(t *testing.T) {
 	}
 }
 
+func TestClientRejectsNonObjectControlStatus(t *testing.T) {
+	if _, err := testControlClient(t, `null`).RuntimeStatus(context.Background()); err == nil {
+		t.Fatal("accepted null as a control status object")
+	}
+}
+
 func TestClientRejectsOversizedControlResponse(t *testing.T) {
 	body := `{"collectors":{},"devices":{},"incidents":[],"incident_journal_error":false}` + strings.Repeat(" ", maxResponseBytes+1)
 	if _, err := testControlClient(t, body).RuntimeStatus(context.Background()); err == nil {
