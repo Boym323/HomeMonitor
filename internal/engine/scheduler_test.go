@@ -697,6 +697,68 @@ func TestSchedulerReloadPreservesUnchangedNextRunAndRejectsInvalidTasks(t *testi
 	waitFor(t, func() bool { return steady.calls.Load() == 2 })
 }
 
+func TestSchedulerReloadWaitsForFinalResultAfterAcceptingRequest(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)}
+	initial := Task{ID: "initial", Target: "synthetic", Interval: time.Second, Timeout: 500 * time.Millisecond, Collector: &testCollector{}, ConfigFingerprint: "initial-v1"}
+	replacement := Task{ID: "replacement", Target: "synthetic", Interval: time.Second, Timeout: 500 * time.Millisecond, Collector: &testCollector{}, ConfigFingerprint: "replacement-v1"}
+	s := &Scheduler{Tasks: []Task{initial}, Sink: &testSink{}, Workers: 1, Clock: clock}
+	runCtx, stop := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(runCtx) }()
+	defer func() {
+		stop()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("scheduler did not stop")
+		}
+	}()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
+
+	reloadCtx, cancelReload := context.WithCancel(context.Background())
+	defer cancelReload()
+	accepted := make(chan struct{})
+	releaseCommit := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCommit) }) }
+	defer release()
+	reloadDone := make(chan error, 1)
+	go func() {
+		reloadDone <- s.ReloadWith(reloadCtx, []Task{replacement}, func() error {
+			close(accepted)
+			<-releaseCommit
+			return nil
+		})
+	}()
+	select {
+	case <-accepted:
+	case <-time.After(time.Second):
+		release()
+		t.Fatal("scheduler did not accept the reload request")
+	}
+	cancelReload()
+	select {
+	case err := <-reloadDone:
+		t.Fatalf("reload returned before accepted configuration finished: %v", err)
+	case <-time.After(10 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-reloadDone:
+		if err != nil {
+			t.Fatalf("accepted reload returned error after commit completed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("accepted reload did not return its final result")
+	}
+	s.mu.RLock()
+	got := append([]Task(nil), s.Tasks...)
+	s.mu.RUnlock()
+	if len(got) != 1 || got[0].ID != "replacement" {
+		t.Fatalf("accepted reload did not install replacement: %+v", got)
+	}
+}
+
 type gateCollector struct {
 	calls     atomic.Int32
 	active    atomic.Int32

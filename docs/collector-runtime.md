@@ -85,10 +85,17 @@ backoff, and status checkpoint has been durably saved. A failed checkpoint
 returns an error and leaves dispatch paused; callers must not treat it as a
 successful handoff. Restart restores status and schedule only for tasks whose
 configuration fingerprints still match. An unplanned process or host failure
-can therefore lose status newer than the last checkpoint. The generic
-HTTP/JSON module is fixture-tested, including the TLS token path and array
-lookup. HTML has a synthetic HTTPS fixture test. GPSD has a synthetic TCP JSON
-fixture test. Chrony uses an executable fixture; SNMP uses a synthetic loopback
+can therefore lose status newer than the last checkpoint.
+
+A configuration request can be canceled while waiting for scheduler acceptance.
+After acceptance, the caller waits for the final commit result even if its
+context is canceled, so an applied reload is never reported as a canceled
+operation. The alert-rule commit hook is nonblocking and retries on a later
+watcher interval if the incident processor is busy.
+
+The generic HTTP/JSON module is fixture-tested, including the TLS token path
+and array lookup. HTML has a synthetic HTTPS fixture test. GPSD has a synthetic
+TCP JSON fixture test. Chrony uses an executable fixture; SNMP uses a synthetic loopback
 UDP agent. A sanitized Proxmox REST configuration example is provided, but no
 live Proxmox, Chrony, GPSD, or SNMP integration has been configured or
 verified. Metric batches use the bounded persistent at-least-once queue

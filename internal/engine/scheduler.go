@@ -272,7 +272,9 @@ func (s *Scheduler) Reload(ctx context.Context, tasks []Task) error {
 }
 
 // ReloadWith runs a commit hook at the scheduler's configuration boundary.
-// If the hook fails, neither the task set nor its schedule is changed.
+// If the hook fails, neither the task set nor its schedule is changed. Context
+// cancellation can stop waiting to submit the request; after the scheduler
+// accepts it, ReloadWith waits for the definitive transaction result.
 func (s *Scheduler) ReloadWith(ctx context.Context, tasks []Task, beforeApply func() error) error {
 	if err := s.validateTasks(tasks); err != nil {
 		return err
@@ -294,10 +296,13 @@ func (s *Scheduler) ReloadWith(ctx context.Context, tasks []Task, beforeApply fu
 	select {
 	case err := <-req.response:
 		return err
-	case <-ctx.Done():
-		return ctx.Err()
 	case <-done:
-		return errors.New("scheduler stopped")
+		select {
+		case err := <-req.response:
+			return err
+		default:
+			return errors.New("scheduler stopped")
+		}
 	}
 }
 
