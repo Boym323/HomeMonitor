@@ -1,11 +1,32 @@
 package engine
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
+
+func TestCheckpointDirectorySyncFailureIsNotReportedAsDurable(t *testing.T) {
+	dir, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	for _, unsupported := range []error{syscall.EINVAL, syscall.ENOTSUP} {
+		t.Run(unsupported.Error(), func(t *testing.T) {
+			err := syncCheckpointDirectoryHandle(dir, func(*os.File) error { return unsupported })
+			if err == nil {
+				t.Fatalf("directory sync error %v was reported as durable", unsupported)
+			}
+			if !errors.Is(err, unsupported) {
+				t.Fatalf("directory sync error=%v, want %v", err, unsupported)
+			}
+		})
+	}
+}
 
 func TestFileStateStoreRoundTripsPrivateCheckpoint(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")

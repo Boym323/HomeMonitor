@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -170,10 +169,11 @@ func syncCheckpointDirectory(path string) error {
 		return err
 	}
 	defer dir.Close()
-	if err := dir.Sync(); err != nil {
-		if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP) {
-			return nil
-		}
+	return syncCheckpointDirectoryHandle(dir, func(file *os.File) error { return file.Sync() })
+}
+
+func syncCheckpointDirectoryHandle(dir *os.File, syncFile func(*os.File) error) error {
+	if err := syncFile(dir); err != nil {
 		return err
 	}
 	return nil
