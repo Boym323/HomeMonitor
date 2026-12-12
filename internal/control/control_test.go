@@ -3,6 +3,9 @@ package control
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -70,6 +73,37 @@ func TestUnixControlRoundTripAndSocketPermissions(t *testing.T) {
 	}
 	if !reflect.DeepEqual(gotHistory, []any{"oldest", "newest"}) {
 		t.Fatalf("history=%#v", gotHistory)
+	}
+}
+
+func TestClientAcceptsAdditiveFieldsFromNewerPoller(t *testing.T) {
+	dir := t.TempDir()
+	socket := filepath.Join(dir, "control.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"collectors":{"synthetic":{"running":false,"future_field":"accepted"}},"devices":{},"incidents":[],"metric_queue":{"pending_batches":0},"incident_journal_error":false,"future_status_field":{"schema":2}}`)
+	})}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		_ = server.Close()
+		select {
+		case <-serveDone:
+		case <-time.After(time.Second):
+			t.Error("test control server did not stop")
+		}
+	})
+
+	status, err := (Client{SocketPath: socket}).RuntimeStatus(context.Background())
+	if err != nil {
+		t.Fatalf("older API client rejected additive fields: %v", err)
+	}
+	if status.Collectors == nil || status.Devices == nil || status.Incidents == nil || status.MetricQueue == nil || status.IncidentJournalError {
+		t.Fatalf("existing v1 fields were not preserved: %+v", status)
 	}
 }
 

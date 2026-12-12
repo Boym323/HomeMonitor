@@ -64,6 +64,12 @@ reviewed DEV setup; these templates do not create system users.
 The existing `homemonitor.service` continues to use the combined process mode
 by default for compatibility.
 
+The poller-to-API Unix socket uses the `/v1` JSON contract. New pollers may add
+fields that older API clients ignore; existing field names and meanings must
+remain compatible for the lifetime of `/v1`. A breaking wire change requires a
+new endpoint version and a reviewed rollout plan so the API and poller can be
+updated independently.
+
 In poller mode, the inventory watcher checks every two seconds and fingerprints
 content and file metadata, including permissions. A permission-only change is
 therefore processed as a reload attempt. Invalid or less-private configuration
