@@ -1,5 +1,7 @@
 """Exercise the built HomeMonitor process under a temporary systemd unit."""
 
+from collections import Counter
+from datetime import datetime, timezone
 import grp
 import hashlib
 import http.server
@@ -361,6 +363,26 @@ class SystemdRuntimeTest(unittest.TestCase):
                 pre_restart_attempts, _ = requests_snapshot()
                 queued_before_restart = list(queue_dir.glob("*.batch"))
                 self.assertTrue(queued_before_restart, "synthetic outage produced no persisted queue backlog")
+                self.assertFalse(
+                    (queue_dir / ".dropped").exists(), "queue dropped synthetic batches during the outage",
+                )
+                self.assertFalse(
+                    (queue_dir / ".uncertain").exists(), "queue durability became uncertain during the outage",
+                )
+                expected_timestamps = []
+                for batch_file in queued_before_restart:
+                    record = json.loads(batch_file.read_text(encoding="utf-8"))
+                    for sample in record.get("samples", []):
+                        if sample.get("metric") != "synthetic_queue_replay_value":
+                            continue
+                        timestamp = datetime.fromisoformat(
+                            sample["time"].replace("Z", "+00:00"),
+                        ).astimezone(timezone.utc)
+                        delta = timestamp - datetime(1970, 1, 1, tzinfo=timezone.utc)
+                        expected_timestamps.append(
+                            delta.days * 86_400_000 + delta.seconds * 1000 + delta.microseconds // 1000,
+                        )
+                self.assertTrue(expected_timestamps, "queue backlog contained no synthetic metric timestamps")
                 self.run_system("systemctl", "stop", unit, timeout=20)
                 self.assertTrue(list(queue_dir.glob("*.batch")), "poller restart discarded the queued batch")
 
@@ -379,6 +401,17 @@ class SystemdRuntimeTest(unittest.TestCase):
                     "all pre-restart queue batches, including the original timestamped sample, to be delivered",
                 )
                 self.assertEqual(successes.count(original_batch), 1, "original metric batch was delivered more than once")
+                delivered_timestamps = []
+                for body in successes:
+                    for line in body.decode("utf-8").splitlines():
+                        if line.startswith("synthetic_queue_replay_value{"):
+                            delivered_timestamps.append(int(line.rsplit(" ", 1)[1]))
+                delivered_counts = Counter(delivered_timestamps)
+                for timestamp in expected_timestamps:
+                    self.assertEqual(
+                        delivered_counts[timestamp], 1,
+                        f"pre-restart metric timestamp {timestamp} was missing or duplicated after replay",
+                    )
                 self.run_system("systemctl", "stop", unit, timeout=20)
                 checkpoint = json.loads((data_dir / "scheduler-state.json").read_text(encoding="utf-8"))
                 synthetic_status = next(task["status"] for task in checkpoint["tasks"] if task["id"] == "synthetic-http")
