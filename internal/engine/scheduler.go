@@ -537,6 +537,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			newStates := make(map[string]*taskState, len(req.tasks))
 			newOrder := make([]string, 0, len(req.tasks))
 			newPending := make(map[string]*taskState)
+			resetStatus := make([]string, 0)
 			now := clock.Now()
 			for _, t := range req.tasks {
 				newOrder = append(newOrder, t.ID)
@@ -546,6 +547,9 @@ func (s *Scheduler) Run(ctx context.Context) error {
 					old.retired = false
 					newStates[t.ID] = old
 				} else {
+					if old != nil {
+						resetStatus = append(resetStatus, t.ID)
+					}
 					ns := &taskState{task: t, generation: 1, next: now.Add(durationJitter(s.Jitter)), backoff: t.Interval}
 					if old != nil {
 						ns.generation = old.generation + 1
@@ -569,6 +573,13 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			states = newStates
 			pending = newPending
 			order = newOrder
+			if len(resetStatus) > 0 {
+				s.mu.Lock()
+				for _, id := range resetStatus {
+					delete(s.status, id)
+				}
+				s.mu.Unlock()
+			}
 			updateTasks()
 			req.response <- nil
 		case req := <-quiesceCh:

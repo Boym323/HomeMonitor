@@ -843,6 +843,39 @@ func TestSchedulerReloadWaitsForChangedCollectorBeforeStartingReplacement(t *tes
 	}
 }
 
+func TestSchedulerReloadResetsStatusForChangedCollectorConfiguration(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)}
+	oldTask := Task{ID: "reloadable", Target: "old_target", Interval: time.Second, Timeout: time.Second, Collector: &testCollector{}, ConfigFingerprint: "v1"}
+	s := &Scheduler{Tasks: []Task{oldTask}, Sink: &testSink{}, Workers: 1, Clock: clock}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("scheduler did not stop")
+		}
+	}()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
+	clock.Advance(0)
+	waitFor(t, func() bool {
+		status := s.Status()[oldTask.ID]
+		return !status.LastSuccess.IsZero() && status.SampleCount == 1
+	})
+
+	newTask := oldTask
+	newTask.Target = "new_target"
+	newTask.ConfigFingerprint = "v2"
+	if err := s.Reload(ctx, []Task{newTask}); err != nil {
+		t.Fatal(err)
+	}
+	if status := s.Status()[newTask.ID]; status != (Status{}) {
+		t.Fatalf("changed collector retained status from the old configuration: %+v", status)
+	}
+}
+
 func TestSchedulerQuiesceWaitsForCollectorsAndWritesCheckpoint(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)}
 	dir := t.TempDir()
