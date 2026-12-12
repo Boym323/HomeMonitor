@@ -55,6 +55,11 @@ def on_time_baseline_timestamp_ms(now_ms: int, interval_ms: int) -> int:
     return window_start_ms + baseline_offset_ms
 
 
+def complete_window_baseline_timestamp_ms(now_ms: int, interval_ms: int) -> int:
+    baseline_offset_ms = max(3, min(1000, interval_ms // 10))
+    return next_window_start_ms(now_ms, interval_ms) + baseline_offset_ms
+
+
 def late_sample_after_closed_window_ms(now_ms: int, interval_ms: int) -> int:
     window_start_ms = next_window_start_ms(now_ms, interval_ms)
     maximum_delay_ms = interval_ms * 9 // 10
@@ -172,7 +177,7 @@ def main() -> None:
     )
     parser.add_argument("--api-url", help="loopback HomeMonitor API origin for optional raw-fallback verification")
     parser.add_argument("--interval", default="5m", help="interval used by the loaded stream aggregation config")
-    parser.add_argument("--wait-seconds", type=int, default=600)
+    parser.add_argument("--wait-seconds", type=int, default=660)
     parser.add_argument(
         "--check-late-window", action="store_true",
         help="verify on an isolated VM that a sample from a closed window does not enter a later rollup",
@@ -188,7 +193,7 @@ def main() -> None:
         interval_ms = interval_milliseconds(args.interval)
     except ValueError:
         parser.error("interval is outside the allowed range")
-    if not 1 <= args.wait_seconds <= 600:
+    if not 1 <= args.wait_seconds <= 1200:
         parser.error("interval or wait-seconds is outside the allowed range")
     if args.check_late_window and interval_ms > 5 * 60 * 1000:
         parser.error("late-window check supports intervals up to 5m; use a throwaway VM with a shorter matching rule")
@@ -205,7 +210,7 @@ def main() -> None:
 
     # Keep samples in the current or next fixed window. A fixed five-second
     # offset can cross into an already closed window for short CI intervals.
-    base_timestamp = on_time_baseline_timestamp_ms(int(time.time() * 1000), interval_ms)
+    base_timestamp = complete_window_baseline_timestamp_ms(int(time.time() * 1000), interval_ms)
     gauge_replayed_at = base_timestamp
     counter_replayed_at = base_timestamp + 2500
     samples = [

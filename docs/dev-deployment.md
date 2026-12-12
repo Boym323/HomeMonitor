@@ -209,7 +209,7 @@ statistics, counter resets, and raw-input retention:
 
 ```sh
 python3 scripts/test-vm-stream-aggregation.py \
-  --url http://127.0.0.1:18428 --confirm-disposable-vm --interval 5m --wait-seconds 600
+  --url http://127.0.0.1:18428 --confirm-disposable-vm --interval 5m --wait-seconds 660
 ```
 
 Run this only against an isolated test instance on a dedicated port; it writes
@@ -218,6 +218,10 @@ default), and the confirmation flag is required before any HTTP request. The
 acceptance client bypasses environment proxies and rejects redirects, preserving
 the loopback-only boundary for both VM writes and optional API reads.
 The interval argument must match the instance's loaded aggregation config.
+The harness places samples in the next complete aligned interval because
+VictoriaMetrics discards the incomplete first aggregation interval after start;
+the 660-second default covers the maximum wait for a 5-minute rule plus its
+deduplication and sample-write delays.
 The duplicate-replay case uses the per-rule dedup interval plus the storage
 `-dedup.minScrapeInterval=1ms` flag from `deploy/victoriametrics.service.example`;
 it expects repeated raw timestamp pairs to be stored once and excluded from

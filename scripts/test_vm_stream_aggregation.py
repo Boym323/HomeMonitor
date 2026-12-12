@@ -148,6 +148,10 @@ class LateWindowScheduleTest(unittest.TestCase):
     def test_on_time_baseline_moves_out_of_a_nearly_closed_window(self):
         self.assertEqual(ACCEPTANCE.on_time_baseline_timestamp_ms(9500, 10000), 11000)
 
+    def test_complete_window_baseline_skips_the_vm_startup_window(self):
+        self.assertEqual(ACCEPTANCE.complete_window_baseline_timestamp_ms(2500, 10000), 11000)
+        self.assertEqual(ACCEPTANCE.complete_window_baseline_timestamp_ms(9500, 10000), 11000)
+
     def test_late_sample_is_scheduled_after_maximum_window_delay(self):
         now_ms = 300001
         interval_ms = 300000
