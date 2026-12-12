@@ -351,6 +351,13 @@ class UpdateReleaseTest(unittest.TestCase):
         response.read.return_value = json.dumps(status).encode()
         with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
             self.assertTrue(deploy_update._runtime_status("http://127.0.0.1/api/v1/status", started))
+            status["collectors"]["synthetic"]["sample_count"] = 0
+            response.read.return_value = json.dumps(status).encode()
+            self.assertFalse(
+                deploy_update._runtime_status("http://127.0.0.1/api/v1/status", started),
+                "an empty post-handoff collection must not satisfy metric readiness",
+            )
+            status["collectors"]["synthetic"]["sample_count"] = 1
             status["collectors"]["synthetic"]["last_success"] = (started - timedelta(seconds=1)).isoformat()
             response.read.return_value = json.dumps(status).encode()
             self.assertFalse(deploy_update._runtime_status("http://127.0.0.1/api/v1/status", started))
