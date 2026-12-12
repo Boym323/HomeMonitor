@@ -144,6 +144,59 @@ func TestShutdownCleanupRunsAfterQuiesceFailure(t *testing.T) {
 	}
 }
 
+func TestShutdownCheckpointsSchedulerBeforeStoppingPoller(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := os.Chmod(dataDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := engine.NewFileStateStore(filepath.Join(dataDir, "scheduler-state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks := []engine.Task{{ID: "handoff", Target: "synthetic", Interval: time.Minute, Timeout: time.Second, Collector: idleCollector{}}}
+	scheduler := &engine.Scheduler{Tasks: tasks, Sink: idleSink{}, Workers: 1, StateStore: store}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- scheduler.Run(ctx) }()
+	stopped := false
+	defer func() {
+		if !stopped {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Error("scheduler did not stop")
+			}
+		}
+	}()
+	startDeadline := time.After(time.Second)
+	for {
+		if err := scheduler.Reload(context.Background(), tasks); err == nil {
+			break
+		}
+		select {
+		case <-startDeadline:
+			t.Fatal("scheduler did not start")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	shutdownErr := shutdownAfterQuiesce(scheduler, func() error {
+		checkpoint, err := store.Load()
+		if err != nil {
+			return err
+		}
+		if checkpoint.SavedAt.IsZero() || len(checkpoint.Tasks) != 1 || checkpoint.Tasks[0].ID != "handoff" {
+			t.Fatalf("poller shutdown started before a complete scheduler checkpoint: %+v", checkpoint)
+		}
+		err = shutdownService(nil, cancel, done, time.Second)
+		stopped = err == nil
+		return err
+	})
+	if shutdownErr != nil {
+		t.Fatalf("graceful poller shutdown failed: %v", shutdownErr)
+	}
+}
+
 func TestValidateConfigurationDoesNotContactSources(t *testing.T) {
 	valid := `collectors:
   - id: public-source
