@@ -797,6 +797,17 @@ class UpdateReleaseTest(unittest.TestCase):
             ["/usr/bin/systemctl", "restart", "homemonitor.service"], check=False, timeout=30,
         )
 
+    def test_candidate_switch_failure_before_replace_does_not_restart_previous(self):
+        def fail_before_replace(current, release):
+            if release == self.candidate:
+                raise OSError("synthetic temporary symlink creation failure")
+
+        with patch.object(deploy_update, "_switch", side_effect=fail_before_replace):
+            with self.assertRaisesRegex(RuntimeError, "update failed"):
+                self.update()
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.runner.assert_not_called()
+
     def test_rejects_candidate_outside_release_store(self):
         outside = Path(self.temp.name) / "outside"
         outside.mkdir()

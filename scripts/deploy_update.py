@@ -657,6 +657,12 @@ def update_release(
             raise RuntimeError("candidate readiness check timed out")
         except Exception as update_error:
             try:
+                activation_unchanged = current.is_symlink() and current.resolve(strict=True) == previous
+            except OSError:
+                activation_unchanged = False
+            if activation_unchanged:
+                raise RuntimeError(f"update failed before release activation: {update_error}") from update_error
+            try:
                 _switch(current, previous)
                 rollback_started_at = datetime.now(timezone.utc)
                 rollback = runner([SYSTEMCTL_PATH, "restart", service], check=False, timeout=30)

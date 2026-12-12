@@ -168,8 +168,10 @@ starts the candidate. A failed old-process stop is treated as an update failure
 even when `systemctl restart` would mask the exit status. A failed start or
 unhealthy candidate restores the previous link, restarts that service, and
 checks both process health and a readable poller status with a certain metric
-queue; it returns failure even when rollback succeeds. For a combined or poller
-restart, the helper also requires `scheduler-state.json` to contain a valid,
+queue; it returns failure even when rollback succeeds. If the candidate link
+cannot be installed and `current` still points to the previous release, the
+helper leaves the running service alone. For a combined or poller restart, it
+also requires `scheduler-state.json` to contain a valid,
 private checkpoint saved after the update began. Readiness requires a
 successful post-handoff collection with at least one sample, delivery through
 the metric queue, an empty/certain queue, and no increase in any reported
