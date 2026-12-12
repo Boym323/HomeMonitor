@@ -1132,3 +1132,78 @@ func TestSeparatedAPIStartsWithoutPollerState(t *testing.T) {
 		t.Fatalf("API-only process did not stop cleanly: %v", err)
 	}
 }
+
+func TestPollerSIGTERMWritesCheckpointBeforeExit(t *testing.T) {
+	if os.Getenv("HOMEMONITOR_TEST_POLLER_HELPER") == "1" {
+		runSeparated("poller")
+		return
+	}
+	dataDir := t.TempDir()
+	if err := os.Chmod(dataDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	socketDir := filepath.Join(dataDir, "control")
+	if err := os.Mkdir(socketDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(socketDir, "control.sock")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestPollerSIGTERMWritesCheckpointBeforeExit$")
+	cmd.Env = []string{
+		"HOMEMONITOR_TEST_POLLER_HELPER=1",
+		"HOMEMONITOR_DATA_DIR=" + dataDir,
+		"HOMEMONITOR_CONTROL_SOCKET=" + socket,
+		"HOMEMONITOR_VICTORIA_URL=http://127.0.0.1:8428",
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		info, err := os.Lstat(socket)
+		if err == nil && info.Mode()&os.ModeSocket != 0 {
+			break
+		}
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatalf("stat poller control socket: %v", err)
+		}
+		if cmd.ProcessState != nil {
+			t.Fatal("poller exited before creating its control socket")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Lstat(socket); err != nil {
+		t.Fatalf("poller control socket was not created: %v", err)
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- cmd.Wait() }()
+	select {
+	case err := <-waited:
+		if err != nil {
+			t.Fatalf("poller did not exit cleanly after SIGTERM: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		_ = cmd.Process.Kill()
+		<-waited
+		t.Fatal("poller did not stop after SIGTERM")
+	}
+	data, err := os.ReadFile(filepath.Join(dataDir, "scheduler-state.json"))
+	if err != nil {
+		t.Fatalf("poller did not persist scheduler checkpoint before exit: %v", err)
+	}
+	var checkpoint engine.Checkpoint
+	if err := json.Unmarshal(data, &checkpoint); err != nil {
+		t.Fatalf("decode scheduler checkpoint: %v", err)
+	}
+	if checkpoint.Version != engine.SchedulerStateSchemaVersion || checkpoint.SavedAt.IsZero() || len(checkpoint.Tasks) == 0 {
+		t.Fatalf("SIGTERM checkpoint is incomplete: %+v", checkpoint)
+	}
+}
