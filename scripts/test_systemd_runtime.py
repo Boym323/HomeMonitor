@@ -132,10 +132,14 @@ class SystemdRuntimeTest(unittest.TestCase):
                     "--setenv=HOMEMONITOR_CONFIG=", f"--setenv=HOMEMONITOR_DATA_DIR={state_dir}",
                     "--setenv=HOMEMONITOR_VICTORIA_URL=http://127.0.0.1:8428",
                     "--property=Type=exec", "--property=User=nobody", "--property=Group=nogroup",
-                    "--property=Restart=no", f"--property=StateDirectory={state_name}",
+                    "--property=Restart=no", "--property=MemoryMax=256M", "--property=CPUQuota=50%",
+                    "--property=TimeoutStopSec=15s", f"--property=StateDirectory={state_name}",
                     "--property=StateDirectoryMode=0700", f"--property=ReadWritePaths={state_dir}",
-                    "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes",
+                    "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes", "--property=PrivateDevices=yes",
                     "--property=ProtectSystem=strict", "--property=ProtectHome=yes",
+                    "--property=ProtectKernelTunables=yes", "--property=ProtectKernelModules=yes",
+                    "--property=ProtectControlGroups=yes", "--property=LockPersonality=yes",
+                    "--property=RestrictSUIDSGID=yes", "--property=RestrictRealtime=yes",
                     "--property=CapabilityBoundingSet=", "--property=UMask=0077", str(binary),
                 ]
                 conflict = self.run_system(*competitor_command, check=False, capture_output=True, text=True, timeout=15)
