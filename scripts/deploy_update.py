@@ -471,6 +471,38 @@ def _private_data_directory(path):
     return stat.S_ISDIR(info.st_mode) and not directory.is_symlink() and info.st_mode & 0o077 == 0
 
 
+def _systemctl_value(runner, service, prop):
+    try:
+        result = runner(
+            [SYSTEMCTL_PATH, "show", f"--property={prop}", "--value", service],
+            check=False, capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("could not inspect HomeMonitor service state") from exc
+    if result.returncode != 0 or not isinstance(result.stdout, str):
+        raise RuntimeError("could not inspect HomeMonitor service state")
+    return result.stdout.strip()
+
+
+def _start_candidate(runner, service):
+    state = _systemctl_value(runner, service, "ActiveState")
+    if state == "active":
+        stopped = runner([SYSTEMCTL_PATH, "stop", service], check=False, timeout=30)
+        if stopped.returncode != 0:
+            raise RuntimeError("systemd stop returned failure")
+        state = _systemctl_value(runner, service, "ActiveState")
+        if state not in {"inactive", "failed"}:
+            raise RuntimeError("previous service did not stop")
+        if _systemctl_value(runner, service, "Result") != "success":
+            raise RuntimeError("previous service exited unsuccessfully while stopping")
+    elif state not in {"inactive", "failed"}:
+        raise RuntimeError("HomeMonitor service is not in a stable state")
+
+    started = runner([SYSTEMCTL_PATH, "start", service], check=False, timeout=30)
+    if started.returncode != 0:
+        raise RuntimeError("systemd start returned failure")
+
+
 def _validated_paths(root, candidate):
     root = Path(root).absolute()
     releases = root / "releases"
@@ -608,9 +640,7 @@ def update_release(
 
         try:
             _switch(current, candidate)
-            result = runner([SYSTEMCTL_PATH, "restart", service], check=False, timeout=30)
-            if result.returncode != 0:
-                raise RuntimeError("systemd restart returned failure")
+            _start_candidate(runner, service)
             if _wait_ready(
                 health_url, status_url, timeout, health_check, status_check,
                 lambda: readiness_check(handoff_started_at),

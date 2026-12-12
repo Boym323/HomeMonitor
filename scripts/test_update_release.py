@@ -44,7 +44,12 @@ class UpdateReleaseTest(unittest.TestCase):
         (self.root / "current").symlink_to("releases/previous")
         self.data_dir = self.root / "data"
         self.data_dir.mkdir(mode=0o700)
-        self.runner = Mock(return_value=SimpleNamespace(returncode=0))
+        self.systemd_active = True
+        self.systemd_result = "success"
+        self.start_returncode = 0
+        self.restart_returncode = 0
+        self.start_exception = None
+        self.runner = Mock(side_effect=self.fake_systemctl)
         self.health = Mock(side_effect=lambda _url: (self.root / "current").resolve() == self.candidate)
         self.status_check = Mock(side_effect=lambda _url: (self.root / "current").resolve() == self.candidate)
         self.candidate_check = Mock(return_value=True)
@@ -59,6 +64,25 @@ class UpdateReleaseTest(unittest.TestCase):
             "metric_queue": queue_status(),
             "incident_journal_error": False,
         })
+
+    def fake_systemctl(self, args, **_kwargs):
+        command = args[1]
+        if command == "show":
+            prop = next(arg.split("=", 1)[1] for arg in args if arg.startswith("--property="))
+            value = ("active" if self.systemd_active else "inactive") if prop == "ActiveState" else self.systemd_result
+            return SimpleNamespace(returncode=0, stdout=value + "\n")
+        if command == "stop":
+            self.systemd_active = False
+            return SimpleNamespace(returncode=0)
+        if command == "start":
+            if self.start_exception is not None:
+                raise self.start_exception
+            self.systemd_active = self.start_returncode == 0
+            return SimpleNamespace(returncode=self.start_returncode)
+        if command == "restart":
+            self.systemd_active = self.restart_returncode == 0
+            return SimpleNamespace(returncode=self.restart_returncode)
+        raise AssertionError(f"unexpected systemctl command: {command}")
 
     def make_release(self, name):
         release = self.releases / name
@@ -89,12 +113,11 @@ class UpdateReleaseTest(unittest.TestCase):
             runtime_status_reader=self.runtime_status_reader,
         )
 
-    def test_success_switches_current_and_restarts_once(self):
+    def test_success_stops_checks_and_starts_candidate_once(self):
         self.assertEqual(self.update(), self.candidate)
         self.assertEqual((self.root / "current").resolve(), self.candidate)
-        self.runner.assert_called_once_with(
-            ["/usr/bin/systemctl", "restart", "homemonitor.service"], check=False, timeout=30
-        )
+        commands = [call.args[0][1] for call in self.runner.call_args_list]
+        self.assertEqual(commands, ["show", "stop", "show", "show", "start"])
         self.assertEqual(self.candidate_check.call_args_list, [
             call(self.previous / "homemonitor", "synthetic-config.yaml", str(self.data_dir)),
             call(self.candidate / "homemonitor", "synthetic-config.yaml", str(self.data_dir)),
@@ -126,7 +149,9 @@ class UpdateReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
             self.update("homemonitor-poller.service")
         self.assertEqual((self.root / "current").resolve(), self.previous)
-        self.assertEqual(self.runner.call_count, 2)
+        commands = [call.args[0][1] for call in self.runner.call_args_list]
+        self.assertEqual(commands.count("start"), 1)
+        self.assertEqual(commands.count("restart"), 1)
 
     def test_poller_update_rolls_back_when_a_due_collector_has_not_resumed(self):
         now = datetime.now(timezone.utc)
@@ -189,7 +214,9 @@ class UpdateReleaseTest(unittest.TestCase):
                     runtime_status_reader=self.runtime_status_reader,
                 )
         self.assertEqual((self.root / "current").resolve(), self.previous)
-        self.assertEqual(self.runner.call_count, 2)
+        commands = [call.args[0][1] for call in self.runner.call_args_list]
+        self.assertEqual(commands.count("start"), 1)
+        self.assertEqual(commands.count("restart"), 1)
 
     def test_poller_readiness_receives_pre_handoff_schedule_baseline(self):
         checkpoint = {"tasks": [{
@@ -237,7 +264,9 @@ class UpdateReleaseTest(unittest.TestCase):
                     }),
                 )
         self.assertEqual((self.root / "current").resolve(), self.previous)
-        self.assertEqual(self.runner.call_count, 2)
+        commands = [call.args[0][1] for call in self.runner.call_args_list]
+        self.assertEqual(commands.count("start"), 1)
+        self.assertEqual(commands.count("restart"), 1)
 
     def test_rollback_requires_collection_after_rollback_restart(self):
         self.health.side_effect = lambda _url: True
@@ -265,7 +294,9 @@ class UpdateReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
             self.update("homemonitor-poller.service")
         self.assertEqual((self.root / "current").resolve(), self.previous)
-        self.assertEqual(self.runner.call_count, 2)
+        commands = [call.args[0][1] for call in self.runner.call_args_list]
+        self.assertEqual(commands.count("start"), 1)
+        self.assertEqual(commands.count("restart"), 1)
 
     def test_scheduler_checkpoint_freshness_is_bounded_and_validated(self):
         now = datetime.now(timezone.utc)
@@ -350,7 +381,9 @@ class UpdateReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
             self.update()
         self.assertEqual((self.root / "current").resolve(), self.previous)
-        self.assertEqual(self.runner.call_count, 2)
+        commands = [call.args[0][1] for call in self.runner.call_args_list]
+        self.assertEqual(commands.count("start"), 1)
+        self.assertEqual(commands.count("restart"), 1)
 
     def test_unavailable_runtime_status_restores_previous_release(self):
         self.health.side_effect = lambda _url: True
@@ -358,7 +391,9 @@ class UpdateReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
             self.update()
         self.assertEqual((self.root / "current").resolve(), self.previous)
-        self.assertEqual(self.runner.call_count, 2)
+        commands = [call.args[0][1] for call in self.runner.call_args_list]
+        self.assertEqual(commands.count("start"), 1)
+        self.assertEqual(commands.count("restart"), 1)
 
     def test_runtime_status_requires_poller_and_certain_queue(self):
         response = MagicMock(status=200)
@@ -625,31 +660,73 @@ class UpdateReleaseTest(unittest.TestCase):
             self.assertFalse(deploy_update._runtime_status("http://127.0.0.1/api/v1/status", started))
 
     def test_restart_failure_restores_previous_release(self):
-        self.runner.side_effect = [RuntimeError("synthetic restart failure"), SimpleNamespace(returncode=0)]
+        self.start_exception = RuntimeError("synthetic start failure")
         self.health.side_effect = lambda _url: (self.root / "current").resolve() == self.previous
         self.status_check.side_effect = lambda _url: (self.root / "current").resolve() == self.previous
         with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
             self.update()
         self.assertEqual((self.root / "current").resolve(), self.previous)
-        self.assertEqual(self.runner.call_count, 2)
+        commands = [call.args[0][1] for call in self.runner.call_args_list]
+        self.assertEqual(commands.count("start"), 1)
+        self.assertEqual(commands.count("restart"), 1)
 
     def test_nonzero_restart_status_restores_previous_release(self):
-        self.runner.side_effect = [SimpleNamespace(returncode=1), SimpleNamespace(returncode=0)]
+        self.start_returncode = 1
         self.health.side_effect = lambda _url: (self.root / "current").resolve() == self.previous
         self.status_check.side_effect = lambda _url: (self.root / "current").resolve() == self.previous
         with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
             self.update()
         self.assertEqual((self.root / "current").resolve(), self.previous)
-        self.assertEqual(self.runner.call_count, 2)
+        commands = [call.args[0][1] for call in self.runner.call_args_list]
+        self.assertEqual(commands.count("start"), 1)
+        self.assertEqual(commands.count("restart"), 1)
+
+    def test_stop_exit_failure_prevents_candidate_start_even_when_systemctl_restart_would_succeed(self):
+        stopped = False
+        commands = []
+
+        def runner(args, **_kwargs):
+            nonlocal stopped
+            command = args[1]
+            commands.append(command)
+            if command == "show":
+                prop = next(arg.split("=", 1)[1] for arg in args if arg.startswith("--property="))
+                if prop == "ActiveState":
+                    return SimpleNamespace(returncode=0, stdout="inactive" if stopped else "active\n")
+                if prop == "Result":
+                    return SimpleNamespace(returncode=0, stdout="exit-code" if stopped else "success\n")
+                self.fail(f"unexpected systemd property: {prop}")
+            if command == "stop":
+                stopped = True
+                return SimpleNamespace(returncode=0)
+            if command == "restart":
+                return SimpleNamespace(returncode=0)
+            if command == "start":
+                return SimpleNamespace(returncode=0)
+            self.fail(f"unexpected systemctl command: {command}")
+
+        self.runner.side_effect = runner
+        self.health.side_effect = None
+        self.health.return_value = True
+        self.status_check.side_effect = None
+        self.status_check.return_value = True
+        with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
+            self.update()
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.assertIn("stop", commands)
+        self.assertEqual(commands.count("start"), 0, "candidate started after previous process failed to stop cleanly")
+        self.assertEqual(commands.count("restart"), 1, "updater did not restart the previous release")
 
     def test_failed_rollback_restart_reports_required_operator_attention(self):
-        self.runner.side_effect = [SimpleNamespace(returncode=0), SimpleNamespace(returncode=1)]
+        self.restart_returncode = 1
         self.health.side_effect = lambda _url: False
         self.status_check.side_effect = lambda _url: False
         with self.assertRaisesRegex(RuntimeError, "rollback requires attention"):
             self.update()
         self.assertEqual((self.root / "current").resolve(), self.previous)
-        self.assertEqual(self.runner.call_count, 2)
+        commands = [call.args[0][1] for call in self.runner.call_args_list]
+        self.assertEqual(commands.count("start"), 1)
+        self.assertEqual(commands.count("restart"), 1)
 
     def test_candidate_switch_directory_sync_failure_restores_previous_before_restart(self):
         self.health.side_effect = lambda _url: True
