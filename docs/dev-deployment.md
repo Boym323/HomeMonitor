@@ -182,6 +182,9 @@ touch VictoriaMetrics data.
 `deploy/aggregation.yaml.example` configures 5-minute, 1-hour, and 1-day gauge
 levels (`min`, `max`, `sum_samples`, `count_samples`) and reset-aware counter
 increases, grouped by device and unit so output identities survive aggregation.
+Each rule uses a one-second input deduplication window; the global VM dedup
+interval stays unset so it does not schedule a 1ms aggregation flush loop. This
+is below the five-second minimum collector interval and coalesces exact retries.
 `-streamAggr.keepInput` retains raw samples as well. The Go writer adds bounded
 `homemonitor_kind` and `homemonitor_unit` labels. The graph API
 selects a level from the requested range and can fall back to raw samples.
@@ -213,10 +216,11 @@ default), and the confirmation flag is required before any HTTP request. The
 acceptance client bypasses environment proxies and rejects redirects, preserving
 the loopback-only boundary for both VM writes and optional API reads.
 The interval argument must match the instance's loaded aggregation config.
-The duplicate-replay case also requires the 1 ms deduplication flags from
-`deploy/victoriametrics.service.example`; it expects repeated raw timestamp
-pairs to be stored once and excluded from gauge sum/count rollups. This runtime
-check remains pending until it can run against an isolated instance.
+The duplicate-replay case uses the per-rule dedup interval plus the storage
+`-dedup.minScrapeInterval=1ms` flag from `deploy/victoriametrics.service.example`;
+it expects repeated raw timestamp pairs to be stored once and excluded from
+gauge sum/count rollups. This runtime check remains pending until it can run
+against an isolated instance.
 Use a shorter interval and wait only with a separate throwaway instance whose
 config is adjusted to that interval. This check does not alter a production
 instance or prove long-term resource sizing.

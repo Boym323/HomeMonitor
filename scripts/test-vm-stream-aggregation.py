@@ -203,20 +203,20 @@ def main() -> None:
     # offset can cross into an already closed window for short CI intervals.
     base_timestamp = on_time_baseline_timestamp_ms(int(time.time() * 1000), interval_ms)
     gauge_replayed_at = base_timestamp
-    counter_replayed_at = base_timestamp + 1100
+    counter_replayed_at = base_timestamp + 2500
     samples = [
         (gauge, "gauge", 10, gauge_replayed_at),
         # Simulate a queue retry after an ambiguous acknowledgement. VM's
         # configured pre-aggregation deduplication must make this idempotent.
         (gauge, "gauge", 10, gauge_replayed_at),
-        (gauge, "gauge", 20, base_timestamp + 100),
-        (gauge, "gauge", 5, base_timestamp + 200),
-        (gauge, "gauge", 15, base_timestamp + 300),
+        (gauge, "gauge", 20, base_timestamp + 1500),
+        (gauge, "gauge", 5, base_timestamp + 3000),
+        (gauge, "gauge", 15, base_timestamp + 4500),
         (counter, "counter", 100, base_timestamp + 1000),
         (counter, "counter", 110, counter_replayed_at),
         (counter, "counter", 110, counter_replayed_at),
-        (counter, "counter", 5, base_timestamp + 1200),
-        (counter, "counter", 8, base_timestamp + 1300),
+        (counter, "counter", 5, base_timestamp + 4000),
+        (counter, "counter", 8, base_timestamp + 5500),
     ]
     for metric, kind, value, timestamp in samples:
         line = f'{metric}{{device="{device}",homemonitor_kind="{kind}"}} {value} {timestamp}\n'
@@ -247,12 +247,12 @@ def main() -> None:
     raw_counter = exported_points(base, counter, device)
     expected_gauge = sorted([
         (base_timestamp, 10.0),
-        (base_timestamp + 100, 20.0), (base_timestamp + 200, 5.0), (base_timestamp + 300, 15.0),
+        (base_timestamp + 1500, 20.0), (base_timestamp + 3000, 5.0), (base_timestamp + 4500, 15.0),
     ])
     expected_counter = sorted([
         (base_timestamp + 1000, 100.0),
         (counter_replayed_at, 110.0),
-        (base_timestamp + 1200, 5.0), (base_timestamp + 1300, 8.0),
+        (base_timestamp + 4000, 5.0), (base_timestamp + 5500, 8.0),
     ])
     if sorted(raw_gauge) != expected_gauge or sorted(raw_counter) != expected_counter:
         errors.append(f"raw samples were not kept: gauge={raw_gauge} counter={raw_counter}")

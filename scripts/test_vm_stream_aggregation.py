@@ -78,7 +78,7 @@ class ExportedPointsTest(unittest.TestCase):
 
     def test_victoria_metrics_service_template_deduplicates_replayed_samples(self):
         template = (SCRIPT.parents[1] / "deploy" / "victoriametrics.service.example").read_text()
-        self.assertIn("-streamAggr.dedupInterval=1ms", template)
+        self.assertNotIn("-streamAggr.dedupInterval=", template)
         self.assertIn("-dedup.minScrapeInterval=1ms", template)
 
     def test_rollup_rules_preserve_device_and_unit_identity(self):
@@ -89,6 +89,7 @@ class ExportedPointsTest(unittest.TestCase):
             with self.subTest(rule=rule.splitlines()[0]):
                 self.assertRegex(rule, r"(?m)^  by: \[.*\bdevice\b.*\]")
                 self.assertRegex(rule, r"(?m)^  by: \[.*\bhomemonitor_unit\b.*\]")
+                self.assertRegex(rule, r"(?m)^  dedup_interval: 1s$")
 
     def test_parser_rejects_mismatched_values_and_timestamps(self):
         response = b'{"metric":{"device":"synthetic"},"values":[10],"timestamps":[]}\n'

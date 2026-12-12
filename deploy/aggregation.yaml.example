@@ -3,31 +3,37 @@
 # the same global retention period; this is downsampling, not tiered retention.
 - match: '{homemonitor_kind="gauge"}'
   interval: 5m
+  dedup_interval: 1s
   enable_windows: true
   by: [device, homemonitor_unit]
   outputs: [min, max, sum_samples, count_samples]
 - match: '{homemonitor_kind="gauge"}'
   interval: 1h
+  dedup_interval: 1s
   enable_windows: true
   by: [device, homemonitor_unit]
   outputs: [min, max, sum_samples, count_samples]
 - match: '{homemonitor_kind="gauge"}'
   interval: 24h
+  dedup_interval: 1s
   enable_windows: true
   by: [device, homemonitor_unit]
   outputs: [min, max, sum_samples, count_samples]
 - match: '{homemonitor_kind="counter"}'
   interval: 5m
+  dedup_interval: 1s
   enable_windows: true
   by: [device, homemonitor_unit]
   outputs: [increase_prometheus, count_samples]
 - match: '{homemonitor_kind="counter"}'
   interval: 1h
+  dedup_interval: 1s
   enable_windows: true
   by: [device, homemonitor_unit]
   outputs: [increase_prometheus, count_samples]
 - match: '{homemonitor_kind="counter"}'
   interval: 24h
+  dedup_interval: 1s
   enable_windows: true
   by: [device, homemonitor_unit]
   outputs: [increase_prometheus, count_samples]

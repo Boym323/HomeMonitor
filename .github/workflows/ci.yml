@@ -74,11 +74,13 @@ jobs:
           cat > "$config" <<'EOF'
           - match: '{homemonitor_kind="gauge"}'
             interval: 10s
+            dedup_interval: 1s
             enable_windows: true
             by: [device]
             outputs: [min, max, sum_samples, count_samples]
           - match: '{homemonitor_kind="counter"}'
             interval: 10s
+            dedup_interval: 1s
             enable_windows: true
             by: [device]
             outputs: [increase_prometheus, count_samples]
@@ -89,7 +91,6 @@ jobs:
             -retentionPeriod=1d \
             -streamAggr.config="$config" \
             -streamAggr.keepInput \
-            -streamAggr.dedupInterval=1ms \
             -dedup.minScrapeInterval=1ms \
             -loggerLevel=ERROR > "$RUNNER_TEMP/vm.log" 2>&1 &
           vm_pid=$!
