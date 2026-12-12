@@ -215,6 +215,24 @@ func TestQueueRejectsBatchBeyondDiskLimitAndReportsDrop(t *testing.T) {
 	}
 }
 
+func TestQueueRejectsInterruptedUncertaintyMarker(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "metrics")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	tempMarker := filepath.Join(dir, ".tmp-uncertain-incomplete")
+	if err := os.WriteFile(tempMarker, []byte("partial"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if q, err := Open(dir, 1<<20, &recordingWriter{}); err == nil {
+		q.Close()
+		t.Fatal("opened queue after an interrupted uncertainty marker")
+	}
+	if _, err := os.Stat(tempMarker); err != nil {
+		t.Fatalf("interrupted uncertainty marker was removed: %v", err)
+	}
+}
+
 func TestQueueUncertainDropCountPersistenceIsVisible(t *testing.T) {
 	q, err := Open(filepath.Join(t.TempDir(), "metrics"), 1, &recordingWriter{})
 	if err != nil {

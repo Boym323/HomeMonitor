@@ -146,6 +146,9 @@ func (q *Queue) load() error {
 		if err != nil {
 			return errors.New("metric queue entry cannot be inspected")
 		}
+		if strings.HasPrefix(name, ".tmp-uncertain-") {
+			return errors.New("metric queue uncertainty marker was not committed")
+		}
 		if strings.HasPrefix(name, ".tmp-") {
 			if !info.Mode().IsRegular() {
 				return errors.New("invalid temporary metric queue entry")
