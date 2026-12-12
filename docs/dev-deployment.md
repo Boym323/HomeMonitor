@@ -77,7 +77,10 @@ The poller-to-API Unix socket uses the `/v1` JSON contract. New pollers may add
 fields that older API clients ignore; existing field names and meanings must
 remain compatible for the lifetime of `/v1`. A breaking wire change requires a
 new endpoint version and a reviewed rollout plan so the API and poller can be
-updated independently.
+updated independently. Status requires the `collectors`, `devices`, `incidents`,
+`metric_queue`, and boolean `incident_journal_error` fields with their expected
+object/array types. Missing or mistyped required fields make API status return
+503 instead of silently defaulting an absent journal-error flag to healthy.
 
 In poller mode, the inventory watcher checks every two seconds and fingerprints
 content and file metadata, including permissions. A permission-only change is

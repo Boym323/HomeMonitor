@@ -126,11 +126,35 @@ type Client struct {
 }
 
 func (c Client) RuntimeStatus(ctx context.Context) (api.RuntimeStatus, error) {
-	var status api.RuntimeStatus
-	if err := c.get(ctx, "/v1/status", &status); err != nil {
+	var fields map[string]json.RawMessage
+	if err := c.get(ctx, "/v1/status", &fields); err != nil {
 		return api.RuntimeStatus{}, err
 	}
+	if !jsonObject(fields["collectors"]) || !jsonObject(fields["devices"]) ||
+		!jsonArray(fields["incidents"]) || !jsonObject(fields["metric_queue"]) ||
+		(!bytes.Equal(bytes.TrimSpace(fields["incident_journal_error"]), []byte("true")) &&
+			!bytes.Equal(bytes.TrimSpace(fields["incident_journal_error"]), []byte("false"))) {
+		return api.RuntimeStatus{}, errors.New("poller control status is missing required fields or has invalid field types")
+	}
+	data, err := json.Marshal(fields)
+	if err != nil {
+		return api.RuntimeStatus{}, errors.New("poller control status is invalid")
+	}
+	var status api.RuntimeStatus
+	if err := json.Unmarshal(data, &status); err != nil {
+		return api.RuntimeStatus{}, errors.New("poller control status is invalid")
+	}
 	return status, nil
+}
+
+func jsonObject(data json.RawMessage) bool {
+	data = bytes.TrimSpace(data)
+	return len(data) > 0 && data[0] == '{'
+}
+
+func jsonArray(data json.RawMessage) bool {
+	data = bytes.TrimSpace(data)
+	return len(data) > 0 && data[0] == '['
 }
 
 func (c Client) IncidentHistory(ctx context.Context, limit int) (any, error) {

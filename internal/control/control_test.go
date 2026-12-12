@@ -88,6 +88,22 @@ func TestClientAcceptsAdditiveFieldsFromNewerPoller(t *testing.T) {
 	}
 }
 
+func TestClientRejectsControlStatusMissingRequiredFields(t *testing.T) {
+	cases := map[string]string{
+		"incident journal status": `{"collectors":{},"devices":{},"incidents":[],"metric_queue":{}}`,
+		"metric queue status":     `{"collectors":{},"devices":{},"incidents":[],"incident_journal_error":false}`,
+		"invalid incident flag":   `{"collectors":{},"devices":{},"incidents":[],"metric_queue":{},"incident_journal_error":"false"}`,
+		"invalid incidents shape": `{"collectors":{},"devices":{},"incidents":{},"metric_queue":{},"incident_journal_error":false}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := testControlClient(t, body).RuntimeStatus(context.Background()); err == nil {
+				t.Fatal("accepted control status without a required protocol field")
+			}
+		})
+	}
+}
+
 func TestClientRejectsTrailingControlJSON(t *testing.T) {
 	body := `{"collectors":{},"devices":{},"incidents":[],"incident_journal_error":false}{}`
 	if _, err := testControlClient(t, body).RuntimeStatus(context.Background()); err == nil {
