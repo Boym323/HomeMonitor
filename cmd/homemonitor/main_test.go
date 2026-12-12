@@ -1,15 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1219,7 +1223,7 @@ func TestSeparatedAPIStartsWithoutPollerState(t *testing.T) {
 	}
 }
 
-func TestPollerSIGTERMWritesCheckpointBeforeExit(t *testing.T) {
+func TestPollerSIGTERMCheckpointsAndKeepsUndeliveredMetricBatch(t *testing.T) {
 	if os.Getenv("HOMEMONITOR_TEST_POLLER_HELPER") == "1" {
 		runSeparated("poller")
 		return
@@ -1228,17 +1232,60 @@ func TestPollerSIGTERMWritesCheckpointBeforeExit(t *testing.T) {
 	if err := os.Chmod(dataDir, 0700); err != nil {
 		t.Fatal(err)
 	}
+	queueDir := filepath.Join(dataDir, "metric-queue")
+	queue, err := metricqueue.Open(queueDir, 64<<20, idleSink{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample := series.Sample{
+		Metric: "synthetic_sigterm_queued", Unit: "count", Kind: series.Gauge,
+		Labels: map[string]string{"device": "synthetic-host"}, Time: time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC), Value: 7,
+	}
+	if err := queue.Write(context.Background(), []series.Sample{sample}); err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.Close(); err != nil {
+		t.Fatal(err)
+	}
+	queuedFiles, err := filepath.Glob(filepath.Join(queueDir, "*.batch"))
+	if err != nil || len(queuedFiles) != 1 {
+		t.Fatalf("prepared queue files=%v err=%v", queuedFiles, err)
+	}
+	queuedBefore, err := os.ReadFile(queuedFiles[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestStarted := make(chan []byte, 1)
+	stopHandler := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			return
+		}
+		select {
+		case requestStarted <- body:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-stopHandler:
+		}
+	}))
+	defer func() {
+		close(stopHandler)
+		server.Close()
+	}()
 	socketDir := filepath.Join(dataDir, "control")
 	if err := os.Mkdir(socketDir, 0750); err != nil {
 		t.Fatal(err)
 	}
 	socket := filepath.Join(socketDir, "control.sock")
-	cmd := exec.Command(os.Args[0], "-test.run=^TestPollerSIGTERMWritesCheckpointBeforeExit$")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestPollerSIGTERMCheckpointsAndKeepsUndeliveredMetricBatch$")
 	cmd.Env = []string{
 		"HOMEMONITOR_TEST_POLLER_HELPER=1",
 		"HOMEMONITOR_DATA_DIR=" + dataDir,
 		"HOMEMONITOR_CONTROL_SOCKET=" + socket,
-		"HOMEMONITOR_VICTORIA_URL=http://127.0.0.1:8428",
+		"HOMEMONITOR_VICTORIA_URL=" + server.URL,
 	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -1266,6 +1313,14 @@ func TestPollerSIGTERMWritesCheckpointBeforeExit(t *testing.T) {
 	if _, err := os.Lstat(socket); err != nil {
 		t.Fatalf("poller control socket was not created: %v", err)
 	}
+	select {
+	case body := <-requestStarted:
+		if !strings.Contains(string(body), "synthetic_sigterm_queued") || !strings.Contains(string(body), strconv.FormatInt(sample.Time.UnixMilli(), 10)) {
+			t.Fatalf("poller did not send the original queued metric and timestamp: %q", body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("poller did not begin delivering the persisted batch")
+	}
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
@@ -1291,5 +1346,19 @@ func TestPollerSIGTERMWritesCheckpointBeforeExit(t *testing.T) {
 	}
 	if checkpoint.Version != engine.SchedulerStateSchemaVersion || checkpoint.SavedAt.IsZero() || len(checkpoint.Tasks) == 0 {
 		t.Fatalf("SIGTERM checkpoint is incomplete: %+v", checkpoint)
+	}
+	queuedAfter, err := os.ReadFile(queuedFiles[0])
+	if err != nil || !bytes.Equal(queuedAfter, queuedBefore) {
+		t.Fatalf("SIGTERM changed or removed the undelivered metric batch: err=%v", err)
+	}
+	reopened, err := metricqueue.Open(queueDir, 64<<20, idleSink{})
+	if err != nil {
+		t.Fatalf("queue could not replay persisted batch after poller exit: %v", err)
+	}
+	if status := reopened.Status(); status.PendingBatches != 1 || status.PendingBytes == 0 {
+		t.Fatalf("persisted metric batch was not pending after restart: %+v", status)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
