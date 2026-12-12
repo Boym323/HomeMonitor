@@ -846,7 +846,8 @@ func TestSchedulerReloadWaitsForChangedCollectorBeforeStartingReplacement(t *tes
 func TestSchedulerReloadResetsStatusForChangedCollectorConfiguration(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)}
 	oldTask := Task{ID: "reloadable", Target: "old_target", Interval: time.Second, Timeout: time.Second, Collector: &testCollector{}, ConfigFingerprint: "v1"}
-	s := &Scheduler{Tasks: []Task{oldTask}, Sink: &testSink{}, Workers: 1, Clock: clock}
+	stableTask := Task{ID: "stable", Target: "stable_target", Interval: time.Second, Timeout: time.Second, Collector: &testCollector{}, ConfigFingerprint: "stable-v1"}
+	s := &Scheduler{Tasks: []Task{oldTask, stableTask}, Sink: &testSink{}, Workers: 2, Clock: clock}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.Run(ctx) }()
@@ -862,17 +863,22 @@ func TestSchedulerReloadResetsStatusForChangedCollectorConfiguration(t *testing.
 	clock.Advance(0)
 	waitFor(t, func() bool {
 		status := s.Status()[oldTask.ID]
-		return !status.LastSuccess.IsZero() && status.SampleCount == 1
+		stable := s.Status()[stableTask.ID]
+		return !status.LastSuccess.IsZero() && status.SampleCount == 1 && !stable.LastSuccess.IsZero() && stable.SampleCount == 1
 	})
+	stableStatus := s.Status()[stableTask.ID]
 
 	newTask := oldTask
 	newTask.Target = "new_target"
 	newTask.ConfigFingerprint = "v2"
-	if err := s.Reload(ctx, []Task{newTask}); err != nil {
+	if err := s.Reload(ctx, []Task{newTask, stableTask}); err != nil {
 		t.Fatal(err)
 	}
 	if status := s.Status()[newTask.ID]; status != (Status{}) {
 		t.Fatalf("changed collector retained status from the old configuration: %+v", status)
+	}
+	if status := s.Status()[stableTask.ID]; status != stableStatus {
+		t.Fatalf("unchanged collector status changed during reload: before=%+v after=%+v", stableStatus, status)
 	}
 }
 
