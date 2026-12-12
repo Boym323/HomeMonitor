@@ -215,14 +215,35 @@ func TestQueueRejectsBatchBeyondDiskLimitAndReportsDrop(t *testing.T) {
 	}
 }
 
+func TestQueueUncertainDropCountPersistenceIsVisible(t *testing.T) {
+	q, err := Open(filepath.Join(t.TempDir(), "metrics"), 1, &recordingWriter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	q.syncDir = func(string) error { return errors.New("synthetic directory sync failure") }
+	if err := q.Write(context.Background(), fixtureBatch()); !errors.Is(err, ErrUncertain) {
+		t.Fatalf("drop count persistence failure returned %v, want ErrUncertain", err)
+	}
+	status := q.Status()
+	if !status.Uncertain || !status.LastDeliveryError || status.DroppedBatches != 1 {
+		t.Fatalf("uncertain drop was not visible in status: %+v", status)
+	}
+	if err := q.Run(context.Background()); !errors.Is(err, ErrUncertain) {
+		t.Fatalf("queue permitted delivery after uncertain drop persistence: %v", err)
+	}
+}
+
 func TestQueuePersistsDroppedBatchCountAcrossRestart(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "metrics")
 	q, err := Open(dir, 1, &recordingWriter{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := q.Write(context.Background(), fixtureBatch()); !errors.Is(err, ErrFull) {
-		t.Fatalf("expected bounded queue error, got %v", err)
+	for i := 0; i < 2; i++ {
+		if err := q.Write(context.Background(), fixtureBatch()); !errors.Is(err, ErrFull) {
+			t.Fatalf("expected bounded queue error on attempt %d, got %v", i+1, err)
+		}
 	}
 	if err := q.Close(); err != nil {
 		t.Fatal(err)
@@ -233,8 +254,8 @@ func TestQueuePersistsDroppedBatchCountAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	if got := reopened.Status().DroppedBatches; got != 1 {
-		t.Fatalf("dropped batch count after restart=%d want 1", got)
+	if got := reopened.Status().DroppedBatches; got != 2 {
+		t.Fatalf("dropped batch count after restart=%d want 2", got)
 	}
 }
 
