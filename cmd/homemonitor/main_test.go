@@ -757,6 +757,102 @@ func TestConfigWatcherReloadsRunningSchedulerAfterAtomicInventoryReplace(t *test
 	<-watcherDone
 }
 
+func TestReloadPollerConfigKeepsCollectorsWhenActiveAlertRuleRemovalFails(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("HOMEMONITOR_DATA_DIR", dataDir)
+	path := filepath.Join(dataDir, "inventory.yaml")
+	writeInventory := func(path, interval string, includeRule bool) {
+		t.Helper()
+		contents := "collectors:\n  - id: self\n    module: self\n    target: monitor\n    interval: " + interval + "\n    timeout: 5s\n"
+		if includeRule {
+			contents += "alert_rules:\n  - id: hot\n    metric: temperature_celsius\n    unit: C\n    direction: above\n    threshold: 70\n    severity: warning\n    consecutive: 1\n    recovery_consecutive: 1\n"
+		} else {
+			contents += "alert_rules: []\n"
+		}
+		if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeInventory(path, "30s", true)
+	inventory, err := loadInventory(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks, err := buildInitialTasks(inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	processor, err := alerts.New(inventory.AlertRules, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	observation := &series.Sample{Metric: "temperature_celsius", Unit: "C", Kind: series.Gauge, Labels: map[string]string{"device": "monitor"}, Time: now, Value: 80}
+	if _, err := processor.Evaluate("monitor", observation, nil, now, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if len(processor.Active()) != 1 {
+		t.Fatal("expected active incident before configuration reload")
+	}
+	scheduler := &engine.Scheduler{Tasks: tasks, Sink: discardingMetricSink{}, Workers: 1}
+	runCtx, stop := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- scheduler.Run(runCtx) }()
+	defer func() {
+		stop()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("scheduler stopped with error: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Error("scheduler did not stop")
+		}
+	}()
+	startDeadline := time.After(time.Second)
+	for {
+		if err := scheduler.Reload(context.Background(), tasks); err == nil {
+			break
+		}
+		select {
+		case <-startDeadline:
+			t.Fatal("scheduler did not start")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	writeInventory(path, "45s", false)
+	if err := reloadPollerConfig(runCtx, path, scheduler, processor); err == nil {
+		t.Fatal("removed an alert rule with an active incident")
+	}
+	if got := scheduler.MaxTaskInterval(); got != 30*time.Second {
+		t.Fatalf("collector config changed despite alert-rule commit failure: %s", got)
+	}
+	if len(processor.Active()) != 1 {
+		t.Fatal("failed configuration reload changed active incident state")
+	}
+
+	recoveryAt := now.Add(time.Second)
+	observation = &series.Sample{Metric: "temperature_celsius", Unit: "C", Kind: series.Gauge, Labels: map[string]string{"device": "monitor"}, Time: recoveryAt, Value: 60}
+	evaluation, err := processor.Evaluate("monitor", observation, nil, recoveryAt, time.Minute)
+	if err != nil || evaluation.Incident != nil || len(processor.Active()) != 0 {
+		t.Fatalf("failed reload did not preserve the old rule for incident recovery: evaluation=%+v active=%+v err=%v", evaluation, processor.Active(), err)
+	}
+	writeInventory(path, "45s", false)
+	if err := reloadPollerConfig(runCtx, path, scheduler, processor); err != nil {
+		t.Fatalf("valid joint reload failed after incident recovery: %v", err)
+	}
+	if got := scheduler.MaxTaskInterval(); got != 45*time.Second {
+		t.Fatalf("valid collector config was not committed: interval=%s", got)
+	}
+	probeAt := now.Add(2 * time.Second)
+	observation = &series.Sample{Metric: "temperature_celsius", Unit: "C", Kind: series.Gauge, Labels: map[string]string{"device": "monitor"}, Time: probeAt, Value: 80}
+	evaluation, err = processor.Evaluate("monitor", observation, nil, probeAt, time.Minute)
+	if err != nil || evaluation.Incident != nil {
+		t.Fatalf("removed alert rule remained active after successful reload: %+v err=%v", evaluation, err)
+	}
+}
+
 func TestConfigFileVersionDetectsContentChangeWithSameSizeAndMtime(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "inventory.yaml")
 	if err := os.WriteFile(path, []byte("aaaa"), 0600); err != nil {
