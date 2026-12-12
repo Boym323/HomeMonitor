@@ -456,7 +456,9 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	for _, t := range s.Tasks {
 		st := &taskState{task: t, generation: 1, next: now.Add(durationJitter(s.Jitter)), backoff: t.Interval}
 		if saved, ok := checkpoint.Task(t.ID); ok && saved.ConfigFingerprint == t.ConfigFingerprint {
-			st.next, st.backoff = saved.NextRun, saved.Backoff
+			// Checkpoints contain wall-clock deadlines without Go's monotonic
+			// clock reading. Rebase the remaining delay onto this process clock.
+			st.next, st.backoff = now.Add(saved.NextRun.Sub(now)), saved.Backoff
 			if overdue := now.Sub(st.next); overdue >= t.Interval {
 				missed := uint64(overdue / t.Interval)
 				saved.Status.MissedRuns = saturatingAddUint64(saved.Status.MissedRuns, missed)
