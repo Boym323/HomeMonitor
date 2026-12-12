@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -125,32 +126,43 @@ func TestSchedulerWritesAndStopsCleanly(t *testing.T) {
 }
 
 func TestSchedulerCancellationDoesNotRunQueuedJobsOrBlockWorkers(t *testing.T) {
-	started := make(chan struct{})
+	for _, workers := range []int{1, 2} {
+		t.Run(fmt.Sprintf("workers_%d", workers), func(t *testing.T) {
+			testSchedulerCancellationDoesNotRunQueuedJobsOrBlockWorkers(t, workers)
+		})
+	}
+}
+
+func testSchedulerCancellationDoesNotRunQueuedJobsOrBlockWorkers(t *testing.T, workers int) {
+	started := make(chan struct{}, workers)
 	release := make(chan struct{})
 	var calls atomic.Int32
 	collector := collectorFunc(func(ctx context.Context, _ string) ([]series.Sample, error) {
-		if calls.Add(1) == 1 {
-			close(started)
+		if calls.Add(1) <= int32(workers) {
+			started <- struct{}{}
 			<-release // deliberately released only after Run has observed cancellation
 		}
 		return nil, ctx.Err()
 	})
 	clock := &fakeClock{now: time.Now()}
-	s := &Scheduler{Tasks: []Task{
-		{ID: "running", Target: "synthetic", Interval: time.Second, Timeout: time.Second, Collector: collector},
-		{ID: "queued", Target: "synthetic", Interval: time.Second, Timeout: time.Second, Collector: collector},
-	}, Sink: &testSink{}, Workers: 1, Clock: clock}
+	tasks := make([]Task, workers*2)
+	for i := range tasks {
+		tasks[i] = Task{ID: fmt.Sprintf("task-%d", i), Target: "synthetic", Interval: time.Second, Timeout: time.Second, Collector: collector}
+	}
+	s := &Scheduler{Tasks: tasks, Sink: &testSink{}, Workers: workers, Clock: clock}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.Run(ctx) }()
 	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
 	clock.Advance(0)
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("first collector did not start")
+	for i := 0; i < workers; i++ {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatalf("only %d of %d workers started a collector", i, workers)
+		}
 	}
-	// Give the scheduler time to enqueue the second task while its only worker is occupied.
+	// Give the scheduler time to fill its bounded job queue behind occupied workers.
 	time.Sleep(20 * time.Millisecond)
 	cancel()
 	select {
@@ -167,8 +179,8 @@ func TestSchedulerCancellationDoesNotRunQueuedJobsOrBlockWorkers(t *testing.T) {
 	case <-time.After(150 * time.Millisecond):
 		t.Fatal("Run remained blocked while workers drained after cancellation")
 	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("queued collector ran after cancellation: calls=%d", got)
+	if got := calls.Load(); got != int32(workers) {
+		t.Fatalf("queued collector ran after cancellation: calls=%d workers=%d", got, workers)
 	}
 }
 
