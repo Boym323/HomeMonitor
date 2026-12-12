@@ -76,8 +76,9 @@ but its timing and filesystem behavior still need DEV runtime acceptance.
 
 The split is an initial process boundary, not yet an update-continuity
 acceptance. Poller handoff, configuration reload, persistent metric queue,
-automated rollback, and runtime/systemd restart behavior still require their
-own runtime DEV acceptance before replacing the running combined unit.
+poller-lock contention, automated rollback, and runtime/systemd restart behavior
+still require their own runtime DEV acceptance before replacing the running
+combined unit.
 Templates and sanitized environment examples are included in build artifacts;
 review and install them only in a separately approved DEV change.
 

@@ -91,6 +91,7 @@ class SystemdRuntimeTest(unittest.TestCase):
                 port = listener.getsockname()[1]
 
             unit = f"homemonitor-runtime-{uuid.uuid4().hex}.service"
+            competitor = f"homemonitor-poller-conflict-{uuid.uuid4().hex}.service"
             state_name = f"homemonitor-runtime-{uuid.uuid4().hex}"
             state_dir = Path("/var/lib") / state_name
             self.assertFalse(state_dir.exists(), "randomized transient StateDirectory already exists")
@@ -125,6 +126,28 @@ class SystemdRuntimeTest(unittest.TestCase):
                 self.assertEqual(self.read_cgroup_file(cgroup_root / "memory.max"), "268435456")
                 self.assertEqual(self.read_cgroup_file(cgroup_root / "cpu.max"), "50000 100000")
 
+                competitor_command = [
+                    "systemd-run", "--quiet", "--wait", f"--unit={competitor}",
+                    "--setenv=HOMEMONITOR_PROCESS_MODE=poller",
+                    "--setenv=HOMEMONITOR_CONFIG=", f"--setenv=HOMEMONITOR_DATA_DIR={state_dir}",
+                    "--setenv=HOMEMONITOR_VICTORIA_URL=http://127.0.0.1:8428",
+                    "--property=Type=exec", "--property=User=nobody", "--property=Group=nogroup",
+                    "--property=Restart=no", f"--property=StateDirectory={state_name}",
+                    "--property=StateDirectoryMode=0700", f"--property=ReadWritePaths={state_dir}",
+                    "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes",
+                    "--property=ProtectSystem=strict", "--property=ProtectHome=yes",
+                    "--property=CapabilityBoundingSet=", "--property=UMask=0077", str(binary),
+                ]
+                conflict = self.run_system(*competitor_command, check=False, capture_output=True, text=True, timeout=15)
+                self.assertNotEqual(conflict.returncode, 0, "second poller unexpectedly shared persistent state")
+                self.assertEqual(self.show(unit, "ActiveState"), "active")
+                logs = self.run_system(
+                    "journalctl", "--unit", competitor, "--no-pager", "--output=cat",
+                    check=False, capture_output=True, text=True,
+                )
+                self.assertIn("another poller already owns the persistent data directory", logs.stdout + logs.stderr)
+                self.run_system("systemctl", "reset-failed", competitor, check=False, capture_output=True)
+
                 self.run_system("systemctl", "restart", unit)
                 self.wait_ready(unit, url)
                 self.assertNotEqual(first_invocation, self.show(unit, "InvocationID"))
@@ -138,6 +161,8 @@ class SystemdRuntimeTest(unittest.TestCase):
                 self.assertEqual(self.show(unit, "ExecMainStatus"), "0")
             finally:
                 self.run_system("systemctl", "stop", unit, check=False, capture_output=True)
+                self.run_system("systemctl", "stop", competitor, check=False, capture_output=True)
+                self.run_system("systemctl", "reset-failed", competitor, check=False, capture_output=True)
                 if state_dir.exists():
                     shutil.rmtree(state_dir)
                 self.assertFalse(state_dir.exists(), "temporary systemd StateDirectory was not cleaned")
