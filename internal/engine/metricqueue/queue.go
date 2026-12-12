@@ -264,7 +264,11 @@ func (q *Queue) load() error {
 			}
 			q.pendingBytes += info.Size()
 			if seq >= q.nextSequence {
-				q.nextSequence = seq + 1
+				if seq == ^uint64(0) {
+					q.nextSequence = 0
+				} else {
+					q.nextSequence = seq + 1
+				}
 			}
 		}
 		if readErr != nil {
@@ -275,9 +279,6 @@ func (q *Queue) load() error {
 		}
 	}
 	sort.Slice(q.entries, func(i, j int) bool { return q.entries[i].name < q.entries[j].name })
-	if q.nextSequence == 0 {
-		return errors.New("metric queue sequence exhausted")
-	}
 	return nil
 }
 
@@ -386,7 +387,7 @@ func (q *Queue) Write(ctx context.Context, samples []series.Sample) error {
 		}
 		return ErrFull
 	}
-	if q.nextSequence == 0 {
+	if q.nextSequence == 0 || q.nextSequence == ^uint64(0) {
 		return errors.New("metric queue sequence exhausted")
 	}
 	name := fmt.Sprintf("%020d.batch", q.nextSequence)
@@ -607,6 +608,9 @@ func (q *Queue) ack(item entry) error {
 	}
 	q.entries = q.entries[1:]
 	q.pendingBytes -= item.size
+	if q.nextSequence == 0 && len(q.entries) == 0 {
+		q.nextSequence = 1
+	}
 	q.lastError = false
 	q.lastSuccess = time.Now().UTC()
 	return nil

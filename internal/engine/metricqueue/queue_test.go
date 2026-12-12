@@ -180,7 +180,11 @@ func TestQueuePersistsTimestampedBatchAcrossRestartAndAcknowledgesSuccess(t *tes
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- q.Run(ctx) }()
-	waitFor(t, func() bool { return q.Status().PendingBatches == 0 })
+	waitFor(t, func() bool {
+		writer.mu.Lock()
+		defer writer.mu.Unlock()
+		return q.Status().PendingBatches == 0 && len(writer.batches) == 1
+	})
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -671,6 +675,82 @@ func TestQueueDoesNotAcknowledgeARecordThatBecomesEmpty(t *testing.T) {
 	}
 	if batch, _, ok, err := q.peek(); err == nil || ok || len(batch) != 0 {
 		t.Fatalf("accepted empty replacement batch: batch=%v ok=%t err=%v", batch, ok, err)
+	}
+}
+
+func TestQueueRejectsSequenceThatWouldOverflowAfterRestart(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "metrics")
+	q, err := Open(dir, 1<<20, &recordingWriter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.nextSequence = ^uint64(0)
+	if err := q.Write(context.Background(), fixtureBatch()); err == nil || !strings.Contains(err.Error(), "sequence exhausted") {
+		t.Fatalf("write at exhausted sequence returned %v", err)
+	}
+	if status := q.Status(); status.PendingBatches != 0 || status.PendingBytes != 0 {
+		t.Fatalf("sequence exhaustion partially enqueued a batch: %+v", status)
+	}
+	if err := q.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir, 1<<20, &recordingWriter{})
+	if err != nil {
+		t.Fatalf("queue could not reopen after sequence exhaustion: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestQueueDrainsPersistedMaximumSequenceAndResumesFromOne(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "metrics")
+	q, err := Open(dir, 1<<20, &recordingWriter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := encodeRecord(record{EnqueuedAt: time.Now().UTC(), Samples: fixtureBatch()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	maxSequencePath := filepath.Join(dir, "18446744073709551615.batch")
+	if err := os.WriteFile(maxSequencePath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	writer := &recordingWriter{}
+	q, err = Open(dir, 1<<20, writer)
+	if err != nil {
+		t.Fatalf("queue could not open persisted final sequence for delivery: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- q.Run(ctx) }()
+	waitFor(t, func() bool {
+		writer.mu.Lock()
+		defer writer.mu.Unlock()
+		return q.Status().PendingBatches == 0 && len(writer.batches) == 1
+	})
+	if err := q.Write(context.Background(), fixtureBatch()); err != nil {
+		cancel()
+		<-done
+		q.Close()
+		t.Fatalf("queue did not resume after draining final sequence: %v", err)
+	}
+	waitFor(t, func() bool { return q.Status().PendingBatches == 0 })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
+	if len(writer.batches) != 2 {
+		t.Fatalf("delivered batches=%d want 2", len(writer.batches))
 	}
 }
 
