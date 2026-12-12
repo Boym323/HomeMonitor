@@ -319,6 +319,9 @@ func runSeparated(mode string) {
 			cancelRun()
 			log.Fatal(err)
 		}
+		// Shutdown can race with Serve starting. Closing the listener explicitly
+		// guarantees the Unix socket path is removed even if Serve never accepted it.
+		defer listener.Close()
 		go func() {
 			if err := controlServer.Serve(listener); err != nil && err != http.ErrServerClosed {
 				log.Printf("poller control server stopped: %v", err)

@@ -1326,6 +1326,64 @@ func TestSeparatedAPIShutdownLeavesPollerAvailable(t *testing.T) {
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("API poller status code=%d want %d", response.StatusCode, http.StatusOK)
 	}
+	if err := poller.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := poller.Wait(); err != nil {
+		t.Fatalf("poller did not stop cleanly while API remained active: %v", err)
+	}
+	response, err = client.Get("http://" + addr + "/healthz")
+	if err != nil {
+		t.Fatalf("API stopped with poller: %v", err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("API health after poller shutdown=%d want %d", response.StatusCode, http.StatusOK)
+	}
+	response, err = client.Get(statusURL)
+	if err != nil {
+		t.Fatalf("API did not answer after poller shutdown: %v", err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("API status without poller=%d want %d", response.StatusCode, http.StatusServiceUnavailable)
+	}
+	restartedPoller := exec.Command(os.Args[0], "-test.run=^TestSeparatedAPIShutdownLeavesPollerAvailable$")
+	restartedPoller.Env = []string{
+		"HOMEMONITOR_TEST_API_POLLERS_HELPER=poller",
+		"HOMEMONITOR_DATA_DIR=" + dataDir,
+		"HOMEMONITOR_CONTROL_SOCKET=" + controlSocket,
+		"HOMEMONITOR_VICTORIA_URL=" + vm.URL,
+	}
+	if err := restartedPoller.Start(); err != nil {
+		t.Fatal(err)
+	}
+	poller = restartedPoller
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if info, err := os.Lstat(controlSocket); err == nil && info.Mode()&os.ModeSocket != 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if info, err := os.Lstat(controlSocket); err != nil || info.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("restarted poller control socket was not created: info=%v err=%v", info, err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		response, err = client.Get(statusURL)
+		if err == nil && response.StatusCode == http.StatusOK {
+			_ = response.Body.Close()
+			break
+		}
+		if response != nil {
+			_ = response.Body.Close()
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil || response == nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("API did not recover poller status after poller restart: response=%v err=%v", response, err)
+	}
 	if err := apiProcess.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
