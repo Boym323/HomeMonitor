@@ -9,7 +9,17 @@ import os
 import re
 import time
 from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, new_url):
+        return None
+
+
+def _open_request(request: Request, timeout: int = 5):
+    opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
+    return opener.open(request, timeout=timeout)
 
 
 def local_origin(raw: str) -> str:
@@ -57,7 +67,7 @@ def request(base: str, path: str, query: dict[str, str] | None = None, body: byt
     if query:
         url += "?" + urlencode(query)
     headers = {"Content-Type": "text/plain; version=0.0.4"} if body else {}
-    with urlopen(Request(url, data=body, headers=headers), timeout=5) as response:
+    with _open_request(Request(url, data=body, headers=headers), timeout=5) as response:
         data = response.read(2 << 20)
         if response.status < 200 or response.status >= 300:
             raise RuntimeError(f"VictoriaMetrics returned HTTP {response.status}")
@@ -112,7 +122,7 @@ def api_contains_max(base: str, metric: str, device: str, from_ms: int, to_ms: i
     from_time = datetime.fromtimestamp(from_ms / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
     to_time = datetime.fromtimestamp(to_ms / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
     query = urlencode({"metric": metric, "device": device, "from": from_time, "to": to_time, "width": "1500", "kind": "gauge"})
-    with urlopen(Request(base + "/api/v1/metrics?" + query), timeout=5) as response:
+    with _open_request(Request(base + "/api/v1/metrics?" + query), timeout=5) as response:
         data = response.read((2 << 20) + 1)
         if response.status != 200 or len(data) > 2 << 20:
             raise RuntimeError("HomeMonitor API returned an invalid response")

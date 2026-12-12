@@ -4,7 +4,8 @@ import importlib.util
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import patch
+from urllib.request import ProxyHandler
+from unittest.mock import MagicMock, Mock, patch
 
 
 SCRIPT = Path(__file__).with_name("test-vm-stream-aggregation.py")
@@ -15,7 +16,38 @@ ACCEPTANCE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ACCEPTANCE)
 
 
+def _http_response(body):
+    response = MagicMock(status=200)
+    response.read.return_value = body
+    response.__enter__.return_value = response
+    response.__exit__.return_value = None
+    return response
+
+
+def _fake_opener(*responses):
+    opener = Mock()
+    opener.open.side_effect = responses
+    return opener
+
+
 class ExportedPointsTest(unittest.TestCase):
+    def test_http_requests_disable_proxies_and_redirects(self):
+        vm_response = _http_response(b"accepted")
+        api_response = _http_response(
+            b'{"status":"success","data":{"resultType":"homemonitor","result":[{"max":[[1,"999"]]}]}}'
+        )
+        opener = _fake_opener(vm_response, api_response)
+        with patch.object(ACCEPTANCE, "build_opener", create=True, return_value=opener) as build_opener:
+            self.assertEqual(ACCEPTANCE.request("http://127.0.0.1:8428", "/write"), b"accepted")
+            self.assertTrue(ACCEPTANCE.api_contains_max(
+                "http://127.0.0.1:8080", "synthetic_gauge", "synthetic", 1000, 2000, 999
+            ))
+        self.assertEqual(build_opener.call_count, 2)
+        for call in build_opener.call_args_list:
+            handlers = call.args
+            self.assertTrue(any(isinstance(handler, ProxyHandler) and handler.proxies == {} for handler in handlers))
+            self.assertTrue(any(isinstance(handler, ACCEPTANCE._NoRedirectHandler) for handler in handlers))
+
     def test_main_requires_explicit_disposable_url_and_confirmation_before_http(self):
         cases = (
             ["--confirm-disposable-vm"],

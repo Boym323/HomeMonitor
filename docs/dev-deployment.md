@@ -205,7 +205,9 @@ python3 scripts/test-vm-stream-aggregation.py \
 
 Run this only against an isolated test instance on a dedicated port; it writes
 synthetic series. The URL is required explicitly (there is no live-service
-default), and the confirmation flag is required before any HTTP request.
+default), and the confirmation flag is required before any HTTP request. The
+acceptance client bypasses environment proxies and rejects redirects, preserving
+the loopback-only boundary for both VM writes and optional API reads.
 The interval argument must match the instance's loaded aggregation config.
 The duplicate-replay case also requires the 1 ms deduplication flags from
 `deploy/victoriametrics.service.example`; it expects repeated raw timestamp
