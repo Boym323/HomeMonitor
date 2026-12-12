@@ -1034,3 +1034,40 @@ func TestSchedulerRestoresUnchangedNextRunFromCheckpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestSchedulerRecordsMissedRunsFromCheckpointBeforeCollectionResult(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	clock := &fakeClock{now: now}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewFileStateStore(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := Task{ID: "restored", Target: "synthetic", Interval: time.Second, Timeout: 900 * time.Millisecond, Collector: &testCollector{wait: true}, ConfigFingerprint: "restored-v1"}
+	if err := store.Save(Checkpoint{Version: SchedulerStateSchemaVersion, SavedAt: now.Add(-10 * time.Second), Tasks: []TaskCheckpoint{{
+		ID: task.ID, ConfigFingerprint: task.ConfigFingerprint, NextRun: now.Add(-3 * time.Second), Backoff: time.Second, Status: Status{MissedRuns: 4},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	scheduler := &Scheduler{Tasks: []Task{task}, Sink: &testSink{}, Workers: 1, Clock: clock, StateStore: store}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- scheduler.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("scheduler did not stop")
+		}
+	}()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
+	clock.Advance(0)
+	waitFor(t, func() bool { return scheduler.Status()[task.ID].Running })
+	if got := scheduler.Status()[task.ID].MissedRuns; got != 7 {
+		t.Fatalf("missed runs after restoring overdue task=%d want 7 before collection result", got)
+	}
+}

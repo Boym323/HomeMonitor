@@ -452,6 +452,15 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		st := &taskState{task: t, generation: 1, next: now.Add(durationJitter(s.Jitter)), backoff: t.Interval}
 		if saved, ok := checkpoint.Task(t.ID); ok && saved.ConfigFingerprint == t.ConfigFingerprint {
 			st.next, st.backoff = saved.NextRun, saved.Backoff
+			if overdue := now.Sub(st.next); overdue >= t.Interval {
+				missed := uint64(overdue / t.Interval)
+				if missed > ^uint64(0)-saved.Status.MissedRuns {
+					saved.Status.MissedRuns = ^uint64(0)
+				} else {
+					saved.Status.MissedRuns += missed
+				}
+				st.next = st.next.Add(time.Duration(missed) * t.Interval)
+			}
 			s.mu.Lock()
 			saved.Status.Running = false
 			s.status[t.ID] = saved.Status
