@@ -92,6 +92,9 @@ func Open(dir string, maxBytes int64, downstream Writer) (*Queue, error) {
 	if dir == "" || !filepath.IsAbs(dir) || strings.ContainsRune(dir, '\x00') || maxBytes < 1 || maxBytes > 1<<30 || downstream == nil {
 		return nil, errors.New("invalid metric queue settings")
 	}
+	if hasSymlinkComponent(dir) {
+		return nil, errors.New("metric queue path contains a symlink")
+	}
 	if err := ensureQueueDirectory(dir, syncDirectory); err != nil {
 		return nil, errors.New("metric queue directory unavailable")
 	}
@@ -145,6 +148,22 @@ func readQueueFile(path string, maxBytes int64) ([]byte, error) {
 		return nil, errors.New("metric queue file cannot be read within its limit")
 	}
 	return data, nil
+}
+
+func hasSymlinkComponent(path string) bool {
+	for current := filepath.Clean(path); ; current = filepath.Dir(current) {
+		info, err := os.Lstat(current)
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+		if err != nil && !os.IsNotExist(err) {
+			return true
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return false
+		}
+	}
 }
 
 func ensureQueueDirectory(dir string, syncDir func(string) error) error {

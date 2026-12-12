@@ -93,6 +93,25 @@ func TestOpenQueueLockDoesNotFollowSymlinks(t *testing.T) {
 	}
 }
 
+func TestOpenRejectsSymlinkedDirectoryAncestor(t *testing.T) {
+	root := t.TempDir()
+	actual := filepath.Join(root, "actual")
+	if err := os.Mkdir(actual, 0700); err != nil {
+		t.Fatal(err)
+	}
+	private := filepath.Join(actual, "private")
+	if err := os.Mkdir(private, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "linked")
+	if err := os.Symlink(actual, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(filepath.Join(link, "private", "queue"), 1<<20, &recordingWriter{}); err == nil {
+		t.Fatal("accepted queue path beneath a symlinked ancestor")
+	}
+}
+
 func TestReadQueueFileDoesNotFollowSymlinks(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")
