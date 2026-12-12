@@ -266,12 +266,30 @@ def _runtime_status(url, collection_not_before=None, scheduler_checkpoint=None, 
         if collection_not_before.tzinfo is None or collection_not_before.utcoffset() is None:
             return False
         checkpoint_tasks = {}
+        due_collectors = set()
         if scheduler_checkpoint is not None:
             if not isinstance(scheduler_checkpoint, dict) or not isinstance(scheduler_checkpoint.get("tasks"), list):
                 return False
+            checkpoint_saved_at = scheduler_checkpoint.get("saved_at")
+            if checkpoint_saved_at is not None:
+                try:
+                    saved_at = datetime.fromisoformat(checkpoint_saved_at.replace("Z", "+00:00"))
+                except (AttributeError, ValueError):
+                    return False
+                if saved_at.tzinfo is None or saved_at.utcoffset() is None:
+                    return False
             for task in scheduler_checkpoint["tasks"]:
                 if not isinstance(task, dict) or not isinstance(task.get("id"), str) or not isinstance(task.get("status"), dict):
                     return False
+                if checkpoint_saved_at is not None:
+                    try:
+                        next_run = datetime.fromisoformat(task["next_run"].replace("Z", "+00:00"))
+                    except (KeyError, AttributeError, ValueError):
+                        return False
+                    if next_run.tzinfo is None or next_run.utcoffset() is None:
+                        return False
+                    if next_run <= datetime.now(timezone.utc):
+                        due_collectors.add(task["id"])
                 checkpoint_tasks[task["id"]] = task["status"]
             if set(checkpoint_tasks) != set(status["collectors"]):
                 return False
@@ -300,7 +318,8 @@ def _runtime_status(url, collection_not_before=None, scheduler_checkpoint=None, 
         queue_success_at = datetime.fromisoformat(queue_last_success.replace("Z", "+00:00"))
         if queue_success_at < collection_not_before or queue_success_at > datetime.now(timezone.utc) + timedelta(seconds=5):
             return False
-        for collector in status["collectors"].values():
+        successful_collectors = set()
+        for collector_id, collector in status["collectors"].items():
             last_run = collector.get("last_run")
             last_success = collector.get("last_success")
             if not last_run or not last_success or collector["sample_count"] < 1:
@@ -313,8 +332,8 @@ def _runtime_status(url, collection_not_before=None, scheduler_checkpoint=None, 
                 and collector_success_at >= collection_not_before
                 and queue_success_at >= collector_success_at
             ):
-                return True
-        return False
+                successful_collectors.add(collector_id)
+        return bool(successful_collectors) and due_collectors.issubset(successful_collectors)
     except Exception:
         return False
 

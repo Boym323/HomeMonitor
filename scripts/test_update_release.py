@@ -362,6 +362,54 @@ class UpdateReleaseTest(unittest.TestCase):
             response.read.return_value = json.dumps(status).encode()
             self.assertFalse(deploy_update._runtime_status("http://127.0.0.1/api/v1/status", started))
 
+    def test_runtime_status_requires_success_for_every_collector_due_at_handoff(self):
+        started = datetime.now(timezone.utc)
+        first_success = started + timedelta(seconds=1)
+        response = MagicMock(status=200)
+        response.__enter__.return_value = response
+        def collector(last_run, last_success, sample_count=1):
+            return {
+                "last_run": last_run.isoformat(), "last_success": last_success.isoformat(),
+                "queue_lag_ms": 0, "failures": 0, "running": False,
+                "collector_error": False, "storage_error": False,
+                "sample_count": sample_count, "missed_runs": 0, "queue_saturated": 0,
+            }
+        status = {
+            "collectors": {
+                "first": collector(first_success, first_success),
+                "second": collector(started - timedelta(seconds=5), started - timedelta(seconds=5)),
+            },
+            "metric_queue": queue_status((started + timedelta(seconds=2)).isoformat()),
+            "incident_journal_error": False,
+        }
+        checkpoint = {
+            "saved_at": started.isoformat(),
+            "tasks": [
+                {"id": "first", "next_run": (started - timedelta(seconds=1)).isoformat(), "status": {}},
+                {"id": "second", "next_run": (started - timedelta(seconds=1)).isoformat(), "status": {}},
+            ],
+        }
+        response.read.return_value = json.dumps(status).encode()
+        with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
+            self.assertFalse(
+                deploy_update._runtime_status("http://127.0.0.1/api/v1/status", started, checkpoint),
+                "one successful collector must not hide another due collector that has not resumed",
+            )
+            status["collectors"]["second"] = collector(first_success, first_success)
+            response.read.return_value = json.dumps(status).encode()
+            self.assertTrue(deploy_update._runtime_status(
+                "http://127.0.0.1/api/v1/status", started, checkpoint
+            ))
+            status["collectors"]["second"] = collector(
+                started - timedelta(seconds=5), started - timedelta(seconds=5)
+            )
+            checkpoint["tasks"][1]["next_run"] = (started + timedelta(minutes=5)).isoformat()
+            response.read.return_value = json.dumps(status).encode()
+            self.assertTrue(
+                deploy_update._runtime_status("http://127.0.0.1/api/v1/status", started, checkpoint),
+                "a collector whose preserved schedule is still in the future need not run for readiness",
+            )
+
     def test_runtime_status_rejects_missed_schedule_after_handoff(self):
         started = datetime.now(timezone.utc)
         response = MagicMock(status=200)
