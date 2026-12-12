@@ -21,6 +21,8 @@ import unittest
 import urllib.error
 import urllib.request
 import uuid
+from unittest import mock
+import deploy_update
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -103,6 +105,108 @@ class SystemdRuntimeTest(unittest.TestCase):
                     self.fail(f"split HomeMonitor unit {unit} stopped before status readiness")
             time.sleep(0.1)
         self.fail("split API did not return status from the poller control socket")
+
+    def test_update_helper_rolls_back_unhealthy_release_under_transient_systemd(self):
+        with tempfile.TemporaryDirectory(prefix="homemonitor-update-runtime-", dir="/run") as temp:
+            root = Path(temp)
+            root.chmod(0o755)
+            releases = root / "releases"
+            releases.mkdir(mode=0o755)
+            data_dir = root / "data"
+            data_dir.mkdir(mode=0o700)
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                port = listener.getsockname()[1]
+
+            unit = f"homemonitor-update-runtime-{uuid.uuid4().hex}.service"
+            health_url = f"http://127.0.0.1:{port}/healthz"
+            status_url = f"http://127.0.0.1:{port}/api/v1/status"
+
+            def create_release(name, response_code):
+                release = releases / name
+                release.mkdir(mode=0o755)
+                program = (
+                    "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+                    f"CODE = {response_code}\n"
+                    "class Handler(BaseHTTPRequestHandler):\n"
+                    "    def do_GET(self):\n"
+                    "        body = b'ok\\n' if CODE == 200 else b'unhealthy candidate\\n'\n"
+                    "        self.send_response(CODE)\n"
+                    "        self.send_header('Content-Length', str(len(body)))\n"
+                    "        self.end_headers()\n"
+                    "        self.wfile.write(body)\n"
+                    "    def log_message(self, *_args):\n"
+                    "        pass\n"
+                    f"HTTPServer(('127.0.0.1', {port}), Handler).serve_forever()\n"
+                )
+                binary = release / "homemonitor"
+                binary.write_text(program, encoding="utf-8")
+                binary.chmod(0o755)
+                web = release / "web"
+                web.mkdir(mode=0o755)
+                (web / "index.html").write_text("synthetic\n", encoding="utf-8")
+                (release / "COMPATIBILITY.json").write_text(
+                    json.dumps({"incident_journal": 1, "metric_queue": 1, "scheduler_state": 1}, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+                manifest = {}
+                for path in sorted(item for item in release.rglob("*") if item.is_file()):
+                    manifest[path.relative_to(release).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+                (release / "SHA256SUMS.json").write_text(json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8")
+                return release
+
+            previous = create_release("previous", 200)
+            candidate = create_release("candidate", 503)
+            (root / "current").symlink_to("releases/previous")
+            service_command = [
+                "systemd-run", "--quiet", "--collect", f"--unit={unit}",
+                "--property=Type=simple", "--property=User=nobody", "--property=Group=nogroup",
+                "--property=Restart=no", "--property=TimeoutStopSec=5s", "--property=MemoryMax=128M",
+                "--property=CPUQuota=25%", "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes",
+                "--property=ProtectSystem=strict", "--property=ProtectHome=yes", "--property=RuntimeMaxSec=120s",
+                "/usr/bin/python3", str(root / "current" / "homemonitor"),
+            ]
+            candidate_seen = threading.Event()
+
+            def healthy(url):
+                try:
+                    with urllib.request.urlopen(url, timeout=0.5) as response:
+                        return response.status == 200 and response.read(64).strip() == b"ok"
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 503 and (root / "current").resolve() == candidate:
+                        candidate_seen.set()
+                    return False
+                except (OSError, TimeoutError):
+                    return False
+
+            try:
+                self.run_system(*service_command, timeout=15)
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and not healthy(health_url):
+                    if self.show(unit, "ActiveState") in ("failed", "inactive"):
+                        self.fail("previous synthetic release stopped before initial readiness")
+                    time.sleep(0.1)
+                self.assertTrue(healthy(health_url), "previous synthetic release did not become ready")
+
+                with mock.patch.object(deploy_update, "HOME_MONITOR_SERVICES", frozenset({unit})):
+                    with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
+                        deploy_update.update_release(
+                            root, candidate, unit, health_url, status_url, timeout=1,
+                            config_path="synthetic-config.yaml", data_dir=str(data_dir), minimum_free_bytes=0,
+                            health_check=healthy, status_check=healthy,
+                            candidate_check=lambda *_args: True,
+                        )
+                self.assertTrue(candidate_seen.is_set(), "candidate release was not observed before rollback")
+                self.assertEqual((root / "current").resolve(), previous)
+                self.assertTrue(healthy(health_url), "previous synthetic release did not recover after rollback")
+            finally:
+                self.run_system("systemctl", "stop", unit, check=False, capture_output=True, timeout=15)
+                state = self.show(unit, "ActiveState")
+                if state not in ("", "inactive", "failed"):
+                    preserved = root.with_name(root.name + "-preserved")
+                    root.rename(preserved)
+                    self.fail("synthetic update unit remained active; preserved its install directory")
+                self.run_system("systemctl", "reset-failed", unit, check=False, capture_output=True)
 
     def test_api_and_poller_restart_independently(self):
         with tempfile.TemporaryDirectory(prefix="homemonitor-split-runtime-", dir="/run") as temp:
