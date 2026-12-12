@@ -53,7 +53,8 @@ The API uses the separate `homemonitor-api` account and only joins
 `homemonitor-control` as a supplementary group to connect to that socket. It
 does not share the poller's UID. Keep the external inventory and poller
 environment owner-readable only (mode 0600 or stricter); the loader rejects
-group/world permissions and symlinked/non-regular inventory files. Keep the
+group/world permissions, symlinked/non-regular inventory files, and paths with
+symlinked parent components. Keep the
 poller state directory mode 0700, so
 the API group cannot read credentials or incident history. The socket
 directory must remain owner `rwx`, group `r-x`, and inaccessible to others;

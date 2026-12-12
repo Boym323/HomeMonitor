@@ -644,6 +644,9 @@ func watchConfigLoop(ctx context.Context, path string, interval time.Duration, o
 }
 
 func configFileVersion(path string) ([32]byte, error) {
+	if hasSymlinkAncestor(path) {
+		return [32]byte{}, errors.New("inventory parent path is unsafe")
+	}
 	pathInfo, err := os.Lstat(path)
 	if err != nil {
 		return [32]byte{}, err
@@ -683,6 +686,19 @@ func configFileVersion(path string) ([32]byte, error) {
 		return [32]byte{}, err
 	}
 	return inventoryFileVersion(pathInfo, info, data), nil
+}
+
+func hasSymlinkAncestor(path string) bool {
+	for current := filepath.Dir(filepath.Clean(path)); ; current = filepath.Dir(current) {
+		info, err := os.Lstat(current)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return false
+		}
+	}
 }
 
 func inventoryFileVersion(pathInfo, fileInfo os.FileInfo, data []byte) [32]byte {
@@ -766,6 +782,9 @@ func loadInventorySnapshot(path string) (config.Inventory, [32]byte, error) {
 	var inventory config.Inventory
 	var version [32]byte
 	if path != "" {
+		if hasSymlinkAncestor(path) {
+			return inventory, version, fmt.Errorf("collector inventory unavailable")
+		}
 		info, err := os.Lstat(path)
 		if err != nil || !privateRegularInventory(info) {
 			return inventory, version, fmt.Errorf("collector inventory unavailable")

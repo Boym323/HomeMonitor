@@ -364,6 +364,27 @@ func TestLoadInventoryRejectsNonPrivateConfigAndSymlink(t *testing.T) {
 			t.Fatal("accepted symlinked collector configuration")
 		}
 	})
+	t.Run("symlinked-parent", func(t *testing.T) {
+		root := t.TempDir()
+		actual := filepath.Join(root, "actual")
+		if err := os.Mkdir(actual, 0700); err != nil {
+			t.Fatal(err)
+		}
+		private := filepath.Join(actual, "private")
+		if err := os.Mkdir(private, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(private, "inventory.yaml"), valid, 0600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(root, "linked")
+		if err := os.Symlink(actual, link); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadInventory(filepath.Join(link, "private", "inventory.yaml")); err == nil {
+			t.Fatal("accepted collector configuration beneath a symlinked parent")
+		}
+	})
 }
 
 func TestOpenInventoryFileRejectsSymlink(t *testing.T) {
