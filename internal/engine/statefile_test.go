@@ -58,6 +58,25 @@ func TestFileStateStoreRoundTripsPrivateCheckpoint(t *testing.T) {
 	}
 }
 
+func TestNewFileStateStoreRejectsSymlinkedAncestor(t *testing.T) {
+	root := t.TempDir()
+	actual := filepath.Join(root, "actual")
+	if err := os.Mkdir(actual, 0700); err != nil {
+		t.Fatal(err)
+	}
+	private := filepath.Join(actual, "private")
+	if err := os.Mkdir(private, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "linked")
+	if err := os.Symlink(actual, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewFileStateStore(filepath.Join(link, "private", "scheduler-state.json")); err == nil {
+		t.Fatal("accepted checkpoint path beneath a symlinked ancestor")
+	}
+}
+
 func TestFileStateStoreRejectsCorruptAndInsecureCheckpoint(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
 	if err := os.Mkdir(dir, 0700); err != nil {

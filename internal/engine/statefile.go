@@ -56,10 +56,23 @@ func NewFileStateStore(path string) (*FileStateStore, error) {
 	}
 	parent := filepath.Dir(path)
 	info, err := os.Lstat(parent)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 || hasSymlinkAncestor(parent) {
 		return nil, errors.New("scheduler state directory must be private")
 	}
 	return &FileStateStore{Path: path}, nil
+}
+
+func hasSymlinkAncestor(path string) bool {
+	for current := filepath.Clean(path); ; current = filepath.Dir(current) {
+		info, err := os.Lstat(current)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return false
+		}
+	}
 }
 
 func (f *FileStateStore) Load() (Checkpoint, error) {
