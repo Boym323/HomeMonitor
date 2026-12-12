@@ -703,6 +703,19 @@ func TestQueueRejectsSequenceThatWouldOverflowAfterRestart(t *testing.T) {
 	}
 }
 
+func TestQueueSequenceExhaustionRemainsStickyDuringRecovery(t *testing.T) {
+	maximum := ^uint64(0)
+	if got := sequenceAfter(1, maximum); got != 0 {
+		t.Fatalf("maximum observed sequence produced next=%d, want exhausted sentinel", got)
+	}
+	if got := sequenceAfter(0, 7); got != 0 {
+		t.Fatalf("lower sequence cleared exhausted sentinel: got %d", got)
+	}
+	if got := sequenceAfter(8, 7); got != 8 {
+		t.Fatalf("out-of-order lower sequence changed next=%d, want 8", got)
+	}
+}
+
 func TestQueueDrainsPersistedMaximumSequenceAndResumesFromOne(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "metrics")
 	q, err := Open(dir, 1<<20, &recordingWriter{})

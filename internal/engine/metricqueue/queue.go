@@ -263,13 +263,7 @@ func (q *Queue) load() error {
 				return errors.New("metric queue batch count limit exceeded")
 			}
 			q.pendingBytes += info.Size()
-			if seq >= q.nextSequence {
-				if seq == ^uint64(0) {
-					q.nextSequence = 0
-				} else {
-					q.nextSequence = seq + 1
-				}
-			}
+			q.nextSequence = sequenceAfter(q.nextSequence, seq)
 		}
 		if readErr != nil {
 			if readErr == io.EOF {
@@ -280,6 +274,19 @@ func (q *Queue) load() error {
 	}
 	sort.Slice(q.entries, func(i, j int) bool { return q.entries[i].name < q.entries[j].name })
 	return nil
+}
+
+func sequenceAfter(current, observed uint64) uint64 {
+	if current == 0 {
+		return 0
+	}
+	if observed == ^uint64(0) {
+		return 0
+	}
+	if observed >= current {
+		return observed + 1
+	}
+	return current
 }
 
 func decodeRecord(data []byte) (record, error) {
