@@ -757,6 +757,14 @@ func TestSeparatedAPIStartsWithoutPollerState(t *testing.T) {
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("health status=%d, want %d", response.StatusCode, http.StatusOK)
 	}
+	response, err = http.Get("http://" + addr + "/api/v1/status")
+	if err != nil {
+		t.Fatalf("API-only process did not answer status while poller was absent: %v", err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status endpoint code=%d, want %d while poller is absent", response.StatusCode, http.StatusServiceUnavailable)
+	}
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
