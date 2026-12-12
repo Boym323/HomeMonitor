@@ -522,6 +522,18 @@ class UpdateReleaseTest(unittest.TestCase):
         self.assertEqual((self.root / "current").resolve(), self.previous)
         self.assertEqual(self.runner.call_count, 2)
 
+    def test_candidate_switch_directory_sync_failure_restores_previous_before_restart(self):
+        self.health.side_effect = lambda _url: True
+        self.status_check.side_effect = lambda _url: True
+        with patch.object(deploy_update.os, "fsync", side_effect=[OSError("synthetic directory sync failure"), None]) as sync:
+            with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
+                self.update()
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.assertEqual(sync.call_count, 2)
+        self.runner.assert_called_once_with(
+            ["/usr/bin/systemctl", "restart", "homemonitor.service"], check=False, timeout=30,
+        )
+
     def test_rejects_candidate_outside_release_store(self):
         outside = Path(self.temp.name) / "outside"
         outside.mkdir()
