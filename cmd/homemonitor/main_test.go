@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -560,6 +562,90 @@ func TestWatchConfigRetriesTransientFailureWithoutAnotherFileChange(t *testing.T
 	}
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("reload attempts=%d, want exactly 2 before success", got)
+	}
+}
+
+type synchronizedStringWriter struct {
+	mu    sync.Mutex
+	value strings.Builder
+}
+
+func (w *synchronizedStringWriter) Write(data []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.value.Write(data)
+}
+
+func (w *synchronizedStringWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.value.String()
+}
+
+func TestConfigWatcherLogsStatFailureOnceUntilRecovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "inventory.yaml")
+	contents := []byte("initial configuration")
+	if err := os.WriteFile(path, contents, 0600); err != nil {
+		t.Fatal(err)
+	}
+	initialVersion, err := configFileVersion(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &synchronizedStringWriter{}
+	previousOutput := log.Writer()
+	log.SetOutput(logs)
+	t.Cleanup(func() { log.SetOutput(previousOutput) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	reloaded := make(chan struct{}, 1)
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("configuration watcher did not stop")
+		}
+	})
+	go func() {
+		defer close(done)
+		watchConfigFromVersion(ctx, path, 10*time.Millisecond, initialVersion, func() error {
+			select {
+			case reloaded <- struct{}{}:
+			default:
+			}
+			return nil
+		})
+	}()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(45 * time.Millisecond)
+	const statError = "configuration watcher cannot stat inventory"
+	if got := strings.Count(logs.String(), statError); got != 1 {
+		t.Fatalf("repeated watcher stat failures logged %d times, want one", got)
+	}
+	if err := os.WriteFile(path, contents, 0600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-reloaded:
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not reload after inventory returned")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(35 * time.Millisecond)
+	if got := strings.Count(logs.String(), statError); got != 2 {
+		t.Fatalf("watcher did not log the new failure after recovery: got %d entries, want two", got)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("configuration watcher did not stop")
 	}
 }
 

@@ -610,6 +610,7 @@ func watchConfigLoop(ctx context.Context, path string, interval time.Duration, o
 		close(ready)
 	}
 	var failedVersion [32]byte
+	statErrorLogged := false
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -619,9 +620,13 @@ func watchConfigLoop(ctx context.Context, path string, interval time.Duration, o
 		case <-ticker.C:
 			version, err := configFileVersion(path)
 			if err != nil {
-				log.Print("configuration watcher cannot stat inventory")
+				if !statErrorLogged {
+					log.Print("configuration watcher cannot stat inventory")
+					statErrorLogged = true
+				}
 				continue
 			}
+			statErrorLogged = false
 			if version == observed {
 				continue
 			}
