@@ -2,6 +2,7 @@ package alerts
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -218,6 +219,50 @@ func TestJournalFailureDoesNotDropMetricBatch(t *testing.T) {
 	}
 	if !p.JournalFailed() {
 		t.Fatal("journal failure was not exposed")
+	}
+}
+
+func TestFullIncidentJournalDoesNotDropMetricBatchAndReplaysActiveIncident(t *testing.T) {
+	rule := Rule{ID: "hot", Metric: "temperature_celsius", Unit: "C", Direction: Above, Threshold: 70, Severity: Warning, Consecutive: 1, RecoveryConsecutive: 1}
+	path := filepath.Join(t.TempDir(), "incidents.jsonl")
+	journal, err := NewFileJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	preview := Event{Action: "opened", At: now, Incident: makeIncident(rule, "device-a", sample(now, 80), now)}
+	line, err := json.Marshal(preview)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lineBytes := int64(len(line) + 1)
+	journal.maxBytes = 2*lineBytes - 1
+	p, err := New([]Rule{rule}, journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storage := &recordingMetrics{}
+	sink := Sink{Next: storage, Processor: p, StaleAfter: time.Minute}
+	a := *sample(now, 80)
+	a.Labels["device"] = "device-a"
+	b := *sample(now, 82)
+	b.Labels["device"] = "device-b"
+	if err := sink.Write(context.Background(), []series.Sample{a, b}); err != nil {
+		t.Fatalf("journal capacity failure escaped metric write: %v", err)
+	}
+	if storage.calls != 1 {
+		t.Fatalf("full incident journal dropped metric batch: storage calls=%d", storage.calls)
+	}
+	if !p.JournalFailed() {
+		t.Fatal("full incident journal failure was not exposed")
+	}
+	active := p.Active()
+	if len(active) != 1 || active[0].Device != "device-a" {
+		t.Fatalf("active incidents changed after capacity failure: %+v", active)
+	}
+	replayed, err := New([]Rule{rule}, journal)
+	if err != nil || len(replayed.Active()) != 1 || replayed.Active()[0].Device != "device-a" {
+		t.Fatalf("active incident did not survive replay after capacity failure: active=%+v err=%v", replayed.Active(), err)
 	}
 }
 
