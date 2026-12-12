@@ -149,6 +149,34 @@ type failedMetrics struct{ err error }
 
 func (m failedMetrics) Write(context.Context, []series.Sample) error { return m.err }
 
+type uncertainAppendJournal struct {
+	events         []Event
+	failNext       bool
+	failReadRecent bool
+}
+
+func (j *uncertainAppendJournal) Read() ([]Event, error) {
+	return append([]Event(nil), j.events...), nil
+}
+func (j *uncertainAppendJournal) ReadRecent(limit int) ([]Event, error) {
+	if j.failReadRecent {
+		return nil, errors.New("synthetic readback failure")
+	}
+	if limit < 1 {
+		return nil, errors.New("invalid limit")
+	}
+	start := max(0, len(j.events)-limit)
+	return append([]Event(nil), j.events[start:]...), nil
+}
+func (j *uncertainAppendJournal) Append(event Event) error {
+	j.events = append(j.events, event)
+	if j.failNext {
+		j.failNext = false
+		return errors.New("synthetic fsync failure after complete append")
+	}
+	return nil
+}
+
 type recordingNotifications struct{ events []Event }
 
 func (r *recordingNotifications) Notify(event Event) { r.events = append(r.events, event) }
@@ -237,6 +265,129 @@ func TestIncidentEvaluationContinuesWhenMetricPersistenceFails(t *testing.T) {
 	}
 	if !p.JournalFailed() {
 		t.Fatal("incident evaluation did not attempt journal persistence after metric failure")
+	}
+}
+
+func TestUncertainJournalAppendDoesNotDuplicateIncidentOnReplay(t *testing.T) {
+	rule := Rule{ID: "hot", Metric: "temperature_celsius", Unit: "C", Direction: Above, Threshold: 70, Severity: Warning, Consecutive: 1, RecoveryConsecutive: 1}
+	path := filepath.Join(t.TempDir(), "incidents.jsonl")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := NewFileJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failNextSync := true
+	journal.syncFile = func(file *os.File) error {
+		if failNextSync {
+			failNextSync = false
+			return errors.New("synthetic fsync failure after complete append")
+		}
+		return file.Sync()
+	}
+	p, err := New([]Rule{rule}, journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if _, err := p.Evaluate("boiler", sample(now, 80), nil, now, time.Minute); err == nil {
+		t.Fatal("uncertain append failure was not reported")
+	}
+	if !p.JournalFailed() {
+		t.Fatal("uncertain append failure was not exposed")
+	}
+	if _, err := p.Evaluate("boiler", sample(now.Add(time.Second), 82), nil, now.Add(time.Second), time.Minute); err != nil {
+		t.Fatalf("subsequent sample failed: %v", err)
+	}
+	replayed, err := New([]Rule{rule}, journal)
+	if err != nil {
+		t.Fatalf("journal could not replay after uncertain append: %v", err)
+	}
+	active := replayed.Active()
+	if len(active) != 1 || active[0].Device != "boiler" || active[0].Value != 80 {
+		t.Fatalf("unexpected replayed incident after uncertain append: %+v", active)
+	}
+	failNextSync = true
+	resolvedAt := now.Add(2 * time.Second)
+	if _, err := replayed.Evaluate("boiler", sample(resolvedAt, 60), nil, resolvedAt, time.Minute); err == nil {
+		t.Fatal("uncertain resolution append failure was not reported")
+	}
+	if len(replayed.Active()) != 0 {
+		t.Fatalf("committed resolution remained active in memory: %+v", replayed.Active())
+	}
+	afterResolution, err := New([]Rule{rule}, journal)
+	if err != nil {
+		t.Fatalf("journal could not replay after uncertain resolution: %v", err)
+	}
+	if len(afterResolution.Active()) != 0 {
+		t.Fatalf("resolved incident became active again after replay: %+v", afterResolution.Active())
+	}
+	events, err := journal.Read()
+	if err != nil || len(events) != 2 {
+		t.Fatalf("uncertain append was duplicated or unreadable: events=%+v err=%v", events, err)
+	}
+}
+
+func TestUnresolvedJournalAppendOutcomeStopsFurtherAppends(t *testing.T) {
+	rule := Rule{ID: "hot", Metric: "temperature_celsius", Unit: "C", Direction: Above, Threshold: 70, Severity: Warning, Consecutive: 1, RecoveryConsecutive: 1}
+	journal := &uncertainAppendJournal{failNext: true, failReadRecent: true}
+	p, err := New([]Rule{rule}, journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if _, err := p.Evaluate("boiler", sample(now, 80), nil, now, time.Minute); err == nil {
+		t.Fatal("uncertain append failure was not reported")
+	}
+	journal.failReadRecent = false
+	if _, err := p.Evaluate("boiler", sample(now.Add(time.Second), 82), nil, now.Add(time.Second), time.Minute); err == nil {
+		t.Fatal("processor accepted another journal append before resolving prior outcome")
+	}
+	if len(journal.events) != 1 {
+		t.Fatalf("uncertain open was duplicated after readback failed: %+v", journal.events)
+	}
+	replayed, err := New([]Rule{rule}, journal)
+	if err != nil || len(replayed.Active()) != 1 {
+		t.Fatalf("journal failed to replay its single committed open: active=%+v err=%v", replayed.Active(), err)
+	}
+}
+
+func TestUncertainCollectorIncidentTransitionsReplay(t *testing.T) {
+	journal := &uncertainAppendJournal{failNext: true}
+	p, err := New(nil, journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := p.CollectorResult("boiler", "http-poll", true, now); err != nil {
+		t.Fatalf("first failure should not yet open an incident: %v", err)
+	}
+	if err := p.CollectorResult("boiler", "http-poll", true, now.Add(time.Second)); err == nil {
+		t.Fatal("uncertain collector-open append failure was not reported")
+	}
+	if len(p.Active()) != 1 {
+		t.Fatalf("committed collector incident is not active: %+v", p.Active())
+	}
+	if err := p.CollectorResult("boiler", "http-poll", true, now.Add(2*time.Second)); err != nil {
+		t.Fatalf("active collector incident generated another append: %v", err)
+	}
+	journal.failNext = true
+	if err := p.CollectorResult("boiler", "http-poll", false, now.Add(3*time.Second)); err != nil {
+		t.Fatalf("first recovery should not yet resolve an incident: %v", err)
+	}
+	if err := p.CollectorResult("boiler", "http-poll", false, now.Add(4*time.Second)); err == nil {
+		t.Fatal("uncertain collector-resolution append failure was not reported")
+	}
+	if len(p.Active()) != 0 {
+		t.Fatalf("committed collector resolution is still active: %+v", p.Active())
+	}
+	replayed, err := New(nil, journal)
+	if err != nil || len(replayed.Active()) != 0 {
+		t.Fatalf("collector incident transitions did not replay: active=%+v err=%v", replayed.Active(), err)
+	}
+	if len(journal.events) != 2 {
+		t.Fatalf("unexpected collector journal events: %+v", journal.events)
 	}
 }
 

@@ -32,6 +32,7 @@ type Processor struct {
 	collectorFailures   map[string]int
 	collectorRecoveries map[string]int
 	journalFailed       atomic.Bool
+	journalUncertain    bool
 }
 
 type recentJournal interface{ ReadRecent(int) ([]Event, error) }
@@ -208,11 +209,12 @@ func (p *Processor) CollectorResult(device, collector string, failed bool, now t
 			return nil
 		}
 		incident := makeCollectorIncident(device, collector, now)
-		if err := p.append(Event{Action: "opened", At: now.UTC(), Incident: incident}); err != nil {
+		persisted, err := p.append(Event{Action: "opened", At: now.UTC(), Incident: incident})
+		if err != nil && !persisted {
 			return err
 		}
 		p.active[key] = incident
-		return nil
+		return err
 	}
 	p.collectorFailures[key] = 0
 	incident, active := p.active[key]
@@ -228,12 +230,13 @@ func (p *Processor) CollectorResult(device, collector string, failed bool, now t
 	incident.State = "resolved"
 	incident.ResolvedAt = &resolved
 	incident.Value = 1
-	if err := p.append(Event{Action: "resolved", At: resolved, Incident: incident}); err != nil {
+	persisted, err := p.append(Event{Action: "resolved", At: resolved, Incident: incident})
+	if err != nil && !persisted {
 		return err
 	}
 	delete(p.active, key)
 	delete(p.collectorRecoveries, key)
-	return nil
+	return err
 }
 
 func incidentKey(incident Incident) string {
@@ -289,13 +292,17 @@ func (p *Processor) Evaluate(device string, sample *series.Sample, collectorErr 
 					incident.State = "resolved"
 					incident.ResolvedAt = &resolved
 					incident.Value = sample.Value
-					if err := p.append(Event{Action: "resolved", At: resolved, Incident: incident}); err != nil {
+					persisted, err := p.append(Event{Action: "resolved", At: resolved, Incident: incident})
+					if err != nil && !persisted {
 						return out, err
 					}
 					delete(p.active, key)
 					delete(p.pending, key)
 					delete(p.recovering, key)
 					open = false
+					if err != nil {
+						return out, err
+					}
 				}
 			} else {
 				p.recovering[key] = 0
@@ -308,12 +315,23 @@ func (p *Processor) Evaluate(device string, sample *series.Sample, collectorErr 
 				p.pending[key]++
 				if p.pending[key] >= r.Consecutive {
 					incident = makeIncident(r, device, sample, now)
-					if err := p.append(Event{Action: "opened", At: now.UTC(), Incident: incident}); err != nil {
+					persisted, err := p.append(Event{Action: "opened", At: now.UTC(), Incident: incident})
+					if err != nil && !persisted {
 						return out, err
 					}
 					p.active[key] = incident
 					p.pending[key] = 0
 					open = true
+					if err != nil {
+						copy := incident
+						out.Incident = &copy
+						if r.Severity == Critical {
+							out.Device = Unavailable
+						} else if out.Device == Unknown || out.Device == Available {
+							out.Device = Degraded
+						}
+						return out, err
+					}
 				}
 			} else {
 				p.pending[key] = 0
@@ -335,18 +353,36 @@ func (p *Processor) Evaluate(device string, sample *series.Sample, collectorErr 
 	return out, nil
 }
 
-func (p *Processor) append(e Event) error {
+func (p *Processor) append(e Event) (bool, error) {
 	if p.journal != nil {
+		if p.journalUncertain {
+			return false, errors.New("incident journal outcome is uncertain; restart required")
+		}
 		err := p.journal.Append(e)
 		if err != nil {
 			p.journalFailed.Store(true)
+			// A failed sync can still leave a complete event at the journal tail.
+			// Reconcile that one bounded record before changing in-memory state.
+			if recent, ok := p.journal.(recentJournal); ok {
+				events, readErr := recent.ReadRecent(1)
+				if readErr == nil {
+					if len(events) == 1 && reflect.DeepEqual(events[0], e) {
+						return true, err
+					}
+					return false, err
+				}
+			}
+			// Without a successful readback, later appends could create a second
+			// transition for an event that actually committed.
+			p.journalUncertain = true
+			return false, err
 		}
-		return err
+		return true, nil
 	}
 	if p.notifier != nil {
 		p.notifier.Notify(e)
 	}
-	return nil
+	return true, nil
 }
 
 // JournalFailed reports whether an incident event could not be persisted.

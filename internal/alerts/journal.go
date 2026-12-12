@@ -24,6 +24,7 @@ type FileJournal struct {
 	path     string
 	maxBytes int64
 	openRead func(string) (journalReadFile, error)
+	syncFile func(*os.File) error
 }
 
 type journalReadFile interface {
@@ -273,6 +274,9 @@ func (j *FileJournal) Append(e Event) error {
 	}
 	if n != len(data) {
 		return io.ErrShortWrite
+	}
+	if j.syncFile != nil {
+		return j.syncFile(f)
 	}
 	return f.Sync()
 }

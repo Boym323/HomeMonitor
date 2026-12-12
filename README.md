@@ -83,7 +83,12 @@ without a newline is truncated; malformed newline-terminated records remain
 errors and are not discarded. Each sample batch is durably handed to the metric
 queue before alert evaluation, so a slow incident journal append does not delay
 that handoff. Alert evaluation is still attempted when metric storage reports an
-error; journal write failures are exposed separately in runtime status.
+error; journal write failures are exposed separately in runtime status. If an
+append reports an error, the processor checks the last bounded journal record
+to reconcile whether the transition was written. When it cannot determine the
+outcome, it stops further journal appends for that process to avoid duplicate
+or inconsistent incident history; repair the storage and restart the poller
+to replay the journal.
 
 For web client work:
 

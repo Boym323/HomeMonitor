@@ -106,3 +106,7 @@ all query results. Responses larger than 8 MiB are rejected. Missing evaluation
 slots are returned as JSON `null` values to preserve visible gaps. `/status`
 includes `incident_journal_error` when an incident could not be persisted;
 incident history applies its requested limit while scanning the bounded journal.
+The journal error remains visible for the process lifetime after any append
+failure. If a bounded readback cannot determine whether that append committed,
+the poller stops further incident journal writes until restart so replay cannot
+be corrupted by a duplicate transition.
