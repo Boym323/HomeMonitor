@@ -101,6 +101,18 @@ type idleSink struct{}
 
 func (idleSink) Write(context.Context, []series.Sample) error { return nil }
 
+type captureSink struct{ batches chan []series.Sample }
+
+func (s captureSink) Write(ctx context.Context, samples []series.Sample) error {
+	batch := append([]series.Sample(nil), samples...)
+	select {
+	case s.batches <- batch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func TestQuiesceSchedulerReturnsCheckpointFailure(t *testing.T) {
 	scheduler := &engine.Scheduler{
 		Tasks: []engine.Task{{ID: "synthetic", Target: "synthetic", Interval: time.Minute, Timeout: time.Second, Collector: idleCollector{}}},
@@ -1351,12 +1363,35 @@ func TestPollerSIGTERMCheckpointsAndKeepsUndeliveredMetricBatch(t *testing.T) {
 	if err != nil || !bytes.Equal(queuedAfter, queuedBefore) {
 		t.Fatalf("SIGTERM changed or removed the undelivered metric batch: err=%v", err)
 	}
-	reopened, err := metricqueue.Open(queueDir, 64<<20, idleSink{})
+	delivered := make(chan []series.Sample, 1)
+	reopened, err := metricqueue.Open(queueDir, 64<<20, captureSink{batches: delivered})
 	if err != nil {
 		t.Fatalf("queue could not replay persisted batch after poller exit: %v", err)
 	}
-	if status := reopened.Status(); status.PendingBatches != 1 || status.PendingBytes == 0 {
-		t.Fatalf("persisted metric batch was not pending after restart: %+v", status)
+	replayCtx, cancelReplay := context.WithCancel(context.Background())
+	replayDone := make(chan error, 1)
+	go func() { replayDone <- reopened.Run(replayCtx) }()
+	select {
+	case batch := <-delivered:
+		if len(batch) != 1 || batch[0].Metric != sample.Metric || !batch[0].Time.Equal(sample.Time) || batch[0].Labels["device"] != sample.Labels["device"] || batch[0].Value != sample.Value {
+			cancelReplay()
+			t.Fatalf("replayed metric changed identity or timestamp: %+v", batch)
+		}
+	case <-time.After(time.Second):
+		cancelReplay()
+		t.Fatal("reopened queue did not replay the persisted metric batch")
+	}
+	cancelReplay()
+	select {
+	case err := <-replayDone:
+		if err != nil {
+			t.Fatalf("reopened queue delivery failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("reopened queue did not stop after replay")
+	}
+	if status := reopened.Status(); status.PendingBatches != 0 || status.PendingBytes != 0 {
+		t.Fatalf("successfully replayed batch remains pending: %+v", status)
 	}
 	if err := reopened.Close(); err != nil {
 		t.Fatal(err)
