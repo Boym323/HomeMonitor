@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -706,5 +707,60 @@ func TestProcessModeDefaultsToCombinedAndRejectsUnknownModes(t *testing.T) {
 	}
 	if _, err := processMode("unknown"); err == nil {
 		t.Fatal("accepted unknown process mode")
+	}
+}
+
+func TestSeparatedAPIStartsWithoutPollerState(t *testing.T) {
+	if os.Getenv("HOMEMONITOR_TEST_API_HELPER") == "1" {
+		os.Setenv("HOMEMONITOR_PROCESS_MODE", "api")
+		runSeparated("api")
+		return
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSeparatedAPIStartsWithoutPollerState$")
+	cmd.Env = []string{
+		"HOMEMONITOR_TEST_API_HELPER=1",
+		"HOMEMONITOR_LISTEN_ADDR=" + addr,
+		"HOMEMONITOR_VICTORIA_URL=http://127.0.0.1:8428",
+		"HOMEMONITOR_CONTROL_SOCKET=" + filepath.Join(t.TempDir(), "missing-control.sock"),
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
+	endpoint := "http://" + addr + "/healthz"
+	deadline := time.Now().Add(2 * time.Second)
+	var response *http.Response
+	for time.Now().Before(deadline) {
+		response, err = http.Get(endpoint)
+		if err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("API-only process did not start without poller state: %v", err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("health status=%d, want %d", response.StatusCode, http.StatusOK)
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("API-only process did not stop cleanly: %v", err)
 	}
 }
