@@ -141,7 +141,7 @@ def exported_values(base: str, metric: str, device: str) -> list[float]:
 
 
 def exported_metric_names(base: str) -> list[str]:
-    data = request(base, "/api/v1/series", {"match[]": "{}"})
+    data = request(base, "/api/v1/series", {"match[]": '{__name__!=""}'})
     records = json.loads(data)
     if not isinstance(records, list):
         raise ValueError("VictoriaMetrics series response is invalid")

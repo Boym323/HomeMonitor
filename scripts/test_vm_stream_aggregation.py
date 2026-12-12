@@ -103,7 +103,9 @@ class ExportedPointsTest(unittest.TestCase):
     def test_exported_metric_name_diagnostics_are_sorted_and_unique(self):
         with patch.object(ACCEPTANCE, "request", return_value=b'[{"__name__":"rollup"},{"__name__":"raw"},{"__name__":"rollup"}]') as request:
             self.assertEqual(ACCEPTANCE.exported_metric_names("http://127.0.0.1:8428"), ["raw", "rollup"])
-        request.assert_called_once_with("http://127.0.0.1:8428", "/api/v1/series", {"match[]": "{}"})
+        request.assert_called_once_with(
+            "http://127.0.0.1:8428", "/api/v1/series", {"match[]": '{__name__!=""}'}
+        )
 
 
 class APIFallbackResponseTest(unittest.TestCase):
