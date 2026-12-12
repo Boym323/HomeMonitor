@@ -979,6 +979,72 @@ func TestSchedulerQuiesceWaitsForCollectorsAndWritesCheckpoint(t *testing.T) {
 	}
 }
 
+func TestSchedulerResumesAfterQuiesceContextExpires(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewFileStateStore(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpointPath := filepath.Join(dir, "state.json")
+	started := make(chan int, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseCollector := func() { releaseOnce.Do(func() { close(release) }) }
+	collector := &gateCollector{started: started, release: release}
+	task := Task{ID: "handoff", Target: "synthetic", Interval: time.Second, Timeout: time.Second, Collector: collector}
+	s := &Scheduler{Tasks: []Task{task}, Sink: &testSink{}, Workers: 1, Clock: clock, StateStore: store}
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- s.Run(runCtx) }()
+	defer func() {
+		cancelRun()
+		releaseCollector()
+		select {
+		case <-runDone:
+		case <-time.After(time.Second):
+			t.Error("scheduler did not stop")
+		}
+	}()
+	waitFor(t, func() bool { clock.mu.Lock(); defer clock.mu.Unlock(); return len(clock.tickers) > 0 })
+	clock.Advance(0)
+	select {
+	case call := <-started:
+		if call != 1 {
+			t.Fatalf("first collection call=%d, want 1", call)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("collector did not start")
+	}
+
+	quiesceCtx, cancelQuiesce := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelQuiesce()
+	if err := s.Quiesce(quiesceCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("quiesce error=%v, want deadline exceeded", err)
+	}
+	releaseCollector()
+
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case call := <-started:
+			if call == 2 {
+				if _, err := os.Stat(checkpointPath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("canceled quiesce unexpectedly left a checkpoint: stat error=%v", err)
+				}
+				return
+			}
+		case <-time.After(5 * time.Millisecond):
+			clock.Advance(time.Second)
+		case <-deadline:
+			t.Fatal("scheduler did not resume collection after quiesce timed out")
+		}
+	}
+}
+
 func TestSchedulerQuiesceRequiresPersistentStateStore(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)}
 	s := &Scheduler{
