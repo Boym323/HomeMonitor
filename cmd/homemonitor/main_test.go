@@ -729,6 +729,30 @@ func TestConfigWatcherReloadsRunningSchedulerAfterAtomicInventoryReplace(t *test
 		case <-time.After(time.Millisecond):
 		}
 	}
+	if err := os.WriteFile(temporary, []byte("collectors: ["), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(temporary, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloadPollerConfig(watcherCtx, path, scheduler, nil); err == nil {
+		t.Fatal("invalid candidate inventory was accepted")
+	}
+	if got := scheduler.MaxTaskInterval(); got != 45*time.Second {
+		t.Fatalf("invalid candidate replaced the accepted scheduler config: interval=%s", got)
+	}
+	writeInventory(temporary, "60s")
+	if err := os.Rename(temporary, path); err != nil {
+		t.Fatal(err)
+	}
+	repairDeadline := time.After(time.Second)
+	for scheduler.MaxTaskInterval() != 60*time.Second {
+		select {
+		case <-repairDeadline:
+			t.Fatal("watcher did not recover after the invalid inventory was repaired")
+		case <-time.After(time.Millisecond):
+		}
+	}
 	cancelWatcher()
 	<-watcherDone
 }
