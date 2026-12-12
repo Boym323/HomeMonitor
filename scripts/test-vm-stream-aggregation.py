@@ -143,6 +143,8 @@ def exported_values(base: str, metric: str, device: str) -> list[float]:
 def exported_metric_names(base: str) -> list[str]:
     data = request(base, "/api/v1/series", {"match[]": '{__name__!=""}'})
     records = json.loads(data)
+    if isinstance(records, dict) and records.get("status") == "success":
+        records = records.get("data")
     if not isinstance(records, list):
         raise ValueError("VictoriaMetrics series response is invalid")
     return sorted({record.get("__name__", "") for record in records if isinstance(record, dict)})
