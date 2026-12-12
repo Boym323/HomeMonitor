@@ -239,7 +239,13 @@ def _runtime_status(url, collection_not_before=None, scheduler_checkpoint=None):
                 previous = checkpoint_tasks.get(collector_id)
                 if previous is None:
                     continue
-                if any(collector[field] > previous.get(field, 0) for field in ("missed_runs", "queue_saturated")):
+                if any(collector[field] > previous.get(field, 0) for field in (
+                    "failures", "missed_runs", "queue_saturated",
+                )):
+                    return False
+                if any(collector[field] and not previous.get(field, False) for field in (
+                    "collector_error", "storage_error",
+                )):
                     return False
         queue = status["metric_queue"]
         if (

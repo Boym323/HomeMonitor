@@ -397,6 +397,45 @@ class UpdateReleaseTest(unittest.TestCase):
                 "http://127.0.0.1/api/v1/status", started, checkpoint
             ))
 
+    def test_runtime_status_rejects_new_collector_failure_when_another_succeeds(self):
+        started = datetime.now(timezone.utc)
+        for error_field in ("collector_error", "storage_error"):
+            with self.subTest(error_field=error_field):
+                response = MagicMock(status=200)
+                response.__enter__.return_value = response
+                successful = {
+                    "last_run": (started + timedelta(seconds=1)).isoformat(),
+                    "last_success": (started + timedelta(seconds=1)).isoformat(),
+                    "queue_lag_ms": 0, "failures": 0, "running": False,
+                    "collector_error": False, "storage_error": False,
+                    "sample_count": 1, "missed_runs": 0, "queue_saturated": 0,
+                }
+                failed = {
+                    "last_run": (started + timedelta(seconds=1)).isoformat(),
+                    "last_success": (started - timedelta(seconds=1)).isoformat(),
+                    "queue_lag_ms": 0, "failures": 1, "running": False,
+                    "collector_error": error_field == "collector_error",
+                    "storage_error": error_field == "storage_error",
+                    "sample_count": 0 if error_field == "collector_error" else 1,
+                    "missed_runs": 0, "queue_saturated": 0,
+                }
+                status = {
+                    "collectors": {"successful": successful, "failed": failed},
+                    "metric_queue": queue_status((started + timedelta(seconds=2)).isoformat()),
+                    "incident_journal_error": False,
+                }
+                previous = {"missed_runs": 0, "queue_saturated": 0, "failures": 0,
+                            "collector_error": False, "storage_error": False}
+                checkpoint = {"tasks": [
+                    {"id": "successful", "status": dict(previous)},
+                    {"id": "failed", "status": dict(previous)},
+                ]}
+                response.read.return_value = json.dumps(status).encode()
+                with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
+                    self.assertFalse(deploy_update._runtime_status(
+                        "http://127.0.0.1/api/v1/status", started, checkpoint
+                    ))
+
     def test_runtime_status_requires_post_handoff_queue_delivery_and_empty_backlog(self):
         started = datetime.now(timezone.utc)
         response = MagicMock(status=200)
