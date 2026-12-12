@@ -75,8 +75,9 @@ returns for axis labeling; older series may not have unit metadata.
 
 When the poller has the persistent metric queue configured, `/api/v1/status`
 also includes `metric_queue` with pending batch/byte counts, queue capacity,
-oldest batch age, runtime retry/drop counters, the last successful delivery,
-and delivery/uncertain-state flags. The queue is bounded to 64 MiB; saturation
+oldest batch age, retry count, cumulative dropped-batch count, the last
+successful delivery, and delivery/uncertain-state flags. The drop counter is
+persisted across poller restarts. The queue is bounded to 64 MiB; saturation
 returns a storage error to the collector status and does not fabricate samples.
 Retries are at-least-once: an interrupted import may have reached VictoriaMetrics
 before its response was lost. The repository's VictoriaMetrics service example
@@ -85,8 +86,14 @@ deduplication for exact retry timestamps. Replay behavior, especially across a
 VictoriaMetrics restart, still requires the pending isolated runtime acceptance
 tests; this is not an exactly-once guarantee. If queue acknowledgement or its
 directory sync is uncertain, the worker stops and status exposes `uncertain`;
-restart the poller to reconstruct the queue from disk before delivery resumes.
-A batch that was accepted before the uncertain acknowledgement can be replayed.
+A restart reconstructs queued batches from disk. For an uncertain enqueue or
+acknowledgement, a batch accepted downstream before its acknowledgement became
+uncertain may be replayed. If persisting the dropped-batch counter fails, the
+poller also attempts to persist an uncertainty marker. When present, startup
+keeps the queue blocked and reports `uncertain`; restarting alone does not clear
+that state. The marker is best-effort because the disk may also reject its
+write, so recovery after a real filesystem failure requires separate runtime
+validation and reconciliation.
 
 The default listen address is `127.0.0.1:8080`. `HOMEMONITOR_LISTEN_ADDR`
 rejects non-loopback addresses. `HOMEMONITOR_VICTORIA_URL` defaults to
