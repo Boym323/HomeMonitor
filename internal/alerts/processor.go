@@ -400,7 +400,8 @@ func inWindows(r Rule, now time.Time) bool {
 	return false
 }
 
-// Sink evaluates configured rules before persisting the same observations.
+// Sink persists observations before evaluating configured rules. A slow
+// incident journal must not delay the durable metric queue handoff.
 type Sink struct {
 	Next interface {
 		Write(context.Context, []series.Sample) error
@@ -411,6 +412,12 @@ type Sink struct {
 }
 
 func (s Sink) Write(ctx context.Context, samples []series.Sample) error {
+	var storageErr error
+	if s.Next == nil {
+		storageErr = errors.New("metric sink unavailable")
+	} else {
+		storageErr = s.Next.Write(ctx, samples)
+	}
 	if s.Processor != nil {
 		now := time.Now()
 		staleAfter := s.StaleAfter
@@ -425,8 +432,5 @@ func (s Sink) Write(ctx context.Context, samples []series.Sample) error {
 			_, _ = s.Processor.Evaluate(device, &samples[i], nil, now, staleAfter)
 		}
 	}
-	if s.Next == nil {
-		return errors.New("metric sink unavailable")
-	}
-	return s.Next.Write(ctx, samples)
+	return storageErr
 }

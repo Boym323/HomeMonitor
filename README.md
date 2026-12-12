@@ -80,7 +80,10 @@ expose active incidents through `/api/v1/status` and journal history through
 16 MiB and created with mode 0600. Missing or stale observations remain unknown
 and do not resolve incidents. On read or append, an incomplete trailing record
 without a newline is truncated; malformed newline-terminated records remain
-errors and are not discarded.
+errors and are not discarded. Each sample batch is durably handed to the metric
+queue before alert evaluation, so a slow incident journal append does not delay
+that handoff. Alert evaluation is still attempted when metric storage reports an
+error; journal write failures are exposed separately in runtime status.
 
 For web client work:
 

@@ -126,6 +126,29 @@ func (r *recordingMetrics) Write(_ context.Context, samples []series.Sample) err
 	return nil
 }
 
+type blockingJournal struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (j blockingJournal) Read() ([]Event, error) { return nil, nil }
+func (j blockingJournal) Append(Event) error {
+	close(j.started)
+	<-j.release
+	return nil
+}
+
+type notifyingMetrics struct{ wrote chan struct{} }
+
+func (m notifyingMetrics) Write(context.Context, []series.Sample) error {
+	close(m.wrote)
+	return nil
+}
+
+type failedMetrics struct{ err error }
+
+func (m failedMetrics) Write(context.Context, []series.Sample) error { return m.err }
+
 type recordingNotifications struct{ events []Event }
 
 func (r *recordingNotifications) Notify(event Event) { r.events = append(r.events, event) }
@@ -167,6 +190,53 @@ func TestJournalFailureDoesNotDropMetricBatch(t *testing.T) {
 	}
 	if !p.JournalFailed() {
 		t.Fatal("journal failure was not exposed")
+	}
+}
+
+func TestMetricBatchIsPersistedBeforeIncidentJournalAppend(t *testing.T) {
+	rule := Rule{ID: "hot", Metric: "temperature_celsius", Unit: "C", Direction: Above, Threshold: 70, Severity: Warning, Consecutive: 1, RecoveryConsecutive: 1}
+	journal := blockingJournal{started: make(chan struct{}), release: make(chan struct{})}
+	p, err := New([]Rule{rule}, journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storage := notifyingMetrics{wrote: make(chan struct{})}
+	sink := Sink{Next: storage, Processor: p, StaleAfter: time.Minute}
+	done := make(chan error, 1)
+	go func() { done <- sink.Write(context.Background(), []series.Sample{*sample(time.Now(), 80)}) }()
+	select {
+	case <-storage.wrote:
+	case <-time.After(100 * time.Millisecond):
+		close(journal.release)
+		<-done
+		t.Fatal("metric batch waited for the incident journal append")
+	}
+	select {
+	case <-journal.started:
+	case <-time.After(time.Second):
+		close(journal.release)
+		t.Fatal("incident evaluation did not append its transition")
+	}
+	close(journal.release)
+	if err := <-done; err != nil {
+		t.Fatalf("sink write failed: %v", err)
+	}
+}
+
+func TestIncidentEvaluationContinuesWhenMetricPersistenceFails(t *testing.T) {
+	rule := Rule{ID: "hot", Metric: "temperature_celsius", Unit: "C", Direction: Above, Threshold: 70, Severity: Warning, Consecutive: 1, RecoveryConsecutive: 1}
+	p, err := New([]Rule{rule}, failingJournal{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantErr := errors.New("synthetic metric storage failure")
+	sink := Sink{Next: failedMetrics{err: wantErr}, Processor: p, StaleAfter: time.Minute}
+	err = sink.Write(context.Background(), []series.Sample{*sample(time.Now(), 80)})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("sink error=%v, want %v", err, wantErr)
+	}
+	if !p.JournalFailed() {
+		t.Fatal("incident evaluation did not attempt journal persistence after metric failure")
 	}
 }
 
