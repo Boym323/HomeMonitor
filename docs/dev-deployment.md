@@ -234,16 +234,10 @@ Use a shorter interval and wait only with a separate throwaway instance whose
 config is adjusted to that interval. This check does not alter a production
 instance or prove long-term resource sizing.
 
-GitHub CI runs the same replay and rollup check against a disposable vmsingle
-using a 10-second synthetic rule. The workflow downloads the pinned VictoriaMetrics
-Community v1.158.0 Linux amd64 archive and verifies its SHA-256 before execution.
-The instance binds only to runner loopback, uses temporary storage, and is stopped
-when the job exits. This verifies protocol and aggregation behavior remotely; it
-does not replace acceptance against the deployed DEV version or test late-window
-replay, API fallback, restart, or long-term resource use.
-If an expected rollup is missing, the harness reports the available metric names
-from that disposable instance to help distinguish aggregation configuration from
-export query issues.
+Remote CI does not currently run this acceptance harness. Its unit tests cover
+argument safety, parsers, scheduling and configuration contracts, but do not
+start VictoriaMetrics. The runtime check remains blocked until its rollup and
+startup-window behavior are understood on an isolated disposable instance.
 
 ## Short six-rule rollup benchmark
 
