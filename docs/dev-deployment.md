@@ -98,7 +98,9 @@ opt-in even when the caller is root. Normal `make check` skips it. To run it
 deliberately on an isolated test host, use
 `HOMEMONITOR_REQUIRE_SYSTEMD_RUNTIME=1 python3 -m unittest discover -s scripts -p 'test_systemd_runtime.py'`.
 It builds the service and creates, starts, and removes uniquely named transient
-units; keep this suite pending while the daily benchmark is active.
+units; runtime poller tests send metrics only to a temporary loopback sink, never
+to a configured or host VictoriaMetrics service. Keep this suite pending while
+the daily benchmark is active.
 
 Combined and poller-only processes acquire a nonblocking exclusive lock at
 `.poller.lock` in the private persistent data directory before opening the

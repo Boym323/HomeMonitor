@@ -91,6 +91,29 @@ def _write_synthetic_update_release(releases, name, port, response_code, *, stop
     return release
 
 
+def _start_synthetic_victoria_sink():
+    class SinkHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, _format, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SinkHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def close():
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    return f"http://127.0.0.1:{server.server_address[1]}", close
+
+
 class SystemdRuntimeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -371,6 +394,8 @@ class SystemdRuntimeTest(unittest.TestCase):
             poller = f"homemonitor-poller-runtime-{uuid.uuid4().hex}.service"
             api_unit = f"homemonitor-api-runtime-{uuid.uuid4().hex}.service"
             status_url = f"http://127.0.0.1:{port}/api/v1/status"
+            victoria_url, close_victoria = _start_synthetic_victoria_sink()
+            self.addCleanup(close_victoria)
             hardening = [
                 "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes", "--property=PrivateDevices=yes",
                 "--property=ProtectSystem=strict", "--property=ProtectHome=yes",
@@ -383,7 +408,7 @@ class SystemdRuntimeTest(unittest.TestCase):
                 "systemd-run", "--quiet", f"--unit={poller}", "--collect",
                 "--setenv=HOMEMONITOR_PROCESS_MODE=poller", "--setenv=HOMEMONITOR_CONFIG=",
                 f"--setenv=HOMEMONITOR_DATA_DIR={state_dir}",
-                "--setenv=HOMEMONITOR_VICTORIA_URL=http://127.0.0.1:8428",
+                f"--setenv=HOMEMONITOR_VICTORIA_URL={victoria_url}",
                 f"--setenv=HOMEMONITOR_CONTROL_SOCKET={socket_path}",
                 "--property=Type=simple", f"--property=User={poller_user.pw_name}", f"--property=Group={poller_group_name}",
                 "--property=Restart=on-failure", "--property=RestartSec=1s", "--property=TimeoutStopSec=15s",
@@ -395,7 +420,7 @@ class SystemdRuntimeTest(unittest.TestCase):
             api_command = [
                 "systemd-run", "--quiet", f"--unit={api_unit}", "--collect",
                 "--setenv=HOMEMONITOR_PROCESS_MODE=api", "--setenv=HOMEMONITOR_CONFIG=",
-                "--setenv=HOMEMONITOR_VICTORIA_URL=http://127.0.0.1:8428",
+                f"--setenv=HOMEMONITOR_VICTORIA_URL={victoria_url}",
                 f"--setenv=HOMEMONITOR_CONTROL_SOCKET={socket_path}",
                 f"--setenv=HOMEMONITOR_LISTEN_ADDR=127.0.0.1:{port}",
                 f"--setenv=HOMEMONITOR_WEB_DIR={web_dir}",
@@ -679,11 +704,13 @@ class SystemdRuntimeTest(unittest.TestCase):
             state_dir = Path("/var/lib") / state_name
             self.assertFalse(state_dir.exists(), "randomized transient StateDirectory already exists")
             url = f"http://127.0.0.1:{port}/healthz"
+            victoria_url, close_victoria = _start_synthetic_victoria_sink()
+            self.addCleanup(close_victoria)
             command = [
                 "systemd-run", "--quiet", f"--unit={unit}", "--collect",
                 f"--setenv=HOMEMONITOR_LISTEN_ADDR=127.0.0.1:{port}",
                 "--setenv=HOMEMONITOR_CONFIG=", f"--setenv=HOMEMONITOR_DATA_DIR={state_dir}",
-                "--setenv=HOMEMONITOR_VICTORIA_URL=http://127.0.0.1:8428",
+                f"--setenv=HOMEMONITOR_VICTORIA_URL={victoria_url}",
                 f"--setenv=HOMEMONITOR_WEB_DIR={root / 'web'}",
                 "--property=Type=simple", "--property=User=nobody", "--property=Group=nogroup",
                 "--property=MemoryMax=256M", "--property=CPUQuota=50%",
@@ -713,7 +740,7 @@ class SystemdRuntimeTest(unittest.TestCase):
                     "systemd-run", "--quiet", "--wait", f"--unit={competitor}",
                     "--setenv=HOMEMONITOR_PROCESS_MODE=poller",
                     "--setenv=HOMEMONITOR_CONFIG=", f"--setenv=HOMEMONITOR_DATA_DIR={state_dir}",
-                    "--setenv=HOMEMONITOR_VICTORIA_URL=http://127.0.0.1:8428",
+                    f"--setenv=HOMEMONITOR_VICTORIA_URL={victoria_url}",
                     "--property=Type=exec", "--property=User=nobody", "--property=Group=nogroup",
                     "--property=Restart=no", "--property=MemoryMax=256M", "--property=CPUQuota=50%",
                     "--property=TimeoutStopSec=15s", f"--property=StateDirectory={state_name}",
