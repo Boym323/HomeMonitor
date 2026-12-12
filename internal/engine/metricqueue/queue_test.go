@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -212,6 +213,33 @@ func TestQueueRejectsBatchBeyondDiskLimitAndReportsDrop(t *testing.T) {
 	status := q.Status()
 	if status.DroppedBatches != 1 || status.PendingBatches != 0 {
 		t.Fatalf("queue saturation was not visible: %+v", status)
+	}
+}
+
+func TestQueueRejectsUncertaintyFIFOWithoutReadingIt(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "metrics")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, ".uncertain")
+	if err := syscall.Mkfifo(marker, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		q, err := Open(dir, 1<<20, &recordingWriter{})
+		if q != nil {
+			_ = q.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("opened queue with a non-regular uncertainty marker")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queue blocked while reading a non-regular uncertainty marker")
 	}
 }
 

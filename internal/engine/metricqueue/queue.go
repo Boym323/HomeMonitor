@@ -173,8 +173,12 @@ func (q *Queue) load() error {
 			continue
 		}
 		if name == ".uncertain" {
+			const marker = "drop counter durability is uncertain\n"
+			if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 || info.Size() != int64(len(marker)) {
+				return errors.New("metric queue uncertainty marker is invalid")
+			}
 			data, err := os.ReadFile(path)
-			if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 || err != nil || string(data) != "drop counter durability is uncertain\n" {
+			if err != nil || string(data) != marker {
 				return errors.New("metric queue uncertainty marker is invalid")
 			}
 			q.uncertain = true
