@@ -150,6 +150,11 @@ def exported_metric_names(base: str) -> list[str]:
     return sorted({record.get("__name__", "") for record in records if isinstance(record, dict)})
 
 
+def stream_aggr_metrics(base: str) -> list[str]:
+    data = request(base, "/metrics")
+    return [line for line in data.decode("utf-8", errors="replace").splitlines() if "streamaggr" in line.lower()]
+
+
 def close(actual: float, expected: float) -> bool:
     return math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-9)
 
@@ -251,6 +256,7 @@ def main() -> None:
         errors.append(f"raw samples were not kept: gauge={raw_gauge} counter={raw_counter}")
     if any(not observed[name] for name in outputs):
         errors.append(f"available metric names: {exported_metric_names(base)}")
+        errors.append(f"stream aggregation self-metrics: {stream_aggr_metrics(base)}")
 
     late_observation = None
     if args.check_late_window or args.check_api_fallback:

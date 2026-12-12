@@ -108,6 +108,14 @@ class ExportedPointsTest(unittest.TestCase):
             "http://127.0.0.1:8428", "/api/v1/series", {"match[]": '{__name__!=""}'}
         )
 
+    def test_stream_aggregation_diagnostics_select_only_related_metrics(self):
+        response = b"# HELP vm_streamaggr_flush_total flushes\nvm_streamaggr_flush_total 2\nvm_rows_added_total 4\n"
+        with patch.object(ACCEPTANCE, "request", return_value=response) as request:
+            self.assertEqual(ACCEPTANCE.stream_aggr_metrics("http://127.0.0.1:8428"), [
+                "# HELP vm_streamaggr_flush_total flushes", "vm_streamaggr_flush_total 2"
+            ])
+        request.assert_called_once_with("http://127.0.0.1:8428", "/metrics")
+
 
 class APIFallbackResponseTest(unittest.TestCase):
     def test_graph_parser_finds_expected_maximum_and_skips_gaps(self):
