@@ -228,6 +228,9 @@ The instance binds only to runner loopback, uses temporary storage, and is stopp
 when the job exits. This verifies protocol and aggregation behavior remotely; it
 does not replace acceptance against the deployed DEV version or test late-window
 replay, API fallback, restart, or long-term resource use.
+If an expected rollup is missing, the harness reports the available metric names
+from that disposable instance to help distinguish aggregation configuration from
+export query issues.
 
 ## Short six-rule rollup benchmark
 

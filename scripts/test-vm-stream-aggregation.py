@@ -140,6 +140,14 @@ def exported_values(base: str, metric: str, device: str) -> list[float]:
     return [value for _, value in exported_points(base, metric, device)]
 
 
+def exported_metric_names(base: str) -> list[str]:
+    data = request(base, "/api/v1/series", {"match[]": "{}"})
+    records = json.loads(data)
+    if not isinstance(records, list):
+        raise ValueError("VictoriaMetrics series response is invalid")
+    return sorted({record.get("__name__", "") for record in records if isinstance(record, dict)})
+
+
 def close(actual: float, expected: float) -> bool:
     return math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-9)
 
@@ -239,6 +247,8 @@ def main() -> None:
     ])
     if sorted(raw_gauge) != expected_gauge or sorted(raw_counter) != expected_counter:
         errors.append(f"raw samples were not kept: gauge={raw_gauge} counter={raw_counter}")
+    if any(not observed[name] for name in outputs):
+        errors.append(f"available metric names: {exported_metric_names(base)}")
 
     late_observation = None
     if args.check_late_window or args.check_api_fallback:
