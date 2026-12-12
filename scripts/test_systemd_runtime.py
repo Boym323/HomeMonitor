@@ -114,8 +114,19 @@ class SystemdRuntimeTest(unittest.TestCase):
                 listener.bind(("127.0.0.1", 0))
                 port = listener.getsockname()[1]
 
-            user = pwd.getpwnam("nobody")
-            group = grp.getgrgid(user.pw_gid).gr_name
+            try:
+                poller_user = pwd.getpwnam("nobody")
+                api_user = pwd.getpwnam("daemon")
+            except KeyError:
+                self.skipTest("distinct nobody and daemon service accounts are required")
+            if poller_user.pw_uid == api_user.pw_uid:
+                self.skipTest("poller and API runtime accounts must be distinct")
+            poller_group = grp.getgrgid(poller_user.pw_gid)
+            api_group = grp.getgrgid(api_user.pw_gid)
+            poller_group_name = poller_group.gr_name
+            api_group_name = api_group.gr_name
+            if poller_group.gr_gid == api_group.gr_gid:
+                self.skipTest("distinct poller and API primary groups are required")
             state_name = f"homemonitor-split-{uuid.uuid4().hex}"
             runtime_name = f"homemonitor-control-{uuid.uuid4().hex}"
             state_dir = Path("/var/lib") / state_name
@@ -141,7 +152,7 @@ class SystemdRuntimeTest(unittest.TestCase):
                 f"--setenv=HOMEMONITOR_DATA_DIR={state_dir}",
                 "--setenv=HOMEMONITOR_VICTORIA_URL=http://127.0.0.1:8428",
                 f"--setenv=HOMEMONITOR_CONTROL_SOCKET={socket_path}",
-                "--property=Type=simple", f"--property=User={user.pw_name}", f"--property=Group={group}",
+                "--property=Type=simple", f"--property=User={poller_user.pw_name}", f"--property=Group={poller_group_name}",
                 "--property=Restart=on-failure", "--property=RestartSec=1s", "--property=TimeoutStopSec=15s",
                 f"--property=StateDirectory={state_name}", "--property=StateDirectoryMode=0700",
                 f"--property=RuntimeDirectory={runtime_name}", "--property=RuntimeDirectoryMode=0750",
@@ -155,7 +166,8 @@ class SystemdRuntimeTest(unittest.TestCase):
                 f"--setenv=HOMEMONITOR_CONTROL_SOCKET={socket_path}",
                 f"--setenv=HOMEMONITOR_LISTEN_ADDR=127.0.0.1:{port}",
                 f"--setenv=HOMEMONITOR_WEB_DIR={web_dir}",
-                "--property=Type=simple", f"--property=User={user.pw_name}", f"--property=Group={group}",
+                "--property=Type=simple", f"--property=User={api_user.pw_name}", f"--property=Group={api_group_name}",
+                f"--property=SupplementaryGroups={poller_group_name}",
                 "--property=Restart=on-failure", "--property=RestartSec=1s", "--property=TimeoutStopSec=15s",
                 "--property=MemoryMax=128M", "--property=CPUQuota=25%", *hardening, str(binary),
             ]
@@ -167,6 +179,9 @@ class SystemdRuntimeTest(unittest.TestCase):
                         self.fail("poller stopped before creating its control socket")
                     time.sleep(0.1)
                 self.assertTrue(socket_path.exists(), "poller control socket was not created")
+                socket_info = socket_path.stat()
+                self.assertEqual(socket_info.st_mode & 0o777, 0o660)
+                self.assertEqual(socket_info.st_gid, poller_group.gr_gid)
                 self.run_system(*api_command)
                 self.wait_split_status(api_unit, poller, status_url)
                 poller_invocation = self.show(poller, "InvocationID")
