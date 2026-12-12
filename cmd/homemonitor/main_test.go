@@ -727,6 +727,71 @@ func TestConfigWatcherLogsStatFailureOnceUntilRecovery(t *testing.T) {
 	}
 }
 
+func TestConfigWatcherWaitsForSymlinkedParentToBeReplacedWithRealDirectory(t *testing.T) {
+	root := t.TempDir()
+	parent := filepath.Join(root, "config")
+	if err := os.Mkdir(parent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(parent, "inventory.yaml")
+	if err := os.WriteFile(path, []byte("initial"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	initialVersion, err := configFileVersion(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var calls atomic.Int32
+	done := make(chan struct{})
+	reloaded := make(chan struct{}, 1)
+	go func() {
+		defer close(done)
+		watchConfigFromVersion(ctx, path, 10*time.Millisecond, initialVersion, func() error {
+			calls.Add(1)
+			reloaded <- struct{}{}
+			return nil
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("configuration watcher did not stop")
+		}
+	})
+	moved := filepath.Join(root, "moved-config")
+	if err := os.Rename(parent, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(moved, "inventory.yaml"), []byte("replacement"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("watcher reloaded through a symlinked parent: calls=%d", got)
+	}
+	if err := os.Remove(parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(moved, parent); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-reloaded:
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not reload after the real config directory was restored")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("reload attempts=%d, want 1", got)
+	}
+}
+
 func TestConfigWatcherReloadsRunningSchedulerAfterAtomicInventoryReplace(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "inventory.yaml")
 	writeInventory := func(path string, interval string) {
