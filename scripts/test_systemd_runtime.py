@@ -212,6 +212,12 @@ class SystemdRuntimeTest(unittest.TestCase):
                 self.assertFalse(runtime_dir.exists(), "temporary poller RuntimeDirectory was not cleaned")
 
     def test_poller_replays_persisted_metric_batch_after_restart(self):
+        try:
+            outage_seconds = int(os.environ.get("HOMEMONITOR_TEST_VM_OUTAGE_SECONDS", "0"))
+        except ValueError:
+            self.fail("HOMEMONITOR_TEST_VM_OUTAGE_SECONDS must be an integer")
+        if not 0 <= outage_seconds <= 300:
+            self.fail("HOMEMONITOR_TEST_VM_OUTAGE_SECONDS must be between 0 and 300")
         state = {"accept": False, "attempts": [], "successes": []}
         state_lock = threading.Lock()
 
@@ -347,15 +353,30 @@ class SystemdRuntimeTest(unittest.TestCase):
                         synthetic_batch_file = batch_file
                         break
                 self.assertIsNotNone(synthetic_batch_file, "synthetic metric was missing from persisted queue records")
+                outage_deadline = time.monotonic() + outage_seconds
+                while time.monotonic() < outage_deadline:
+                    if self.show(unit, "ActiveState") != "active":
+                        self.fail("poller stopped during the synthetic VictoriaMetrics outage")
+                    time.sleep(min(5, outage_deadline - time.monotonic()))
+                pre_restart_attempts, _ = requests_snapshot()
+                queued_before_restart = list(queue_dir.glob("*.batch"))
+                self.assertTrue(queued_before_restart, "synthetic outage produced no persisted queue backlog")
                 self.run_system("systemctl", "stop", unit, timeout=20)
                 self.assertTrue(list(queue_dir.glob("*.batch")), "poller restart discarded the queued batch")
 
+                self.run_system("systemctl", "start", unit, timeout=35)
+                replay_start = len(pre_restart_attempts)
+                wait_for(
+                    lambda attempts, _successes: any(body in pre_restart_attempts for body in attempts[replay_start:]),
+                    "a persisted batch to be retried after restart while VictoriaMetrics remains unavailable",
+                )
                 with state_lock:
                     state["accept"] = True
-                self.run_system("systemctl", "start", unit, timeout=35)
                 _, successes = wait_for(
-                    lambda _attempts, delivered: original_batch in delivered and not synthetic_batch_file.exists(),
-                    "the original timestamped batch to be replayed after restart",
+                    lambda _attempts, delivered: original_batch in delivered
+                    and not synthetic_batch_file.exists()
+                    and not any(batch.exists() for batch in queued_before_restart),
+                    "all pre-restart queue batches, including the original timestamped sample, to be delivered",
                 )
                 self.assertEqual(successes.count(original_batch), 1, "original metric batch was delivered more than once")
                 self.run_system("systemctl", "stop", unit, timeout=20)
