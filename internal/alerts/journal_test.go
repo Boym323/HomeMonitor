@@ -175,6 +175,25 @@ func TestOpenJournalFileDoesNotFollowSymlinks(t *testing.T) {
 	}
 }
 
+func TestNewFileJournalRejectsSymlinkedPathAncestor(t *testing.T) {
+	root := t.TempDir()
+	actual := filepath.Join(root, "actual")
+	if err := os.Mkdir(actual, 0700); err != nil {
+		t.Fatal(err)
+	}
+	private := filepath.Join(actual, "private")
+	if err := os.Mkdir(private, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "linked")
+	if err := os.Symlink(actual, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewFileJournal(filepath.Join(link, "private", "incidents.jsonl")); err == nil {
+		t.Fatal("accepted journal path beneath a symlinked ancestor")
+	}
+}
+
 func TestReadRecentDoesNotHoldJournalLockWhileScanning(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "incidents.jsonl")
 	journal, err := NewFileJournal(path)

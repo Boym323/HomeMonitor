@@ -38,6 +38,9 @@ func NewFileJournal(path string) (*FileJournal, error) {
 	if path == "" || !filepath.IsAbs(path) || strings.Contains(path, "\x00") {
 		return nil, errors.New("journal path must be absolute")
 	}
+	if hasSymlinkComponent(path) {
+		return nil, errors.New("journal path contains a symlink or cannot be inspected")
+	}
 	info, err := os.Lstat(path)
 	if err == nil {
 		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
@@ -52,6 +55,22 @@ func NewFileJournal(path string) (*FileJournal, error) {
 	return &FileJournal{path: path, maxBytes: maxJournalBytes, openRead: func(path string) (journalReadFile, error) {
 		return openJournalFile(path, syscall.O_RDONLY, 0)
 	}}, nil
+}
+
+func hasSymlinkComponent(path string) bool {
+	for current := filepath.Clean(path); ; current = filepath.Dir(current) {
+		info, err := os.Lstat(current)
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+		if err != nil && !os.IsNotExist(err) {
+			return true
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return false
+		}
+	}
 }
 
 // openJournalFile pins the path to a regular file without following a symlink.
