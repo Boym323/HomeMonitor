@@ -78,7 +78,9 @@ Optional `alert_rules` apply bounded threshold checks to collected samples and
 expose active incidents through `/api/v1/status` and journal history through
 `/api/v1/incidents?limit=100`. The append-only incident journal is limited to
 16 MiB and created with mode 0600. Missing or stale observations remain unknown
-and do not resolve incidents.
+and do not resolve incidents. On read or append, an incomplete trailing record
+without a newline is truncated; malformed newline-terminated records remain
+errors and are not discarded.
 
 For web client work:
 
