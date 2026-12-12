@@ -40,6 +40,10 @@ class _NoRedirectHandler(HTTPRedirectHandler):
 
 def _secure_directory(path):
     try:
+        for component in (path, *path.parents):
+            component_info = component.lstat()
+            if stat.S_ISLNK(component_info.st_mode):
+                return False
         info = path.lstat()
     except OSError:
         return False

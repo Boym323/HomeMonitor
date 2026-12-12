@@ -804,6 +804,15 @@ class UpdateReleaseTest(unittest.TestCase):
             update_release(self.root, outside, "homemonitor.service", "http://127.0.0.1/healthz", "http://127.0.0.1/api/v1/status", runner=self.runner, health_check=self.health)
         self.runner.assert_not_called()
 
+    def test_rejects_install_root_beneath_symlinked_ancestor_before_restart(self):
+        alias = Path(self.temp.name) / "linked-root"
+        alias.symlink_to(self.temp.name, target_is_directory=True)
+        aliased_root = alias / "install"
+        aliased_candidate = aliased_root / "releases" / "candidate"
+        with self.assertRaisesRegex(ValueError, "installation root"):
+            deploy_update._validated_paths(aliased_root, aliased_candidate)
+        self.runner.assert_not_called()
+
     def test_rejects_remote_health_endpoint(self):
         with self.assertRaisesRegex(ValueError, "loopback"):
             update_release(self.root, self.candidate, "homemonitor.service", "https://example.com/healthz", "http://127.0.0.1/api/v1/status", runner=self.runner, health_check=self.health)
