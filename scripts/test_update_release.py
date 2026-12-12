@@ -372,6 +372,31 @@ class UpdateReleaseTest(unittest.TestCase):
                 "http://127.0.0.1/api/v1/status", started, checkpoint
             ))
 
+    def test_runtime_status_rejects_missing_checkpoint_collectors(self):
+        started = datetime.now(timezone.utc)
+        response = MagicMock(status=200)
+        response.__enter__.return_value = response
+        status = {
+            "collectors": {"synthetic": {
+                "last_run": (started + timedelta(seconds=1)).isoformat(),
+                "last_success": (started + timedelta(seconds=1)).isoformat(),
+                "queue_lag_ms": 0, "failures": 0, "running": False,
+                "collector_error": False, "storage_error": False,
+                "sample_count": 1, "missed_runs": 0, "queue_saturated": 0,
+            }},
+            "metric_queue": queue_status((started + timedelta(seconds=2)).isoformat()),
+            "incident_journal_error": False,
+        }
+        checkpoint = {"tasks": [
+            {"id": "synthetic", "status": {"missed_runs": 0, "queue_saturated": 0}},
+            {"id": "previously_configured", "status": {"missed_runs": 0, "queue_saturated": 0}},
+        ]}
+        response.read.return_value = json.dumps(status).encode()
+        with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
+            self.assertFalse(deploy_update._runtime_status(
+                "http://127.0.0.1/api/v1/status", started, checkpoint
+            ))
+
     def test_runtime_status_requires_post_handoff_queue_delivery_and_empty_backlog(self):
         started = datetime.now(timezone.utc)
         response = MagicMock(status=200)

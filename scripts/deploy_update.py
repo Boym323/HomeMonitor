@@ -233,6 +233,8 @@ def _runtime_status(url, collection_not_before=None, scheduler_checkpoint=None):
                 if not isinstance(task, dict) or not isinstance(task.get("id"), str) or not isinstance(task.get("status"), dict):
                     return False
                 checkpoint_tasks[task["id"]] = task["status"]
+            if set(checkpoint_tasks) != set(status["collectors"]):
+                return False
             for collector_id, collector in status["collectors"].items():
                 previous = checkpoint_tasks.get(collector_id)
                 if previous is None:
