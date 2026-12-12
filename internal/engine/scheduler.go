@@ -454,11 +454,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			st.next, st.backoff = saved.NextRun, saved.Backoff
 			if overdue := now.Sub(st.next); overdue >= t.Interval {
 				missed := uint64(overdue / t.Interval)
-				if missed > ^uint64(0)-saved.Status.MissedRuns {
-					saved.Status.MissedRuns = ^uint64(0)
-				} else {
-					saved.Status.MissedRuns += missed
-				}
+				saved.Status.MissedRuns = saturatingAddUint64(saved.Status.MissedRuns, missed)
 				st.next = st.next.Add(time.Duration(missed) * t.Interval)
 			}
 			s.mu.Lock()
@@ -615,7 +611,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 				st.next = r.scheduled.Add(t.Interval)
 				if !st.next.After(now) {
 					missed := uint64(now.Sub(st.next)/t.Interval) + 1
-					state.MissedRuns += missed
+					state.MissedRuns = saturatingAddUint64(state.MissedRuns, missed)
 					st.next = st.next.Add(time.Duration(missed) * t.Interval)
 				}
 			}
@@ -681,6 +677,13 @@ func durationJitter(max time.Duration) time.Duration {
 		return 0
 	}
 	return time.Duration(rand.Int64N(int64(max)*2+1)) - max
+}
+
+func saturatingAddUint64(current, add uint64) uint64 {
+	if add > ^uint64(0)-current {
+		return ^uint64(0)
+	}
+	return current + add
 }
 
 func validateSamples(samples []series.Sample) error {

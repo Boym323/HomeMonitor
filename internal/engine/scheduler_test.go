@@ -1071,3 +1071,21 @@ func TestSchedulerRecordsMissedRunsFromCheckpointBeforeCollectionResult(t *testi
 		t.Fatalf("missed runs after restoring overdue task=%d want 7 before collection result", got)
 	}
 }
+
+func TestSaturatingAddUint64(t *testing.T) {
+	maximum := ^uint64(0)
+	cases := []struct {
+		current uint64
+		add     uint64
+		want    uint64
+	}{
+		{current: 10, add: 2, want: 12},
+		{current: maximum - 1, add: 1, want: maximum},
+		{current: maximum, add: 1, want: maximum},
+	}
+	for _, test := range cases {
+		if got := saturatingAddUint64(test.current, test.add); got != test.want {
+			t.Errorf("saturatingAddUint64(%d, %d)=%d want %d", test.current, test.add, got, test.want)
+		}
+	}
+}
