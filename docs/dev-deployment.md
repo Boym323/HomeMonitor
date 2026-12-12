@@ -68,6 +68,10 @@ When the separate poller is unavailable, the API process still serves
 `/healthz`; status and incident routes return `503 Service Unavailable` until
 the poller control socket is available. The process-level behavior is covered
 by a loopback subprocess test; it does not establish restart continuity.
+An unexpected exit of the poller's control server is supervised like a collector
+or queue worker failure: the poller attempts the normal scheduler
+quiesce/checkpoint path, then exits with failure so systemd can restore the
+status endpoint. A planned SIGTERM remains a clean shutdown.
 
 The poller-to-API Unix socket uses the `/v1` JSON contract. New pollers may add
 fields that older API clients ignore; existing field names and meanings must
