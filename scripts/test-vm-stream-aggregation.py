@@ -199,7 +199,9 @@ def main() -> None:
     gauge = "homemonitor_test_gauge_" + suffix
     counter = "homemonitor_test_counter_total_" + suffix
 
-    base_timestamp = int(time.time() * 1000) - 5000
+    # Keep samples in the current or next fixed window. A fixed five-second
+    # offset can cross into an already closed window for short CI intervals.
+    base_timestamp = on_time_baseline_timestamp_ms(int(time.time() * 1000), interval_ms)
     gauge_replayed_at = base_timestamp
     counter_replayed_at = base_timestamp + 1100
     samples = [
