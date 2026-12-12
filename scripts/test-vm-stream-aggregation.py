@@ -57,7 +57,7 @@ def on_time_baseline_timestamp_ms(now_ms: int, interval_ms: int) -> int:
 
 def complete_window_baseline_timestamp_ms(now_ms: int, interval_ms: int) -> int:
     baseline_offset_ms = max(3, min(1000, interval_ms // 10))
-    return next_window_start_ms(now_ms, interval_ms) + baseline_offset_ms
+    return next_window_start_ms(now_ms, interval_ms) + interval_ms + baseline_offset_ms
 
 
 def late_sample_after_closed_window_ms(now_ms: int, interval_ms: int) -> int:

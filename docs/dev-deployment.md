@@ -218,8 +218,9 @@ default), and the confirmation flag is required before any HTTP request. The
 acceptance client bypasses environment proxies and rejects redirects, preserving
 the loopback-only boundary for both VM writes and optional API reads.
 The interval argument must match the instance's loaded aggregation config.
-The harness places samples in the next complete aligned interval because
-VictoriaMetrics discards the incomplete first aggregation interval after start;
+The harness skips the first aligned interval after startup and places samples
+in the following interval because VictoriaMetrics discards its incomplete
+startup aggregation interval;
 the 660-second default covers the maximum wait for a 5-minute rule plus its
 deduplication and sample-write delays.
 The duplicate-replay case uses the per-rule dedup interval plus the storage
