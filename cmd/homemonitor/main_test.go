@@ -311,6 +311,23 @@ func TestLoadInventoryRejectsNonPrivateConfigAndSymlink(t *testing.T) {
 	})
 }
 
+func TestOpenInventoryFileRejectsSymlink(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "actual.yaml")
+	if err := os.WriteFile(target, []byte("synthetic inventory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "inventory.yaml")
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	file, err := openInventoryFile(path)
+	if err == nil {
+		_ = file.Close()
+		t.Fatal("opened a symlinked inventory file")
+	}
+}
+
 func TestInventoryFileCheckRejectsPermissionsChangedAfterPathCheck(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "inventory.yaml")
 	if err := os.WriteFile(path, []byte("synthetic config"), 0600); err != nil {

@@ -654,7 +654,7 @@ func configFileVersion(path string) ([32]byte, error) {
 	if !pathInfo.Mode().IsRegular() {
 		return sha256.Sum256(metadata), nil
 	}
-	file, err := os.Open(path)
+	file, err := openInventoryFile(path)
 	if err != nil {
 		return [32]byte{}, err
 	}
@@ -684,6 +684,19 @@ func inventoryFileVersion(pathInfo, fileInfo os.FileInfo, data []byte) [32]byte 
 	metadata := []byte(fmt.Sprintf("%d:%d:%d:", pathInfo.Mode(), pathInfo.Size(), pathInfo.ModTime().UnixNano()))
 	metadata = append(metadata, []byte(fmt.Sprintf("%d:%d:", fileInfo.Size(), fileInfo.ModTime().UnixNano()))...)
 	return sha256.Sum256(append(metadata, data...))
+}
+
+func openInventoryFile(path string) (*os.File, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(fd), path)
+	if file == nil {
+		_ = syscall.Close(fd)
+		return nil, errors.New("inventory file descriptor unavailable")
+	}
+	return file, nil
 }
 
 func shutdownService(server *http.Server, cancelScheduler context.CancelFunc, schedulerDone <-chan error, timeout time.Duration) error {
@@ -752,7 +765,7 @@ func loadInventorySnapshot(path string) (config.Inventory, [32]byte, error) {
 		if err != nil || !privateRegularInventory(info) {
 			return inventory, version, fmt.Errorf("collector inventory unavailable")
 		}
-		file, err := os.Open(path)
+		file, err := openInventoryFile(path)
 		if err != nil {
 			return inventory, version, fmt.Errorf("collector inventory unavailable")
 		}
