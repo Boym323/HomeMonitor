@@ -117,6 +117,10 @@ class ExportedPointsTest(unittest.TestCase):
             ])
         request.assert_called_once_with("http://127.0.0.1:8428", "/metrics")
 
+    def test_write_pacing_skips_only_exact_timestamp_replays(self):
+        self.assertFalse(ACCEPTANCE.needs_dedup_wait(1234, 1234))
+        self.assertTrue(ACCEPTANCE.needs_dedup_wait(1234, 1235))
+
 
 class APIFallbackResponseTest(unittest.TestCase):
     def test_graph_parser_finds_expected_maximum_and_skips_gaps(self):

@@ -221,8 +221,10 @@ The interval argument must match the instance's loaded aggregation config.
 The duplicate-replay case uses the per-rule dedup interval plus the storage
 `-dedup.minScrapeInterval=1ms` flag from `deploy/victoriametrics.service.example`;
 it expects repeated raw timestamp pairs to be stored once and excluded from
-gauge sum/count rollups. This runtime check remains pending until it can run
-against an isolated instance.
+gauge sum/count rollups. The harness waits just over one second between distinct
+samples for the same series so it models the dedup interval; exact retries are
+sent immediately. This runtime check remains pending until it can run against
+an isolated instance.
 Use a shorter interval and wait only with a separate throwaway instance whose
 config is adjusted to that interval. This check does not alter a production
 instance or prove long-term resource sizing.

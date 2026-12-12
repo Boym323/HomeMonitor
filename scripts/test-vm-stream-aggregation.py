@@ -140,6 +140,10 @@ def exported_values(base: str, metric: str, device: str) -> list[float]:
     return [value for _, value in exported_points(base, metric, device)]
 
 
+def needs_dedup_wait(previous_timestamp: int | None, timestamp: int) -> bool:
+    return previous_timestamp is not None and previous_timestamp != timestamp
+
+
 def exported_metric_names(base: str) -> list[str]:
     data = request(base, "/api/v1/series", {"match[]": '{__name__!=""}'})
     records = json.loads(data)
@@ -218,9 +222,14 @@ def main() -> None:
         (counter, "counter", 5, base_timestamp + 4000),
         (counter, "counter", 8, base_timestamp + 5500),
     ]
+    last_timestamp_by_metric: dict[str, int] = {}
     for metric, kind, value, timestamp in samples:
+        previous_timestamp = last_timestamp_by_metric.get(metric)
+        if needs_dedup_wait(previous_timestamp, timestamp):
+            time.sleep(1.05)
         line = f'{metric}{{device="{device}",homemonitor_kind="{kind}"}} {value} {timestamp}\n'
         request(base, "/api/v1/import/prometheus", body=line.encode())
+        last_timestamp_by_metric[metric] = timestamp
 
     outputs = {
         "minimum": gauge + f":{args.interval}_by_device_min",
