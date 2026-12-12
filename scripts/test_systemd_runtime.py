@@ -2,6 +2,7 @@
 
 import grp
 import hashlib
+import http.server
 import io
 import json
 import os
@@ -12,6 +13,7 @@ import socket
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -208,6 +210,162 @@ class SystemdRuntimeTest(unittest.TestCase):
                     shutil.rmtree(runtime_dir)
                 self.assertFalse(state_dir.exists(), "temporary poller StateDirectory was not cleaned")
                 self.assertFalse(runtime_dir.exists(), "temporary poller RuntimeDirectory was not cleaned")
+
+    def test_poller_replays_persisted_metric_batch_after_restart(self):
+        state = {"accept": False, "attempts": [], "successes": []}
+        state_lock = threading.Lock()
+
+        class FakeVictoriaHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path != "/source":
+                    self.send_error(404)
+                    return
+                body = b'{"data":{"value":17}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                with state_lock:
+                    accepts = state["accept"]
+                    state["attempts"].append(body)
+                    if accepts:
+                        state["successes"].append(body)
+                self.send_response(204 if accepts else 503)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, _format, *_args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeVictoriaHandler)
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+
+        def close_server():
+            server.shutdown()
+            server.server_close()
+            server_thread.join(timeout=2)
+
+        self.addCleanup(close_server)
+        port = server.server_address[1]
+        try:
+            poller_user = pwd.getpwnam("nobody")
+        except KeyError:
+            self.skipTest("the nobody service account is required")
+        poller_group = grp.getgrgid(poller_user.pw_gid).gr_name
+
+        with tempfile.TemporaryDirectory(prefix="homemonitor-queue-replay-", dir="/run") as temp:
+            root = Path(temp)
+            root.chmod(0o755)
+            config = root / "collectors.yaml"
+            config.write_text(
+                "collectors:\n"
+                "  - id: synthetic-http\n"
+                "    module: http_json\n"
+                "    target: synthetic-device\n"
+                f"    endpoint: http://127.0.0.1:{port}/source\n"
+                "    metrics:\n"
+                "      - name: synthetic_queue_replay_value\n"
+                "        unit: count\n"
+                "        kind: gauge\n"
+                "        path: data.value\n"
+                "    interval: 5s\n"
+                "    timeout: 2s\n",
+                encoding="utf-8",
+            )
+            os.chown(config, poller_user.pw_uid, poller_user.pw_gid)
+            config.chmod(0o600)
+            binary = root / "homemonitor"
+            subprocess.run(["go", "build", "-o", str(binary), "./cmd/homemonitor"], cwd=REPO, check=True)
+            binary.chmod(0o755)
+
+            state_name = f"homemonitor-queue-replay-{uuid.uuid4().hex}"
+            runtime_name = f"homemonitor-queue-runtime-{uuid.uuid4().hex}"
+            unit = f"homemonitor-queue-replay-{uuid.uuid4().hex}.service"
+            data_dir = Path("/var/lib") / state_name
+            runtime_dir = Path("/run") / runtime_name
+            control_socket = runtime_dir / "control.sock"
+            self.assertFalse(data_dir.exists(), "randomized queue replay StateDirectory already exists")
+            self.assertFalse(runtime_dir.exists(), "randomized queue replay RuntimeDirectory already exists")
+
+            hardening = [
+                "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes", "--property=PrivateDevices=yes",
+                "--property=ProtectSystem=strict", "--property=ProtectHome=yes",
+                "--property=ProtectKernelTunables=yes", "--property=ProtectKernelModules=yes",
+                "--property=ProtectControlGroups=yes", "--property=LockPersonality=yes",
+                "--property=RestrictSUIDSGID=yes", "--property=RestrictRealtime=yes",
+                "--property=CapabilityBoundingSet=", "--property=UMask=0077",
+            ]
+            command = [
+                "systemd-run", "--quiet", f"--unit={unit}",
+                "--setenv=HOMEMONITOR_PROCESS_MODE=poller", f"--setenv=HOMEMONITOR_CONFIG={config}",
+                f"--setenv=HOMEMONITOR_DATA_DIR={data_dir}",
+                f"--setenv=HOMEMONITOR_VICTORIA_URL=http://127.0.0.1:{port}",
+                f"--setenv=HOMEMONITOR_CONTROL_SOCKET={control_socket}",
+                "--property=Type=simple", f"--property=User={poller_user.pw_name}",
+                f"--property=Group={poller_group}", "--property=Restart=no", "--property=TimeoutStopSec=15s",
+                f"--property=StateDirectory={state_name}", "--property=StateDirectoryMode=0700",
+                f"--property=RuntimeDirectory={runtime_name}", "--property=RuntimeDirectoryMode=0750",
+                f"--property=ReadWritePaths={data_dir}", "--property=MemoryMax=256M", "--property=CPUQuota=50%",
+                *hardening, str(binary),
+            ]
+
+            def requests_snapshot():
+                with state_lock:
+                    return list(state["attempts"]), list(state["successes"])
+
+            def wait_for(predicate, message, timeout=20):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    attempts, successes = requests_snapshot()
+                    if predicate(attempts, successes):
+                        return attempts, successes
+                    if self.show(unit, "ActiveState") in ("failed", "inactive"):
+                        self.fail(f"queue replay poller stopped before {message}")
+                    time.sleep(0.1)
+                self.fail(f"timed out waiting for {message}")
+
+            try:
+                self.run_system(*command)
+                attempts, _ = wait_for(
+                    lambda failed, _successes: any(b"synthetic_queue_replay_value" in body for body in failed),
+                    "a synthetic metric batch while VictoriaMetrics is unavailable",
+                )
+                original_batch = next(body for body in attempts if b"synthetic_queue_replay_value" in body)
+                queue_dir = data_dir / "metric-queue"
+                persisted_batches = list(queue_dir.glob("*.batch"))
+                self.assertTrue(persisted_batches, "failed delivery was not persisted to the queue")
+                synthetic_batch_file = None
+                for batch_file in persisted_batches:
+                    record = json.loads(batch_file.read_text(encoding="utf-8"))
+                    if any(sample.get("metric") == "synthetic_queue_replay_value" for sample in record.get("samples", [])):
+                        synthetic_batch_file = batch_file
+                        break
+                self.assertIsNotNone(synthetic_batch_file, "synthetic metric was missing from persisted queue records")
+                self.run_system("systemctl", "stop", unit)
+                self.assertTrue(list(queue_dir.glob("*.batch")), "poller restart discarded the queued batch")
+
+                with state_lock:
+                    state["accept"] = True
+                self.run_system("systemctl", "start", unit)
+                _, successes = wait_for(
+                    lambda _attempts, delivered: original_batch in delivered and not synthetic_batch_file.exists(),
+                    "the original timestamped batch to be replayed after restart",
+                )
+                self.assertEqual(successes.count(original_batch), 1, "original metric batch was delivered more than once")
+            finally:
+                self.run_system("systemctl", "stop", unit, check=False, capture_output=True, timeout=20)
+                if self.show(unit, "ActiveState") not in ("", "inactive", "failed"):
+                    self.fail("queue replay poller remained active; preserving its StateDirectory")
+                self.run_system("systemctl", "reset-failed", unit, check=False, capture_output=True)
+                if data_dir.exists():
+                    shutil.rmtree(data_dir)
+                self.assertFalse(data_dir.exists(), "temporary queue replay StateDirectory was not cleaned")
+                self.assertFalse(runtime_dir.exists(), "temporary queue replay RuntimeDirectory was not cleaned")
 
     def test_homemonitor_restarts_and_stops_under_transient_systemd_unit(self):
         with tempfile.TemporaryDirectory(prefix="homemonitor-systemd-runtime-", dir="/run") as temp:
