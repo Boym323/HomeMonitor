@@ -106,6 +106,58 @@ func TestReadRecentReadsOnlyRequestedTail(t *testing.T) {
 	}
 }
 
+func TestJournalRecoversIncompleteTrailingEvent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "incidents.jsonl")
+	journal, err := NewFileJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := Event{At: time.Now().UTC(), Action: "opened", Incident: Incident{ID: "synthetic-first", State: "open"}}
+	if err := journal.Append(first); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Write([]byte(`{"action":"opened","at":"interrupted`)); err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	events, err := journal.Read()
+	if err != nil {
+		t.Fatalf("journal replay rejected an incomplete trailing event: %v", err)
+	}
+	if len(events) != 1 || events[0].Incident.ID != first.Incident.ID {
+		t.Fatalf("recovery changed completed incident events: %+v", events)
+	}
+	second := Event{At: time.Now().UTC(), Action: "opened", Incident: Incident{ID: "synthetic-second", State: "open"}}
+	if err := journal.Append(second); err != nil {
+		t.Fatalf("append after tail recovery failed: %v", err)
+	}
+	events, err = journal.Read()
+	if err != nil || len(events) != 2 || events[0].Incident.ID != first.Incident.ID || events[1].Incident.ID != second.Incident.ID {
+		t.Fatalf("journal did not remain readable after tail recovery and append: events=%+v err=%v", events, err)
+	}
+}
+
+func TestJournalDoesNotRecoverCorruptCompletedEvent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "incidents.jsonl")
+	if err := os.WriteFile(path, []byte(`{"action":"opened","at":"broken"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := NewFileJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := journal.Read(); err == nil {
+		t.Fatal("recovered a corrupt event that had a complete newline terminator")
+	}
+}
+
 func TestOpenJournalFileDoesNotFollowSymlinks(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target.jsonl")

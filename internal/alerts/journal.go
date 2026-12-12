@@ -77,6 +77,10 @@ func (j *FileJournal) ReadRecent(limit int) ([]Event, error) {
 
 func (j *FileJournal) readRecent(limit int) ([]Event, error) {
 	j.mu.Lock()
+	if err := j.recoverTailLocked(); err != nil {
+		j.mu.Unlock()
+		return nil, err
+	}
 	openRead := j.openRead
 	if openRead == nil {
 		openRead = func(path string) (journalReadFile, error) { return openJournalFile(path, syscall.O_RDONLY, 0) }
@@ -144,6 +148,57 @@ func (j *FileJournal) readRecent(limit int) ([]Event, error) {
 	return out, nil
 }
 
+// recoverTailLocked truncates only an unterminated final record. An append
+// interrupted before its newline is not a committed journal event; completed
+// lines remain intact and are still validated by the normal replay path.
+func (j *FileJournal) recoverTailLocked() error {
+	f, err := openJournalFile(j.path, syscall.O_RDWR, 0)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > j.maxBytes {
+		return errors.New("invalid or oversized incident journal")
+	}
+	if info.Size() == 0 {
+		return nil
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], info.Size()-1); err != nil {
+		return err
+	}
+	if last[0] == '\n' {
+		return nil
+	}
+	const scanBlock = 32 * 1024
+	for end := info.Size(); end > 0; {
+		start := end - scanBlock
+		if start < 0 {
+			start = 0
+		}
+		chunk := make([]byte, end-start)
+		n, readErr := f.ReadAt(chunk, start)
+		if readErr != nil && readErr != io.EOF {
+			return readErr
+		}
+		if offset := bytes.LastIndexByte(chunk[:n], '\n'); offset >= 0 {
+			if err := f.Truncate(start + int64(offset) + 1); err != nil {
+				return err
+			}
+			return f.Sync()
+		}
+		end = start
+	}
+	if err := f.Truncate(0); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
 func recentJournalStart(file io.ReaderAt, size int64, limit int) (int64, error) {
 	if size <= 0 || limit <= 0 {
 		return 0, nil
@@ -178,6 +233,9 @@ func recentJournalStart(file io.ReaderAt, size int64, limit int) (int64, error) 
 func (j *FileJournal) Append(e Event) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if err := j.recoverTailLocked(); err != nil {
+		return err
+	}
 	data, err := json.Marshal(e)
 	if err != nil {
 		return err
