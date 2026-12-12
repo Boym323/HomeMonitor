@@ -105,7 +105,7 @@ func Open(dir string, maxBytes int64, downstream Writer) (*Queue, error) {
 	} else if err != nil && !os.IsNotExist(err) {
 		return nil, errors.New("metric queue lock unavailable")
 	}
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	lockFile, err := openQueueLockFile(lockPath)
 	if err != nil {
 		return nil, errors.New("metric queue lock unavailable")
 	}
@@ -119,6 +119,14 @@ func Open(dir string, maxBytes int64, downstream Writer) (*Queue, error) {
 		return nil, err
 	}
 	return q, nil
+}
+
+func openQueueLockFile(path string) (*os.File, error) {
+	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), path), nil
 }
 
 func ensureQueueDirectory(dir string, syncDir func(string) error) error {

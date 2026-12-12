@@ -76,6 +76,23 @@ func TestEncodeRecordStopsAtPersistentBatchLimit(t *testing.T) {
 	}
 }
 
+func TestOpenQueueLockDoesNotFollowSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, ".lock")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	file, err := openQueueLockFile(link)
+	if err == nil {
+		_ = file.Close()
+		t.Fatal("queue lock open followed a symlink")
+	}
+}
+
 func TestEncodeRecordPreservesJSONRecordFormat(t *testing.T) {
 	batch := record{EnqueuedAt: time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC), Samples: fixtureBatch()}
 	want, err := json.Marshal(batch)
