@@ -946,6 +946,11 @@ class UpdateReleaseTest(unittest.TestCase):
         self.candidate_check.assert_not_called()
         self.runner.assert_not_called()
 
+    def test_private_data_directory_rejects_symlinked_ancestor(self):
+        alias = Path(self.temp.name) / "linked-data-root"
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.assertFalse(deploy_update._private_data_directory(alias / "data"))
+
     def test_incompatible_persistent_schema_is_rejected_before_restart(self):
         compatibility = self.candidate / "COMPATIBILITY.json"
         data = json.loads(compatibility.read_text())

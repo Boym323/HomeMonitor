@@ -467,12 +467,16 @@ def _preflight(binary, config_path, data_dir):
 def _private_data_directory(path):
     if not path:
         return False
-    directory = Path(path)
+    directory = Path(path).absolute()
     try:
+        for component in (directory, *directory.parents):
+            component_info = component.lstat()
+            if stat.S_ISLNK(component_info.st_mode):
+                return False
         info = directory.lstat()
     except OSError:
         return False
-    return stat.S_ISDIR(info.st_mode) and not directory.is_symlink() and info.st_mode & 0o077 == 0
+    return stat.S_ISDIR(info.st_mode) and info.st_mode & 0o077 == 0
 
 
 def _systemctl_value(runner, service, prop):
