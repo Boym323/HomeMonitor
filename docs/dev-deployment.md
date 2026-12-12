@@ -200,10 +200,12 @@ statistics, counter resets, and raw-input retention:
 
 ```sh
 python3 scripts/test-vm-stream-aggregation.py \
-  --url http://127.0.0.1:8428 --interval 5m --wait-seconds 600
+  --url http://127.0.0.1:18428 --confirm-disposable-vm --interval 5m --wait-seconds 600
 ```
 
-Run this only against an isolated test instance; it writes synthetic series.
+Run this only against an isolated test instance on a dedicated port; it writes
+synthetic series. The URL is required explicitly (there is no live-service
+default), and the confirmation flag is required before any HTTP request.
 The interval argument must match the instance's loaded aggregation config.
 The duplicate-replay case also requires the 1 ms deduplication flags from
 `deploy/victoriametrics.service.example`; it expects repeated raw timestamp

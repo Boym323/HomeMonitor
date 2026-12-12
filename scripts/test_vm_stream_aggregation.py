@@ -2,7 +2,9 @@
 
 import importlib.util
 from pathlib import Path
+import sys
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("test-vm-stream-aggregation.py")
@@ -14,6 +16,18 @@ SPEC.loader.exec_module(ACCEPTANCE)
 
 
 class ExportedPointsTest(unittest.TestCase):
+    def test_main_requires_explicit_disposable_url_and_confirmation_before_http(self):
+        cases = (
+            ["--confirm-disposable-vm"],
+            ["--url", "http://127.0.0.1:8428"],
+        )
+        for arguments in cases:
+            with self.subTest(arguments=arguments):
+                with patch.object(sys, "argv", [str(SCRIPT), *arguments]):
+                    with patch.object(ACCEPTANCE, "request", side_effect=AssertionError("HTTP write attempted")):
+                        with self.assertRaises(SystemExit):
+                            ACCEPTANCE.main()
+
     def test_parser_preserves_duplicate_original_timestamps(self):
         response = (
             b'{"metric":{"device":"synthetic"},"values":[10,10],"timestamps":[1234,1234]}\n'

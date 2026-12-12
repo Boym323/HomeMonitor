@@ -134,7 +134,11 @@ def close(actual: float, expected: float) -> bool:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default=os.environ.get("HOMEMONITOR_VICTORIA_URL", "http://127.0.0.1:8428"))
+    parser.add_argument("--url", required=True, help="explicit loopback origin of a disposable VictoriaMetrics instance")
+    parser.add_argument(
+        "--confirm-disposable-vm", action="store_true",
+        help="confirm that --url points to an isolated instance safe for synthetic writes",
+    )
     parser.add_argument("--api-url", help="loopback HomeMonitor API origin for optional raw-fallback verification")
     parser.add_argument("--interval", default="5m", help="interval used by the loaded stream aggregation config")
     parser.add_argument("--wait-seconds", type=int, default=600)
@@ -147,6 +151,8 @@ def main() -> None:
         help="verify the HomeMonitor API returns a retained late raw sample omitted from its rollup",
     )
     args = parser.parse_args()
+    if not args.confirm_disposable_vm:
+        parser.error("--confirm-disposable-vm is required because this check writes synthetic samples")
     try:
         interval_ms = interval_milliseconds(args.interval)
     except ValueError:
