@@ -307,7 +307,8 @@ class SystemdRuntimeTest(unittest.TestCase):
                 f"--setenv=HOMEMONITOR_VICTORIA_URL=http://127.0.0.1:{port}",
                 f"--setenv=HOMEMONITOR_CONTROL_SOCKET={control_socket}",
                 "--property=Type=simple", f"--property=User={poller_user.pw_name}",
-                f"--property=Group={poller_group}", "--property=Restart=no", "--property=TimeoutStopSec=15s",
+                f"--property=Group={poller_group}", "--property=Restart=no", "--property=TimeoutStartSec=30s",
+                "--property=TimeoutStopSec=15s",
                 f"--property=StateDirectory={state_name}", "--property=StateDirectoryMode=0700",
                 f"--property=RuntimeDirectory={runtime_name}", "--property=RuntimeDirectoryMode=0750",
                 f"--property=ReadWritePaths={data_dir}", "--property=MemoryMax=256M", "--property=CPUQuota=50%",
@@ -330,7 +331,7 @@ class SystemdRuntimeTest(unittest.TestCase):
                 self.fail(f"timed out waiting for {message}")
 
             try:
-                self.run_system(*command)
+                self.run_system(*command, timeout=35)
                 attempts, _ = wait_for(
                     lambda failed, _successes: any(b"synthetic_queue_replay_value" in body for body in failed),
                     "a synthetic metric batch while VictoriaMetrics is unavailable",
@@ -346,17 +347,22 @@ class SystemdRuntimeTest(unittest.TestCase):
                         synthetic_batch_file = batch_file
                         break
                 self.assertIsNotNone(synthetic_batch_file, "synthetic metric was missing from persisted queue records")
-                self.run_system("systemctl", "stop", unit)
+                self.run_system("systemctl", "stop", unit, timeout=20)
                 self.assertTrue(list(queue_dir.glob("*.batch")), "poller restart discarded the queued batch")
 
                 with state_lock:
                     state["accept"] = True
-                self.run_system("systemctl", "start", unit)
+                self.run_system("systemctl", "start", unit, timeout=35)
                 _, successes = wait_for(
                     lambda _attempts, delivered: original_batch in delivered and not synthetic_batch_file.exists(),
                     "the original timestamped batch to be replayed after restart",
                 )
                 self.assertEqual(successes.count(original_batch), 1, "original metric batch was delivered more than once")
+                self.run_system("systemctl", "stop", unit, timeout=20)
+                checkpoint = json.loads((data_dir / "scheduler-state.json").read_text(encoding="utf-8"))
+                synthetic_status = next(task["status"] for task in checkpoint["tasks"] if task["id"] == "synthetic-http")
+                self.assertGreaterEqual(synthetic_status["sample_count"], 1, "synthetic collector produced no accepted sample")
+                self.assertEqual(synthetic_status["missed_runs"], 0, "poller restart skipped a scheduled synthetic interval")
             finally:
                 self.run_system("systemctl", "stop", unit, check=False, capture_output=True, timeout=20)
                 if self.show(unit, "ActiveState") not in ("", "inactive", "failed"):
