@@ -201,25 +201,65 @@ def _valid_metric_queue_status(status):
     return True
 
 
-def _runtime_status(url, collection_not_before=None, scheduler_checkpoint=None):
+def _read_runtime_status(url):
     try:
         with _loopback_urlopen(url, timeout=1) as response:
             if response.status != 200:
-                return False
+                return None
             data = response.read((1 << 20) + 1)
         if len(data) > 1 << 20:
-            return False
+            return None
         status = json.loads(data)
-        ready = (
-            isinstance(status, dict)
-            and isinstance(status.get("collectors"), dict)
-            and bool(status["collectors"])
-            and all(_valid_collector_status(collector) for collector in status["collectors"].values())
-            and status.get("incident_journal_error") is False
-            and _valid_metric_queue_status(status.get("metric_queue"))
-            and status["metric_queue"].get("uncertain") is False
-        )
-        if not ready:
+        return status if isinstance(status, dict) else None
+    except Exception:
+        return None
+
+
+def _valid_runtime_status(status):
+    return (
+        isinstance(status, dict)
+        and isinstance(status.get("collectors"), dict)
+        and bool(status["collectors"])
+        and all(_valid_collector_status(collector) for collector in status["collectors"].values())
+        and status.get("incident_journal_error") is False
+        and _valid_metric_queue_status(status.get("metric_queue"))
+        and status["metric_queue"].get("uncertain") is False
+    )
+
+
+def _checkpoint_matches_runtime_baseline(checkpoint, baseline):
+    if (
+        not isinstance(checkpoint, dict)
+        or not isinstance(checkpoint.get("tasks"), list)
+        or not _valid_runtime_status(baseline)
+    ):
+        return False
+    tasks = {}
+    for task in checkpoint["tasks"]:
+        if not isinstance(task, dict) or not isinstance(task.get("id"), str) or not isinstance(task.get("status"), dict):
+            return False
+        if task["id"] in tasks:
+            return False
+        tasks[task["id"]] = task["status"]
+    if set(tasks) != set(baseline["collectors"]):
+        return False
+    for task_id, current in tasks.items():
+        previous = baseline["collectors"][task_id]
+        if any(current.get(field, 0) > previous[field] for field in (
+            "failures", "missed_runs", "queue_saturated",
+        )):
+            return False
+        if any(current.get(field, False) and not previous[field] for field in (
+            "collector_error", "storage_error",
+        )):
+            return False
+    return True
+
+
+def _runtime_status(url, collection_not_before=None, scheduler_checkpoint=None, dropped_baseline=None):
+    try:
+        status = _read_runtime_status(url)
+        if not _valid_runtime_status(status):
             return False
         if collection_not_before is None:
             return True
@@ -250,7 +290,8 @@ def _runtime_status(url, collection_not_before=None, scheduler_checkpoint=None):
         queue = status["metric_queue"]
         if (
             queue["pending_batches"] != 0 or queue["pending_bytes"] != 0
-            or queue["dropped_batches"] != 0 or queue["last_delivery_error"]
+            or queue["dropped_batches"] > (0 if dropped_baseline is None else dropped_baseline)
+            or queue["last_delivery_error"]
         ):
             return False
         queue_last_success = queue.get("last_success")
@@ -477,7 +518,7 @@ def _open_update_lock(path):
 def update_release(
     root, candidate, service, health_url, status_url, timeout=120, *, config_path="", data_dir="",
     minimum_free_bytes=2 << 30, runner=None, health_check=None, status_check=None,
-    candidate_check=None, checkpoint_check=None, collection_check=None,
+    candidate_check=None, checkpoint_check=None, collection_check=None, runtime_status_reader=None,
 ):
     """Activate candidate, then restore and restart the previous release on failure."""
     if not SERVICE_NAME.fullmatch(service) or service not in HOME_MONITOR_SERVICES:
@@ -496,6 +537,7 @@ def update_release(
     runner = runner or subprocess.run
     health_check = health_check or _health
     status_check = status_check or _runtime_status
+    runtime_status_reader = runtime_status_reader or _read_runtime_status
     candidate_check = candidate_check or _preflight
     if checkpoint_check is None:
         checkpoint_check = lambda path, not_before: _fresh_scheduler_checkpoint(path, not_before, include_data=True)
@@ -520,6 +562,11 @@ def update_release(
             raise RuntimeError("candidate binary, collector configuration, or data-directory preflight failed")
         if shutil.disk_usage(root).free < minimum_free_bytes:
             raise RuntimeError("filesystem free space is below the configured reserve")
+        handoff_baseline = None
+        if handoff_required:
+            handoff_baseline = runtime_status_reader(status_url)
+            if not _valid_runtime_status(handoff_baseline):
+                raise RuntimeError("current poller status is unavailable for update baseline")
         handoff_started_at = datetime.now(timezone.utc)
 
         def readiness_check(not_before):
@@ -528,10 +575,17 @@ def update_release(
             checkpoint = checkpoint_check(data_dir, not_before)
             if not checkpoint:
                 return False
+            if isinstance(checkpoint, dict) and not _checkpoint_matches_runtime_baseline(checkpoint, handoff_baseline):
+                return False
+            if collection_check is None and not isinstance(checkpoint, dict):
+                return False
             if collection_check is not None:
                 return collection_check(status_url, not_before)
             baseline = checkpoint if isinstance(checkpoint, dict) else None
-            return _runtime_status(status_url, not_before, baseline)
+            return _runtime_status(
+                status_url, not_before, baseline,
+                dropped_baseline=handoff_baseline["metric_queue"]["dropped_batches"],
+            )
 
         try:
             _switch(current, candidate)

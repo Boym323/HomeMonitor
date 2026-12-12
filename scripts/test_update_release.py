@@ -50,6 +50,15 @@ class UpdateReleaseTest(unittest.TestCase):
         self.candidate_check = Mock(return_value=True)
         self.checkpoint_check = Mock(return_value=True)
         self.collection_check = Mock(return_value=True)
+        self.runtime_status_reader = Mock(return_value={
+            "collectors": {"synthetic": {
+                "queue_lag_ms": 0, "failures": 0, "running": False,
+                "collector_error": False, "storage_error": False,
+                "sample_count": 0, "missed_runs": 0, "queue_saturated": 0,
+            }},
+            "metric_queue": queue_status(),
+            "incident_journal_error": False,
+        })
 
     def make_release(self, name):
         release = self.releases / name
@@ -77,6 +86,7 @@ class UpdateReleaseTest(unittest.TestCase):
             config_path="synthetic-config.yaml", data_dir=str(self.data_dir), minimum_free_bytes=0,
             runner=self.runner, health_check=self.health, status_check=self.status_check, candidate_check=self.candidate_check,
             checkpoint_check=self.checkpoint_check, collection_check=self.collection_check,
+            runtime_status_reader=self.runtime_status_reader,
         )
 
     def test_success_switches_current_and_restarts_once(self):
@@ -129,6 +139,10 @@ class UpdateReleaseTest(unittest.TestCase):
                 config_path="synthetic-config.yaml", data_dir=str(self.data_dir), minimum_free_bytes=0,
                 runner=self.runner, health_check=self.health, status_check=self.status_check,
                 candidate_check=self.candidate_check, checkpoint_check=Mock(return_value=checkpoint),
+                runtime_status_reader=Mock(return_value={
+                    **self.runtime_status_reader.return_value,
+                    "collectors": {"synthetic": {**self.runtime_status_reader.return_value["collectors"]["synthetic"], "missed_runs": 2}},
+                }),
             )
         self.assertEqual(runtime_status.call_count, 1)
         self.assertEqual(runtime_status.call_args.args[2], checkpoint)
@@ -142,7 +156,7 @@ class UpdateReleaseTest(unittest.TestCase):
         self.status_check.side_effect = None
         self.status_check.return_value = True
 
-        def runtime_status(_url, _not_before, baseline):
+        def runtime_status(_url, _not_before, baseline, **_kwargs):
             self.assertEqual(baseline, checkpoint)
             return (self.root / "current").resolve() == self.previous
 
@@ -154,6 +168,10 @@ class UpdateReleaseTest(unittest.TestCase):
                     config_path="synthetic-config.yaml", data_dir=str(self.data_dir), minimum_free_bytes=0,
                     runner=self.runner, health_check=self.health, status_check=self.status_check,
                     candidate_check=self.candidate_check, checkpoint_check=Mock(return_value=checkpoint),
+                    runtime_status_reader=Mock(return_value={
+                        **self.runtime_status_reader.return_value,
+                        "collectors": {"synthetic": {**self.runtime_status_reader.return_value["collectors"]["synthetic"], "missed_runs": 2}},
+                    }),
                 )
         self.assertEqual((self.root / "current").resolve(), self.previous)
         self.assertEqual(self.runner.call_count, 2)
@@ -457,6 +475,32 @@ class UpdateReleaseTest(unittest.TestCase):
         response.read.return_value = json.dumps(status).encode()
         with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
             self.assertFalse(deploy_update._runtime_status("http://127.0.0.1/api/v1/status", started))
+
+    def test_runtime_status_compares_persisted_drops_to_pre_handoff_baseline(self):
+        started = datetime.now(timezone.utc)
+        response = MagicMock(status=200)
+        response.__enter__.return_value = response
+        status = {
+            "collectors": {"synthetic": {
+                "last_run": (started + timedelta(seconds=1)).isoformat(),
+                "last_success": (started + timedelta(seconds=1)).isoformat(),
+                "queue_lag_ms": 0, "failures": 0, "running": False,
+                "collector_error": False, "storage_error": False,
+                "sample_count": 1, "missed_runs": 0, "queue_saturated": 0,
+            }},
+            "metric_queue": queue_status(
+                (started + timedelta(seconds=2)).isoformat(), dropped_batches=5,
+            ),
+            "incident_journal_error": False,
+        }
+        response.read.return_value = json.dumps(status).encode()
+        with patch.object(deploy_update, "_loopback_urlopen", return_value=response):
+            self.assertTrue(deploy_update._runtime_status(
+                "http://127.0.0.1/api/v1/status", started, dropped_baseline=5,
+            ))
+            self.assertFalse(deploy_update._runtime_status(
+                "http://127.0.0.1/api/v1/status", started, dropped_baseline=4,
+            ))
 
             status["metric_queue"] = queue_status((started - timedelta(seconds=1)).isoformat())
             response.read.return_value = json.dumps(status).encode()

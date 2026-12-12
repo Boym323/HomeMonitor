@@ -215,6 +215,29 @@ func TestQueueRejectsBatchBeyondDiskLimitAndReportsDrop(t *testing.T) {
 	}
 }
 
+func TestQueuePersistsDroppedBatchCountAcrossRestart(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "metrics")
+	q, err := Open(dir, 1, &recordingWriter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Write(context.Background(), fixtureBatch()); !errors.Is(err, ErrFull) {
+		t.Fatalf("expected bounded queue error, got %v", err)
+	}
+	if err := q.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(dir, 1, &recordingWriter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if got := reopened.Status().DroppedBatches; got != 1 {
+		t.Fatalf("dropped batch count after restart=%d want 1", got)
+	}
+}
+
 func TestQueueRetainsBatchUntilDownstreamSucceeds(t *testing.T) {
 	writer := &recordingWriter{}
 	writer.failures.Store(1)

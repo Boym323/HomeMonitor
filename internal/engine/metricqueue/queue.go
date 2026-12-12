@@ -4,6 +4,7 @@ package metricqueue
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -157,6 +158,17 @@ func (q *Queue) load() error {
 		if name == ".lock" {
 			continue
 		}
+		if name == ".dropped" {
+			if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 || info.Size() != 8 {
+				return errors.New("metric queue drop count is invalid")
+			}
+			data, err := os.ReadFile(path)
+			if err != nil || len(data) != 8 {
+				return errors.New("metric queue drop count cannot be read")
+			}
+			q.dropped = binary.BigEndian.Uint64(data)
+			continue
+		}
 		seq, parseErr := strconv.ParseUint(strings.TrimSuffix(name, ".batch"), 10, 64)
 		if !strings.HasSuffix(name, ".batch") || parseErr != nil || fmt.Sprintf("%020d.batch", seq) != name || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
 			return errors.New("unexpected metric queue entry")
@@ -278,7 +290,18 @@ func (q *Queue) Write(ctx context.Context, samples []series.Sample) error {
 		return ErrUncertain
 	}
 	if q.pendingBytes+int64(len(data)) > q.capacity || len(q.entries) >= maxBatches {
-		q.dropped++
+		if q.dropped < ^uint64(0) {
+			q.dropped++
+		}
+		if err := q.persistDroppedLocked(); err != nil {
+			q.uncertain = true
+			q.lastError = true
+			select {
+			case q.notify <- struct{}{}:
+			default:
+			}
+			return ErrUncertain
+		}
 		return ErrFull
 	}
 	if q.nextSequence == 0 {
@@ -328,6 +351,41 @@ func (q *Queue) Write(ctx context.Context, samples []series.Sample) error {
 	default:
 	}
 	return nil
+}
+
+func (q *Queue) persistDroppedLocked() error {
+	var data [8]byte
+	binary.BigEndian.PutUint64(data[:], q.dropped)
+	tmp, err := os.CreateTemp(q.dir, ".tmp-")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = tmp.Close(); _ = os.Remove(tmpName) }
+	if err := tmp.Chmod(0600); err != nil {
+		cleanup()
+		return err
+	}
+	if n, err := tmp.Write(data[:]); err != nil || n != len(data) {
+		cleanup()
+		if err != nil {
+			return err
+		}
+		return io.ErrShortWrite
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, filepath.Join(q.dir, ".dropped")); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return q.syncDir(q.dir)
 }
 
 func (q *Queue) Run(ctx context.Context) error {
