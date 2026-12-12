@@ -200,12 +200,18 @@ class SystemdRuntimeTest(unittest.TestCase):
                 self.assertEqual((root / "current").resolve(), previous)
                 self.assertTrue(healthy(health_url), "previous synthetic release did not recover after rollback")
             finally:
-                self.run_system("systemctl", "stop", unit, check=False, capture_output=True, timeout=15)
-                state = self.show(unit, "ActiveState")
+                try:
+                    self.run_system("systemctl", "stop", unit, check=False, capture_output=True, timeout=15)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                try:
+                    state = self.show(unit, "ActiveState")
+                except (OSError, subprocess.CalledProcessError):
+                    state = "unknown"
                 if state not in ("", "inactive", "failed"):
                     preserved = root.with_name(root.name + "-preserved")
                     root.rename(preserved)
-                    self.fail("synthetic update unit remained active; preserved its install directory")
+                    self.fail(f"synthetic update unit state={state}; preserved its install directory")
                 self.run_system("systemctl", "reset-failed", unit, check=False, capture_output=True)
 
     def test_api_and_poller_restart_independently(self):
