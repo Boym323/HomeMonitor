@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -62,7 +63,15 @@ func NewFileStateStore(path string) (*FileStateStore, error) {
 }
 
 func (f *FileStateStore) Load() (Checkpoint, error) {
-	return f.load(os.Open)
+	return f.load(openCheckpointFile)
+}
+
+func openCheckpointFile(path string) (*os.File, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), path), nil
 }
 
 func (f *FileStateStore) load(openFile func(string) (*os.File, error)) (Checkpoint, error) {

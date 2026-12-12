@@ -113,3 +113,20 @@ func TestFileStateStoreRejectsPathReplacementBeforeOpen(t *testing.T) {
 		t.Fatal("accepted checkpoint path replaced with a symlink between inspection and open")
 	}
 }
+
+func TestOpenCheckpointFileDoesNotFollowSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "external.json")
+	if err := os.WriteFile(target, []byte(`{"synthetic":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "checkpoint.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	file, err := openCheckpointFile(link)
+	if err == nil {
+		_ = file.Close()
+		t.Fatal("checkpoint open followed a symlink")
+	}
+}
