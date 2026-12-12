@@ -63,6 +63,10 @@ Create the two service identities and control group during a separately
 reviewed DEV setup; these templates do not create system users.
 The existing `homemonitor.service` continues to use the combined process mode
 by default for compatibility.
+When the separate poller is unavailable, the API process still serves
+`/healthz`; status and incident routes return `503 Service Unavailable` until
+the poller control socket is available. The process-level behavior is covered
+by a loopback subprocess test; it does not establish restart continuity.
 
 The poller-to-API Unix socket uses the `/v1` JSON contract. New pollers may add
 fields that older API clients ignore; existing field names and meanings must
