@@ -522,6 +522,15 @@ class UpdateReleaseTest(unittest.TestCase):
         self.assertEqual((self.root / "current").resolve(), self.previous)
         self.assertEqual(self.runner.call_count, 2)
 
+    def test_nonzero_restart_status_restores_previous_release(self):
+        self.runner.side_effect = [SimpleNamespace(returncode=1), SimpleNamespace(returncode=0)]
+        self.health.side_effect = lambda _url: (self.root / "current").resolve() == self.previous
+        self.status_check.side_effect = lambda _url: (self.root / "current").resolve() == self.previous
+        with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
+            self.update()
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.assertEqual(self.runner.call_count, 2)
+
     def test_failed_rollback_restart_reports_required_operator_attention(self):
         self.runner.side_effect = [SimpleNamespace(returncode=0), SimpleNamespace(returncode=1)]
         self.health.side_effect = lambda _url: False
