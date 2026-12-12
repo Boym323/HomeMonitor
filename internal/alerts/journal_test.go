@@ -106,6 +106,23 @@ func TestReadRecentReadsOnlyRequestedTail(t *testing.T) {
 	}
 }
 
+func TestOpenJournalFileDoesNotFollowSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.jsonl")
+	if err := os.WriteFile(target, []byte("synthetic\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "journal.jsonl")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	file, err := openJournalFile(link, os.O_RDONLY, 0)
+	if err == nil {
+		_ = file.Close()
+		t.Fatal("journal open followed a symlink")
+	}
+}
+
 func TestReadRecentDoesNotHoldJournalLockWhileScanning(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "incidents.jsonl")
 	journal, err := NewFileJournal(path)

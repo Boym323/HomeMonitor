@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 const maxJournalBytes = 16 << 20
@@ -48,8 +49,19 @@ func NewFileJournal(path string) (*FileJournal, error) {
 		return nil, err
 	}
 	return &FileJournal{path: path, maxBytes: maxJournalBytes, openRead: func(path string) (journalReadFile, error) {
-		return os.Open(path)
+		return openJournalFile(path, syscall.O_RDONLY, 0)
 	}}, nil
+}
+
+// openJournalFile pins the path to a regular file without following a symlink.
+// The Lstat checks at call sites provide clearer errors; O_NOFOLLOW closes the
+// race between those checks and opening the path.
+func openJournalFile(path string, flags int, perm uint32) (*os.File, error) {
+	fd, err := syscall.Open(path, flags|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, perm)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), path), nil
 }
 
 func (j *FileJournal) Read() ([]Event, error) {
@@ -67,7 +79,7 @@ func (j *FileJournal) readRecent(limit int) ([]Event, error) {
 	j.mu.Lock()
 	openRead := j.openRead
 	if openRead == nil {
-		openRead = func(path string) (journalReadFile, error) { return os.Open(path) }
+		openRead = func(path string) (journalReadFile, error) { return openJournalFile(path, syscall.O_RDONLY, 0) }
 	}
 	f, err := openRead(j.path)
 	if os.IsNotExist(err) {
@@ -174,7 +186,7 @@ func (j *FileJournal) Append(e Event) error {
 	if len(data) > 1<<20 {
 		return errors.New("incident event too large")
 	}
-	flags := os.O_WRONLY | os.O_APPEND | os.O_CREATE
+	flags := syscall.O_WRONLY | syscall.O_APPEND | syscall.O_CREAT
 	info, statErr := os.Lstat(j.path)
 	if statErr == nil {
 		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
@@ -189,7 +201,7 @@ func (j *FileJournal) Append(e Event) error {
 		}
 		return nil
 	}
-	f, err := os.OpenFile(j.path, flags, 0600)
+	f, err := openJournalFile(j.path, flags, 0600)
 	if err != nil {
 		return err
 	}
@@ -211,7 +223,7 @@ func (j *FileJournal) Append(e Event) error {
 // currently active incident, then appends the requested transition.
 func (j *FileJournal) compactAndAppend(next []byte) error {
 	var events []Event
-	f, err := os.Open(j.path)
+	f, err := openJournalFile(j.path, syscall.O_RDONLY, 0)
 	if err == nil {
 		scan := bufio.NewScanner(io.LimitReader(f, j.maxBytes+1))
 		scan.Buffer(make([]byte, 4096), 1<<20)
