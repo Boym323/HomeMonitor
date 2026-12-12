@@ -360,9 +360,15 @@ class SystemdRuntimeTest(unittest.TestCase):
                     if self.show(unit, "ActiveState") != "active":
                         self.fail("poller stopped during the synthetic VictoriaMetrics outage")
                     time.sleep(min(5, outage_deadline - time.monotonic()))
-                pre_restart_attempts, _ = requests_snapshot()
+                queued_while_active = {batch.name for batch in queue_dir.glob("*.batch")}
+                self.assertTrue(queued_while_active, "synthetic outage produced no persisted queue backlog")
+                self.run_system("systemctl", "stop", unit, timeout=20)
                 queued_before_restart = list(queue_dir.glob("*.batch"))
                 self.assertTrue(queued_before_restart, "synthetic outage produced no persisted queue backlog")
+                self.assertTrue(
+                    queued_while_active.issubset({batch.name for batch in queued_before_restart}),
+                    "poller stop discarded a queue batch that existed before shutdown",
+                )
                 self.assertFalse(
                     (queue_dir / ".dropped").exists(), "queue dropped synthetic batches during the outage",
                 )
@@ -383,8 +389,7 @@ class SystemdRuntimeTest(unittest.TestCase):
                             delta.days * 86_400_000 + delta.seconds * 1000 + delta.microseconds // 1000,
                         )
                 self.assertTrue(expected_timestamps, "queue backlog contained no synthetic metric timestamps")
-                self.run_system("systemctl", "stop", unit, timeout=20)
-                self.assertTrue(list(queue_dir.glob("*.batch")), "poller restart discarded the queued batch")
+                pre_restart_attempts, _ = requests_snapshot()
 
                 self.run_system("systemctl", "start", unit, timeout=35)
                 replay_start = len(pre_restart_attempts)
