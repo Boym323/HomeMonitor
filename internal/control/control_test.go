@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,6 +78,32 @@ func TestUnixControlRoundTripAndSocketPermissions(t *testing.T) {
 }
 
 func TestClientAcceptsAdditiveFieldsFromNewerPoller(t *testing.T) {
+	body := `{"collectors":{"synthetic":{"running":false,"future_field":"accepted"}},"devices":{},"incidents":[],"metric_queue":{"pending_batches":0},"incident_journal_error":false,"future_status_field":{"schema":2}}`
+	status, err := testControlClient(t, body).RuntimeStatus(context.Background())
+	if err != nil {
+		t.Fatalf("older API client rejected additive fields: %v", err)
+	}
+	if status.Collectors == nil || status.Devices == nil || status.Incidents == nil || status.MetricQueue == nil || status.IncidentJournalError {
+		t.Fatalf("existing v1 fields were not preserved: %+v", status)
+	}
+}
+
+func TestClientRejectsTrailingControlJSON(t *testing.T) {
+	body := `{"collectors":{},"devices":{},"incidents":[],"incident_journal_error":false}{}`
+	if _, err := testControlClient(t, body).RuntimeStatus(context.Background()); err == nil {
+		t.Fatal("accepted a second JSON value after the control status")
+	}
+}
+
+func TestClientRejectsOversizedControlResponse(t *testing.T) {
+	body := `{"collectors":{},"devices":{},"incidents":[],"incident_journal_error":false}` + strings.Repeat(" ", maxResponseBytes+1)
+	if _, err := testControlClient(t, body).RuntimeStatus(context.Background()); err == nil {
+		t.Fatal("accepted a response larger than the control protocol limit")
+	}
+}
+
+func testControlClient(t *testing.T, body string) Client {
+	t.Helper()
 	dir := t.TempDir()
 	socket := filepath.Join(dir, "control.sock")
 	listener, err := net.Listen("unix", socket)
@@ -85,7 +112,7 @@ func TestClientAcceptsAdditiveFieldsFromNewerPoller(t *testing.T) {
 	}
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"collectors":{"synthetic":{"running":false,"future_field":"accepted"}},"devices":{},"incidents":[],"metric_queue":{"pending_batches":0},"incident_journal_error":false,"future_status_field":{"schema":2}}`)
+		_, _ = io.WriteString(w, body)
 	})}
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- server.Serve(listener) }()
@@ -98,13 +125,7 @@ func TestClientAcceptsAdditiveFieldsFromNewerPoller(t *testing.T) {
 		}
 	})
 
-	status, err := (Client{SocketPath: socket}).RuntimeStatus(context.Background())
-	if err != nil {
-		t.Fatalf("older API client rejected additive fields: %v", err)
-	}
-	if status.Collectors == nil || status.Devices == nil || status.Incidents == nil || status.MetricQueue == nil || status.IncidentJournalError {
-		t.Fatalf("existing v1 fields were not preserved: %+v", status)
-	}
+	return Client{SocketPath: socket}
 }
 
 func TestNewServerDoesNotReplaceExistingPath(t *testing.T) {

@@ -3,6 +3,7 @@
 package control
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -188,9 +189,17 @@ func (c Client) get(ctx context.Context, path string, out any) error {
 		}
 		return nil
 	}
-	decoder := json.NewDecoder(io.LimitReader(response.Body, maxResponseBytes+1))
+	data, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
+	if err != nil || len(data) > maxResponseBytes {
+		return errors.New("poller control response exceeds size limit or cannot be read")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	if err := decoder.Decode(out); err != nil {
 		return errors.New("poller control response is invalid")
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return errors.New("poller control response has trailing data")
 	}
 	return nil
 }
