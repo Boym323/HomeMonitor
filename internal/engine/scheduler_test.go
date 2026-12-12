@@ -901,6 +901,13 @@ func TestSchedulerQuiesceWaitsForCollectorsAndWritesCheckpoint(t *testing.T) {
 	if err != nil || len(checkpoint.Tasks) != 1 || checkpoint.Tasks[0].ID != "handoff" || checkpoint.Tasks[0].Status.Running {
 		t.Fatalf("invalid handoff checkpoint: %+v %v", checkpoint, err)
 	}
+	state := checkpoint.Tasks[0].Status
+	if !state.LastRun.Equal(clock.Now()) || !state.LastSuccess.Equal(clock.Now()) || state.SampleCount != 1 || state.CollectorError || state.StorageError {
+		t.Fatalf("checkpoint omitted the final in-flight result: %+v", state)
+	}
+	if !checkpoint.Tasks[0].NextRun.After(clock.Now()) || checkpoint.Tasks[0].Backoff != task.Interval {
+		t.Fatalf("checkpoint did not preserve the next schedule after the final result: %+v", checkpoint.Tasks[0])
+	}
 	clock.Advance(5 * time.Second)
 	time.Sleep(20 * time.Millisecond)
 	if got := collector.calls.Load(); got != 1 {
