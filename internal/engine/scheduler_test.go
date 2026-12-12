@@ -845,9 +845,17 @@ func TestSchedulerReloadWaitsForChangedCollectorBeforeStartingReplacement(t *tes
 
 func TestSchedulerReloadResetsStatusForChangedCollectorConfiguration(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewFileStateStore(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	oldTask := Task{ID: "reloadable", Target: "old_target", Interval: time.Second, Timeout: time.Second, Collector: &testCollector{}, ConfigFingerprint: "v1"}
 	stableTask := Task{ID: "stable", Target: "stable_target", Interval: time.Second, Timeout: time.Second, Collector: &testCollector{}, ConfigFingerprint: "stable-v1"}
-	s := &Scheduler{Tasks: []Task{oldTask, stableTask}, Sink: &testSink{}, Workers: 2, Clock: clock}
+	s := &Scheduler{Tasks: []Task{oldTask, stableTask}, Sink: &testSink{}, Workers: 2, Clock: clock, StateStore: store}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.Run(ctx) }()
@@ -879,6 +887,23 @@ func TestSchedulerReloadResetsStatusForChangedCollectorConfiguration(t *testing.
 	}
 	if status := s.Status()[stableTask.ID]; status != stableStatus {
 		t.Fatalf("unchanged collector status changed during reload: before=%+v after=%+v", stableStatus, status)
+	}
+	quiesceCtx, cancelQuiesce := context.WithTimeout(ctx, time.Second)
+	defer cancelQuiesce()
+	if err := s.Quiesce(quiesceCtx); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	changedCheckpoint, ok := checkpoint.Task(newTask.ID)
+	if !ok || changedCheckpoint.ConfigFingerprint != newTask.ConfigFingerprint || changedCheckpoint.Status != (Status{}) {
+		t.Fatalf("checkpoint retained stale status after reload: %+v, found=%v", changedCheckpoint, ok)
+	}
+	stableCheckpoint, ok := checkpoint.Task(stableTask.ID)
+	if !ok || stableCheckpoint.Status != stableStatus {
+		t.Fatalf("checkpoint did not preserve unchanged collector status: %+v, found=%v", stableCheckpoint, ok)
 	}
 }
 
