@@ -24,6 +24,8 @@ import (
 const (
 	maxBatchBytes = 1 << 20
 	maxBatches    = 4096
+	maxDirEntries = maxBatches + 4
+	dirReadBatch  = 128
 	// QueueSchemaVersion identifies persisted metric-batch compatibility.
 	QueueSchemaVersion = 1
 )
@@ -135,78 +137,93 @@ func ensureQueueDirectory(dir string, syncDir func(string) error) error {
 }
 
 func (q *Queue) load() error {
-	items, err := os.ReadDir(q.dir)
+	directory, err := os.Open(q.dir)
 	if err != nil {
 		return errors.New("metric queue directory cannot be read")
 	}
-	for _, item := range items {
-		name := item.Name()
-		path := filepath.Join(q.dir, name)
-		info, err := item.Info()
-		if err != nil {
-			return errors.New("metric queue entry cannot be inspected")
+	defer directory.Close()
+	entryCount := 0
+	for {
+		items, readErr := directory.ReadDir(dirReadBatch)
+		entryCount += len(items)
+		if entryCount > maxDirEntries {
+			return errors.New("metric queue directory entry count limit exceeded")
 		}
-		if strings.HasPrefix(name, ".tmp-uncertain-") {
-			return errors.New("metric queue uncertainty marker was not committed")
-		}
-		if strings.HasPrefix(name, ".tmp-") {
-			if !info.Mode().IsRegular() {
-				return errors.New("invalid temporary metric queue entry")
+		for _, item := range items {
+			name := item.Name()
+			path := filepath.Join(q.dir, name)
+			info, err := item.Info()
+			if err != nil {
+				return errors.New("metric queue entry cannot be inspected")
 			}
-			if err := os.Remove(path); err != nil {
-				return errors.New("stale queue temporary could not be removed")
+			if strings.HasPrefix(name, ".tmp-uncertain-") {
+				return errors.New("metric queue uncertainty marker was not committed")
 			}
-			continue
-		}
-		if name == ".lock" {
-			continue
-		}
-		if name == ".dropped" {
-			if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 || info.Size() != 8 {
-				return errors.New("metric queue drop count is invalid")
+			if strings.HasPrefix(name, ".tmp-") {
+				if !info.Mode().IsRegular() {
+					return errors.New("invalid temporary metric queue entry")
+				}
+				if err := os.Remove(path); err != nil {
+					return errors.New("stale queue temporary could not be removed")
+				}
+				continue
+			}
+			if name == ".lock" {
+				continue
+			}
+			if name == ".dropped" {
+				if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 || info.Size() != 8 {
+					return errors.New("metric queue drop count is invalid")
+				}
+				data, err := os.ReadFile(path)
+				if err != nil || len(data) != 8 {
+					return errors.New("metric queue drop count cannot be read")
+				}
+				q.dropped = binary.BigEndian.Uint64(data)
+				continue
+			}
+			if name == ".uncertain" {
+				const marker = "drop counter durability is uncertain\n"
+				if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 || info.Size() != int64(len(marker)) {
+					return errors.New("metric queue uncertainty marker is invalid")
+				}
+				data, err := os.ReadFile(path)
+				if err != nil || string(data) != marker {
+					return errors.New("metric queue uncertainty marker is invalid")
+				}
+				q.uncertain = true
+				q.lastError = true
+				continue
+			}
+			seq, parseErr := strconv.ParseUint(strings.TrimSuffix(name, ".batch"), 10, 64)
+			if !strings.HasSuffix(name, ".batch") || parseErr != nil || fmt.Sprintf("%020d.batch", seq) != name || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
+				return errors.New("unexpected metric queue entry")
+			}
+			if info.Size() < 1 || info.Size() > maxBatchBytes || q.pendingBytes+info.Size() > q.capacity {
+				return errors.New("metric queue record or capacity is invalid")
 			}
 			data, err := os.ReadFile(path)
-			if err != nil || len(data) != 8 {
-				return errors.New("metric queue drop count cannot be read")
+			if err != nil {
+				return errors.New("metric queue record cannot be read")
 			}
-			q.dropped = binary.BigEndian.Uint64(data)
-			continue
-		}
-		if name == ".uncertain" {
-			const marker = "drop counter durability is uncertain\n"
-			if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 || info.Size() != int64(len(marker)) {
-				return errors.New("metric queue uncertainty marker is invalid")
+			batch, err := decodeRecord(data)
+			if err != nil || validateRecord(batch) != nil {
+				return errors.New("metric queue record is corrupt")
 			}
-			data, err := os.ReadFile(path)
-			if err != nil || string(data) != marker {
-				return errors.New("metric queue uncertainty marker is invalid")
+			q.entries = append(q.entries, entry{name: name, size: info.Size(), enqueuedAt: batch.EnqueuedAt})
+			if len(q.entries) > maxBatches {
+				return errors.New("metric queue batch count limit exceeded")
 			}
-			q.uncertain = true
-			q.lastError = true
-			continue
+			q.pendingBytes += info.Size()
+			if seq >= q.nextSequence {
+				q.nextSequence = seq + 1
+			}
 		}
-		seq, parseErr := strconv.ParseUint(strings.TrimSuffix(name, ".batch"), 10, 64)
-		if !strings.HasSuffix(name, ".batch") || parseErr != nil || fmt.Sprintf("%020d.batch", seq) != name || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
-			return errors.New("unexpected metric queue entry")
-		}
-		if info.Size() < 1 || info.Size() > maxBatchBytes || q.pendingBytes+info.Size() > q.capacity {
-			return errors.New("metric queue record or capacity is invalid")
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return errors.New("metric queue record cannot be read")
-		}
-		batch, err := decodeRecord(data)
-		if err != nil || validateRecord(batch) != nil {
-			return errors.New("metric queue record is corrupt")
-		}
-		q.entries = append(q.entries, entry{name: name, size: info.Size(), enqueuedAt: batch.EnqueuedAt})
-		if len(q.entries) > maxBatches {
-			return errors.New("metric queue batch count limit exceeded")
-		}
-		q.pendingBytes += info.Size()
-		if seq >= q.nextSequence {
-			q.nextSequence = seq + 1
+		if readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			return errors.New("metric queue directory cannot be read")
 		}
 	}
 	sort.Slice(q.entries, func(i, j int) bool { return q.entries[i].name < q.entries[j].name })

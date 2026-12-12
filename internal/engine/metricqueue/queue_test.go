@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -458,6 +459,22 @@ func TestQueueDoesNotSilentlyDiscardCorruptBatch(t *testing.T) {
 	}
 	if _, err := Open(dir, 1<<20, &recordingWriter{}); err == nil {
 		t.Fatal("accepted corrupt persistent data")
+	}
+}
+
+func TestQueueBoundsDirectoryEntriesBeforeLoading(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "metrics")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i <= maxBatches+4; i++ {
+		name := filepath.Join(dir, ".tmp-overflow-"+strconv.Itoa(i))
+		if err := os.WriteFile(name, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Open(dir, 1<<20, &recordingWriter{}); err == nil {
+		t.Fatal("accepted a queue directory exceeding the bounded entry count")
 	}
 }
 
