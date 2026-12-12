@@ -1409,6 +1409,9 @@ func TestSeparatedAPIShutdownLeavesPollerAvailable(t *testing.T) {
 	if err := poller.Wait(); err != nil {
 		t.Fatalf("poller did not stop cleanly: %v", err)
 	}
+	if _, err := os.Lstat(controlSocket); !os.IsNotExist(err) {
+		t.Fatalf("poller control socket remained after shutdown: err=%v", err)
+	}
 }
 
 func TestPollerSIGTERMCheckpointsAndKeepsUndeliveredMetricBatch(t *testing.T) {
