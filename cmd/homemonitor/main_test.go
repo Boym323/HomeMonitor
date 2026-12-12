@@ -127,6 +127,20 @@ func TestQuiesceSchedulerReturnsCheckpointFailure(t *testing.T) {
 	}
 }
 
+func TestShutdownCleanupRunsAfterQuiesceFailure(t *testing.T) {
+	cleanupRan := false
+	err := shutdownAfterQuiesce(&engine.Scheduler{}, func() error {
+		cleanupRan = true
+		return nil
+	})
+	if !cleanupRan {
+		t.Fatal("shutdown cleanup was skipped after quiesce failed")
+	}
+	if err == nil || !strings.Contains(err.Error(), "scheduler quiesce failed") {
+		t.Fatalf("shutdownAfterQuiesce() error = %v, want quiesce failure", err)
+	}
+}
+
 func TestValidateConfigurationDoesNotContactSources(t *testing.T) {
 	valid := `collectors:
   - id: public-source
