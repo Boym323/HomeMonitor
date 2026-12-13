@@ -131,7 +131,13 @@ class SystemdRuntimeTest(unittest.TestCase):
             capture_output=True,
             check=False,
         )
-        if manager.returncode != 0 or manager.stdout.strip() not in ("running", "degraded"):
+        manager_state = manager.stdout.strip()
+        manager_is_usable = (
+            manager_state == "running" and manager.returncode == 0
+        ) or (
+            manager_state == "degraded" and manager.returncode == 1
+        )
+        if not manager_is_usable:
             cls._unavailable("systemd system manager is not running")
 
     @classmethod
