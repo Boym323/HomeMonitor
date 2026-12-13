@@ -5,6 +5,7 @@ Wants=victoriametrics.service
 
 [Service]
 Type=simple
+Slice=homemonitor.slice
 User=homemonitor
 Group=homemonitor-control
 WorkingDirectory=/opt/homemonitor/current

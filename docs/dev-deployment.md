@@ -37,6 +37,14 @@ concurrent searches. The resulting 256 MiB aggregate query budget is separate
 from the 20% cache allowance and leaves headroom under the service cgroup cap;
 this guard does not replace workload measurements.
 
+All HomeMonitor and VictoriaMetrics service templates join the shared
+`homemonitor.slice`. Install `deploy/homemonitor.slice.example` as
+`/etc/systemd/system/homemonitor.slice` before starting those services. The
+slice caps their combined CPU at 50% of one vCPU and combined memory at 512
+MiB; each service keeps its own lower memory cap and CPU ceiling. Any additional
+monitoring process included in the pilot must join this slice for the combined
+limits to apply.
+
 `python3 -m unittest discover -s scripts -p 'test_*.py'` checks both service
 templates with `systemd-analyze verify` against temporary copies and asserts
 their isolation and resource-limit directives. It does not install or start

@@ -5,6 +5,7 @@ Wants=victoriametrics.service homemonitor-poller.service
 
 [Service]
 Type=simple
+Slice=homemonitor.slice
 User=homemonitor-api
 Group=homemonitor-api
 SupplementaryGroups=homemonitor-control
