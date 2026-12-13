@@ -19,6 +19,10 @@ def graph_response(row):
 
 
 class RawGraphValidationTest(unittest.TestCase):
+    def test_fixture_sampling_offsets_are_irregular(self):
+        gaps = [right - left for left, right in zip(PROBE.SAMPLE_OFFSETS_SECONDS, PROBE.SAMPLE_OFFSETS_SECONDS[1:])]
+        self.assertGreater(len(set(gaps)), 1)
+
     def test_gauge_spike_min_average_and_max_are_checked(self):
         row = {"min": [[1, "5"]], "avg": [[1, "12.5"]], "max": [[1, "20"]]}
         self.assertEqual(PROBE.validate_graph(graph_response(row), "gauge"), {"min": 5, "avg": 12.5, "max": 20})

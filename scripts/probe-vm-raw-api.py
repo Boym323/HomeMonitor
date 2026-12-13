@@ -19,7 +19,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 MIN_FREE_BYTES = 2 * 1024**3
 MAX_RESPONSE_BYTES = 8 << 20
-SAMPLE_OFFSETS_SECONDS = (-17 * 60, -12 * 60, -7 * 60, -2 * 60)
+SAMPLE_OFFSETS_SECONDS = (-17 * 60, -16 * 60, -7 * 60, -2 * 60)
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
@@ -220,7 +220,8 @@ def run(args) -> dict:
 
             return {
                 "status": "pass", "range": {"from": from_time, "to": to_time, "query_visibility_wait_seconds": 31},
-                "samples_per_series": 4, "series": 2, "stream_aggregation": False,
+                "samples_per_series": 4, "series": 2, "sample_offsets_seconds": SAMPLE_OFFSETS_SECONDS,
+                "irregular_sampling": True, "stream_aggregation": False,
                 "expected_api_results": results,
                 "victoria_metrics": {"version": vm_version.stdout.strip(), "sha256": vm_sha},
                 "homemonitor": {"commit": source_commit.stdout.strip(), "binary_sha256": hm_sha,
