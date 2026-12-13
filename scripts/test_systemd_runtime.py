@@ -114,6 +114,51 @@ def _start_synthetic_victoria_sink():
     return f"http://127.0.0.1:{server.server_address[1]}", close
 
 
+def _install_persistent_test_unit(unit, service_lines):
+    unit_file = Path("/run/systemd/system") / unit
+    if unit_file.exists():
+        raise RuntimeError("randomized systemd test unit already exists")
+    lines = [
+        "[Unit]",
+        "Description=Isolated HomeMonitor runtime test",
+        "[Service]",
+        *service_lines,
+        "",
+    ]
+    unit_file.write_text("\n".join(lines), encoding="utf-8")
+    unit_file.chmod(0o644)
+    subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=15)
+    return unit_file
+
+
+def _poller_control_status(socket_path):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(1)
+        connection.connect(str(socket_path))
+        connection.sendall(b"GET /v1/status HTTP/1.1\r\nHost: homemonitor\r\nConnection: close\r\n\r\n")
+        response = bytearray()
+        content_length = None
+        body_start = None
+        while len(response) < 2 << 20:
+            chunk = connection.recv(65536)
+            if not chunk:
+                break
+            response.extend(chunk)
+            if body_start is None and b"\r\n\r\n" in response:
+                header, _, _ = response.partition(b"\r\n\r\n")
+                body_start = len(header) + 4
+                for line in header.split(b"\r\n"):
+                    if line.lower().startswith(b"content-length:"):
+                        content_length = int(line.split(b":", 1)[1].strip())
+                if content_length is None:
+                    raise RuntimeError("poller control response did not include Content-Length")
+            if body_start is not None and len(response) >= body_start + content_length:
+                break
+        if body_start is None or content_length is None:
+            raise RuntimeError("poller control response was incomplete")
+        return json.loads(response[body_start:body_start + content_length])
+
+
 class SystemdRuntimeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -216,14 +261,16 @@ class SystemdRuntimeTest(unittest.TestCase):
             previous = _write_synthetic_update_release(releases, "previous", port, 200)
             candidate = _write_synthetic_update_release(releases, "candidate", port, 503)
             (root / "current").symlink_to("releases/previous")
-            service_command = [
-                "systemd-run", "--quiet", "--collect", f"--unit={unit}",
-                "--property=Type=simple", "--property=User=nobody", "--property=Group=nogroup",
-                "--property=Restart=no", "--property=TimeoutStopSec=5s", "--property=MemoryMax=128M",
-                "--property=CPUQuota=25%", "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes",
-                "--property=ProtectSystem=strict", "--property=ProtectHome=yes", "--property=RuntimeMaxSec=120s",
-                "/usr/bin/python3", str(root / "current" / "homemonitor"),
-            ]
+            unit_file = _install_persistent_test_unit(
+                unit,
+                [
+                    "Type=simple", "User=nobody", "Group=nogroup", "Restart=no",
+                    "TimeoutStopSec=5s", "MemoryMax=128M", "CPUQuota=25%",
+                    "NoNewPrivileges=yes", "PrivateTmp=yes", "ProtectSystem=strict",
+                    "ProtectHome=yes", "RuntimeMaxSec=120s",
+                    f"ExecStart=/usr/bin/python3 {root / 'current' / 'homemonitor'}",
+                ],
+            )
             candidate_seen = threading.Event()
 
             def healthy(url):
@@ -238,7 +285,7 @@ class SystemdRuntimeTest(unittest.TestCase):
                     return False
 
             try:
-                self.run_system(*service_command, timeout=15)
+                self.run_system("systemctl", "start", unit, timeout=15)
                 deadline = time.monotonic() + 10
                 while time.monotonic() < deadline and not healthy(health_url):
                     if self.show(unit, "ActiveState") in ("failed", "inactive"):
@@ -271,6 +318,8 @@ class SystemdRuntimeTest(unittest.TestCase):
                     root.rename(preserved)
                     self.fail(f"synthetic update unit state={state}; preserved its install directory")
                 self.run_system("systemctl", "reset-failed", unit, check=False, capture_output=True)
+                unit_file.unlink(missing_ok=True)
+                self.run_system("systemctl", "daemon-reload", check=False, capture_output=True)
 
     def test_update_helper_rolls_back_when_old_process_fails_during_restart(self):
         with tempfile.TemporaryDirectory(prefix="homemonitor-update-stop-runtime-", dir="/run") as temp:
@@ -294,16 +343,17 @@ class SystemdRuntimeTest(unittest.TestCase):
             previous = _write_synthetic_update_release(releases, "previous", port, 200, stop_marker=stop_marker)
             candidate = _write_synthetic_update_release(releases, "candidate", port, 200)
             (root / "current").symlink_to("releases/previous")
-            service_command = [
-                "systemd-run", "--quiet", "--collect", f"--unit={unit}",
-                "--property=Type=simple", "--property=User=nobody", "--property=Group=nogroup",
-                "--property=Restart=no", "--property=TimeoutStopSec=5s", "--property=MemoryMax=128M",
-                "--property=CPUQuota=25%", f"--property=StateDirectory={state_name}",
-                "--property=StateDirectoryMode=0700", f"--property=ReadWritePaths={state_dir}",
-                "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes", "--property=ProtectSystem=strict",
-                "--property=ProtectHome=yes", "--property=RuntimeMaxSec=120s",
-                "/usr/bin/python3", str(root / "current" / "homemonitor"),
-            ]
+            unit_file = _install_persistent_test_unit(
+                unit,
+                [
+                    "Type=simple", "User=nobody", "Group=nogroup", "Restart=no",
+                    "TimeoutStopSec=5s", "MemoryMax=128M", "CPUQuota=25%",
+                    "NoNewPrivileges=yes", "PrivateTmp=yes", "ProtectSystem=strict",
+                    "ProtectHome=yes", "RuntimeMaxSec=120s",
+                    f"StateDirectory={state_name}", "StateDirectoryMode=0700", f"ReadWritePaths={state_dir}",
+                    f"ExecStart=/usr/bin/python3 {root / 'current' / 'homemonitor'}",
+                ],
+            )
             restart_results = []
 
             def runner(args, **kwargs):
@@ -319,7 +369,7 @@ class SystemdRuntimeTest(unittest.TestCase):
                     return False
 
             try:
-                self.run_system(*service_command, timeout=15)
+                self.run_system("systemctl", "start", unit, timeout=15)
                 deadline = time.monotonic() + 10
                 while time.monotonic() < deadline and not healthy(health_url):
                     if self.show(unit, "ActiveState") in ("failed", "inactive"):
@@ -337,9 +387,9 @@ class SystemdRuntimeTest(unittest.TestCase):
                         )
                 self.assertTrue(stop_marker.is_file(), "previous process did not execute its failing stop handler")
                 self.assertEqual(stop_marker.read_text(encoding="ascii"), "failed\n")
-                self.assertNotEqual(
+                self.assertEqual(
                     restart_results[0], 0,
-                    "systemctl restart masked the old process's failed graceful shutdown",
+                    "systemctl stop should complete even when the process exits unsuccessfully; updater must inspect Result",
                 )
                 self.assertGreaterEqual(len(restart_results), 2, "updater did not restart the previous release")
                 self.assertEqual(restart_results[1], 0, f"previous release restart failed: {restart_results}")
@@ -359,6 +409,8 @@ class SystemdRuntimeTest(unittest.TestCase):
                     root.rename(preserved)
                     self.fail(f"synthetic update unit state={state}; preserved its install directory")
                 self.run_system("systemctl", "reset-failed", unit, check=False, capture_output=True)
+                unit_file.unlink(missing_ok=True)
+                self.run_system("systemctl", "daemon-reload", check=False, capture_output=True)
                 if state_dir.exists():
                     shutil.rmtree(state_dir)
 
@@ -560,32 +612,32 @@ class SystemdRuntimeTest(unittest.TestCase):
             self.assertFalse(data_dir.exists(), "randomized queue replay StateDirectory already exists")
             self.assertFalse(runtime_dir.exists(), "randomized queue replay RuntimeDirectory already exists")
 
-            hardening = [
-                "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes", "--property=PrivateDevices=yes",
-                "--property=ProtectSystem=strict", "--property=ProtectHome=yes",
-                "--property=ProtectKernelTunables=yes", "--property=ProtectKernelModules=yes",
-                "--property=ProtectControlGroups=yes", "--property=LockPersonality=yes",
-                "--property=RestrictSUIDSGID=yes", "--property=RestrictRealtime=yes",
-                "--property=CapabilityBoundingSet=", "--property=UMask=0077",
-            ]
-            command = [
-                "systemd-run", "--quiet", f"--unit={unit}",
-                "--setenv=HOMEMONITOR_PROCESS_MODE=poller", f"--setenv=HOMEMONITOR_CONFIG={config}",
-                f"--setenv=HOMEMONITOR_DATA_DIR={data_dir}",
-                f"--setenv=HOMEMONITOR_VICTORIA_URL=http://127.0.0.1:{port}",
-                f"--setenv=HOMEMONITOR_CONTROL_SOCKET={control_socket}",
-                "--property=Type=simple", f"--property=User={poller_user.pw_name}",
-                f"--property=Group={poller_group}", "--property=Restart=no", "--property=TimeoutStartSec=30s",
-                "--property=TimeoutStopSec=15s",
-                f"--property=StateDirectory={state_name}", "--property=StateDirectoryMode=0700",
-                f"--property=RuntimeDirectory={runtime_name}", "--property=RuntimeDirectoryMode=0750",
-                f"--property=ReadWritePaths={data_dir}", "--property=MemoryMax=256M", "--property=CPUQuota=50%",
-                *hardening, str(binary),
-            ]
+            unit_file = _install_persistent_test_unit(
+                unit,
+                [
+                    "Type=simple", f"User={poller_user.pw_name}", f"Group={poller_group}",
+                    "Restart=no", "TimeoutStartSec=30s", "TimeoutStopSec=15s",
+                    f"StateDirectory={state_name}", "StateDirectoryMode=0700",
+                    f"RuntimeDirectory={runtime_name}", "RuntimeDirectoryMode=0750",
+                    f"ReadWritePaths={data_dir}", "MemoryMax=256M", "CPUQuota=50%",
+                    "NoNewPrivileges=yes", "PrivateTmp=yes", "PrivateDevices=yes",
+                    "ProtectSystem=strict", "ProtectHome=yes", "ProtectKernelTunables=yes",
+                    "ProtectKernelModules=yes", "ProtectControlGroups=yes", "LockPersonality=yes",
+                    "RestrictSUIDSGID=yes", "RestrictRealtime=yes", "CapabilityBoundingSet=", "UMask=0077",
+                    "Environment=HOMEMONITOR_PROCESS_MODE=poller",
+                    f"Environment=HOMEMONITOR_CONFIG={config}",
+                    f"Environment=HOMEMONITOR_DATA_DIR={data_dir}",
+                    f"Environment=HOMEMONITOR_VICTORIA_URL=http://127.0.0.1:{port}",
+                    f"Environment=HOMEMONITOR_CONTROL_SOCKET={control_socket}",
+                    f"ExecStart={binary}",
+                ],
+            )
 
             def requests_snapshot():
                 with state_lock:
                     return list(state["attempts"]), list(state["successes"])
+
+            queue_dir = data_dir / "metric-queue"
 
             def wait_for(predicate, message, timeout=20):
                 deadline = time.monotonic() + timeout
@@ -596,16 +648,39 @@ class SystemdRuntimeTest(unittest.TestCase):
                     if self.show(unit, "ActiveState") in ("failed", "inactive"):
                         self.fail(f"queue replay poller stopped before {message}")
                     time.sleep(0.1)
-                self.fail(f"timed out waiting for {message}")
+                try:
+                    status = _poller_control_status(control_socket)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    status = {"error": str(exc)}
+                logs = self.run_system(
+                    "journalctl", "--unit", unit, "--no-pager", "--output=cat",
+                    check=False, capture_output=True, text=True,
+                )
+                attempts, successes = requests_snapshot()
+                previews = [body[:256].decode("utf-8", errors="replace") for body in attempts[:3]]
+                queued_metrics = []
+                for batch_file in queue_dir.glob("*.batch"):
+                    try:
+                        record = json.loads(batch_file.read_text(encoding="utf-8"))
+                        queued_metrics.extend(
+                            sample.get("metric") for sample in record.get("samples", [])
+                            if sample.get("metric")
+                        )
+                    except (OSError, ValueError):
+                        queued_metrics.append("invalid-batch")
+                self.fail(
+                    f"timed out waiting for {message}; status={status}; "
+                    f"attempts={len(attempts)} successes={len(successes)} previews={previews}; "
+                    f"queued_metrics={queued_metrics[:20]}; journal={logs.stdout}{logs.stderr}"
+                )
 
             try:
-                self.run_system(*command, timeout=35)
+                self.run_system("systemctl", "start", unit, timeout=35)
                 attempts, _ = wait_for(
                     lambda failed, _successes: any(b"synthetic_queue_replay_value" in body for body in failed),
                     "a synthetic metric batch while VictoriaMetrics is unavailable",
                 )
                 original_batch = next(body for body in attempts if b"synthetic_queue_replay_value" in body)
-                queue_dir = data_dir / "metric-queue"
                 persisted_batches = list(queue_dir.glob("*.batch"))
                 self.assertTrue(persisted_batches, "failed delivery was not persisted to the queue")
                 synthetic_batch_file = None
@@ -687,6 +762,8 @@ class SystemdRuntimeTest(unittest.TestCase):
                 if self.show(unit, "ActiveState") not in ("", "inactive", "failed"):
                     self.fail("queue replay poller remained active; preserving its StateDirectory")
                 self.run_system("systemctl", "reset-failed", unit, check=False, capture_output=True)
+                unit_file.unlink(missing_ok=True)
+                self.run_system("systemctl", "daemon-reload", check=False, capture_output=True)
                 if data_dir.exists():
                     shutil.rmtree(data_dir)
                 self.assertFalse(data_dir.exists(), "temporary queue replay StateDirectory was not cleaned")
