@@ -206,7 +206,7 @@ def verify_export(
     burst_samples: int,
     interval_seconds: int,
 ) -> dict:
-    """Stream the complete native export and validate every observed point."""
+    """Stream the complete JSON export and validate every observed point."""
     expected_labels = {
         shard: expected_series(shard, instances_by_shard[shard])
         for shard in events_by_shard
@@ -619,10 +619,12 @@ def main() -> int:
 
         match = '{__name__=~"hm_bench_(gauge|counter)_.*"}'
         query = urlencode({"match[]": match})
-        export_url = f"{vm_url}/api/v1/export/native?{query}"
+        export_url = f"{vm_url}/api/v1/export?{query}"
         opener = build_opener(ProxyHandler({}))
-        request = Request(export_url, headers={"Accept": "application/x-ndjson"})
+        request = Request(export_url, headers={"Accept": "application/stream+json"})
         with opener.open(request, timeout=900) as response:
+            if "json" not in response.headers.get("Content-Type", "").lower():
+                raise RuntimeError("VictoriaMetrics export did not return a JSON stream")
             parity = verify_export(
                 guarded_lines(response, workdir, final_report), final_report["fixture_events_by_shard"],
                 1, instances_by_shard, args.burst_samples, SCRAPE_INTERVAL_SECONDS,
