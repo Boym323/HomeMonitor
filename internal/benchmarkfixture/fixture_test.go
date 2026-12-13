@@ -2,6 +2,7 @@ package benchmarkfixture
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +31,27 @@ func TestSamplesAndPrometheusShareActualTimestampedValues(t *testing.T) {
 	}
 	if !strings.Contains(text, `homemonitor_kind="counter"`) || !strings.Contains(text, " 1797148803000\n") {
 		t.Fatalf("exposition omitted kind or exact millisecond timestamp")
+	}
+}
+
+func TestPrometheusBurstUsesDistinctActualTimestamps(t *testing.T) {
+	at := time.Date(2026, 12, 13, 8, 0, 3, 0, time.UTC)
+	p := Profile{Devices: 1, Gauges: 1, Counters: 1, Interval: time.Second}
+	text := PrometheusBurst(at, p, 4, time.Second)
+	lines := strings.Split(strings.TrimSpace(text), "\n")
+	if len(lines) != 8 {
+		t.Fatalf("got %d burst samples, want 8", len(lines))
+	}
+	seen := make(map[string]bool)
+	for _, line := range lines[:4] {
+		parts := strings.Fields(line)
+		if len(parts) != 3 || seen[parts[2]] {
+			t.Fatalf("burst sample timestamp missing or duplicated: %q", line)
+		}
+		seen[parts[2]] = true
+	}
+	if got := lines[3]; !strings.HasSuffix(got, " "+strconv.FormatInt(at.UnixMilli(), 10)) {
+		t.Fatalf("last burst timestamp %q does not match actual scrape time", got)
 	}
 }
 

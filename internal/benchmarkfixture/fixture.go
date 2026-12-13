@@ -5,6 +5,7 @@ package benchmarkfixture
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -68,27 +69,56 @@ func clone(base map[string]string) map[string]string {
 }
 
 func Prometheus(at time.Time, p Profile) string {
+	return PrometheusBurst(at, p, 1, time.Second)
+}
+
+// PrometheusBurst emits multiple distinct timestamped samples per active series.
+// It is intended for bounded queue-capacity stress, not performance profiles.
+func PrometheusBurst(at time.Time, p Profile, samplesPerSeries int, interval time.Duration) string {
 	at = at.UTC()
-	stamp := at.UnixMilli()
+	if samplesPerSeries < 1 || samplesPerSeries > 16 || interval < time.Duration(samplesPerSeries)*time.Millisecond*2 {
+		return ""
+	}
+	step := interval / time.Duration(samplesPerSeries*2)
 	var out strings.Builder
+	out.Grow(p.Devices * (p.Gauges + p.Counters) * samplesPerSeries * 128)
 	for device := 0; device < p.Devices; device++ {
+		deviceName := DeviceName(device)
 		for i := 0; i < p.Gauges; i++ {
-			writePromSample(&out, series.Gauge, i, device, at, stamp)
+			metricName := MetricName(series.Gauge, i)
+			for sample := 0; sample < samplesPerSeries; sample++ {
+				sampleAt := at.Add(time.Duration(sample-samplesPerSeries+1) * step)
+				writePromSample(&out, metricName, deviceName, series.Gauge, device, i, sampleAt, sampleAt.UnixMilli())
+			}
 		}
 		for i := 0; i < p.Counters; i++ {
-			writePromSample(&out, series.Counter, i, device, at, stamp)
+			metricName := MetricName(series.Counter, i)
+			for sample := 0; sample < samplesPerSeries; sample++ {
+				sampleAt := at.Add(time.Duration(sample-samplesPerSeries+1) * step)
+				writePromSample(&out, metricName, deviceName, series.Counter, device, i, sampleAt, sampleAt.UnixMilli())
+			}
 		}
 	}
 	return out.String()
 }
 
-func writePromSample(out *strings.Builder, kind series.Kind, index, device int, at time.Time, stamp int64) {
+func writePromSample(out *strings.Builder, metricName, deviceName string, kind series.Kind, device, index int, at time.Time, stamp int64) {
 	unit := "ratio"
 	if kind == series.Counter {
 		unit = "items"
 	}
-	labels := fmt.Sprintf(`collector="http_json",device="%s",homemonitor_kind="%s",homemonitor_unit="%s"`, DeviceName(device), kind, unit)
-	fmt.Fprintf(out, "%s{%s} %g %d\n", MetricName(kind, index), labels, Value(kind, device, index, at), stamp)
+	out.WriteString(metricName)
+	out.WriteString(`{collector="http_json",device="`)
+	out.WriteString(deviceName)
+	out.WriteString(`",homemonitor_kind="`)
+	out.WriteString(string(kind))
+	out.WriteString(`",homemonitor_unit="`)
+	out.WriteString(unit)
+	out.WriteString(`"} `)
+	out.WriteString(strconv.FormatFloat(Value(kind, device, index, at), 'g', -1, 64))
+	out.WriteByte(' ')
+	out.WriteString(strconv.FormatInt(stamp, 10))
+	out.WriteByte('\n')
 }
 
 type JSONDocument struct {

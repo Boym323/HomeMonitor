@@ -63,6 +63,7 @@ func makeProfile(devices, gauges, counters int, interval time.Duration) benchmar
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	addr := fs.String("listen", "127.0.0.1:19090", "loopback listen address")
+	burstSamples := fs.Int("burst-samples", 1, "timestamped samples per series for capacity stress (1..16)")
 	devices, gauges, counters, interval := profileFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -70,6 +71,9 @@ func serve(args []string) error {
 	p := makeProfile(*devices, *gauges, *counters, *interval)
 	if err := p.Validate(); err != nil {
 		return err
+	}
+	if *burstSamples < 1 || *burstSamples > 16 || *interval < time.Duration(*burstSamples)*2*time.Millisecond {
+		return errors.New("burst-samples must be 1..16 with at least 2ms interval per sample")
 	}
 	host, _, err := net.SplitHostPort(*addr)
 	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
@@ -104,12 +108,12 @@ func serve(args []string) error {
 	})
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
 		at := time.Now().UTC()
-		body := benchmarkfixture.Prometheus(at, p)
+		body := benchmarkfixture.PrometheusBurst(at, p, *burstSamples, p.Interval)
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		w.Header().Set("X-Fixture-Generated-At", at.Format(time.RFC3339Nano))
 		w.Header().Set("X-Fixture-Sample-Timestamp-Ms", strconv.FormatInt(at.UnixMilli(), 10))
 		_, _ = ioWriteString(w, body)
-		log.Printf("fixture request path=/metrics generated_at=%s sample_timestamp_ms=%d samples=%d", at.Format(time.RFC3339Nano), at.UnixMilli(), p.Devices*(p.Gauges+p.Counters))
+		log.Printf("fixture request path=/metrics generated_at=%s sample_timestamp_ms=%d samples=%d burst_samples=%d", at.Format(time.RFC3339Nano), at.UnixMilli(), p.Devices*(p.Gauges+p.Counters)*(*burstSamples), *burstSamples)
 	})
 	server := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 20 * time.Second, MaxHeaderBytes: 16 << 10}
 	stop := make(chan os.Signal, 1)
@@ -144,7 +148,10 @@ func parseDevice(raw string, devices int) (int, error) {
 type queueCollector struct {
 	profile benchmarkfixture.Profile
 	mu      sync.Mutex
-	actual  map[string]time.Time
+	first   map[string]time.Time
+	last    map[string]time.Time
+	calls   map[string]uint64
+	samples uint64
 }
 
 func (c *queueCollector) Collect(ctx context.Context, target string) ([]series.Sample, error) {
@@ -157,7 +164,12 @@ func (c *queueCollector) Collect(ctx context.Context, target string) ([]series.S
 	}
 	at := time.Now().UTC()
 	c.mu.Lock()
-	c.actual[target] = at
+	if c.first[target].IsZero() {
+		c.first[target] = at
+	}
+	c.last[target] = at
+	c.calls[target]++
+	c.samples += uint64(c.profile.Gauges + c.profile.Counters)
 	c.mu.Unlock()
 	return benchmarkfixture.Samples(at, device, c.profile), nil
 }
@@ -167,6 +179,8 @@ func runQueue(args []string) error {
 	dataDir := fs.String("data-dir", "", "fresh isolated persistent queue directory")
 	vmURL := fs.String("vm-url", "http://127.0.0.1:18428", "isolated loopback VictoriaMetrics URL")
 	keepPending := fs.Bool("keep-pending", false, "exit with durable pending batches for restart testing")
+	runFor := fs.Duration("run-for", 0, "repeat scheduled cycles for this duration; zero runs one cycle")
+	stopOnSaturation := fs.Bool("stop-on-saturation", false, "stop repeated cycles after the queue rejects a batch")
 	collectionTimeout := fs.Duration("collection-timeout", time.Minute, "maximum wait for one scheduler cycle")
 	drainTimeout := fs.Duration("drain-timeout", 2*time.Minute, "maximum wait for durable queue delivery after collection")
 	devices, gauges, counters, interval := profileFlags(fs)
@@ -186,6 +200,12 @@ func runQueue(args []string) error {
 	if *collectionTimeout < time.Second || *collectionTimeout > 10*time.Minute {
 		return errors.New("-collection-timeout must be between 1 second and 10 minutes")
 	}
+	if *runFor < 0 || *runFor > 24*time.Hour {
+		return errors.New("-run-for must be between zero and 24 hours")
+	}
+	if *stopOnSaturation && *runFor == 0 {
+		return errors.New("-stop-on-saturation requires a repeated -run-for")
+	}
 	u, err := url.Parse(*vmURL)
 	if err != nil || u.Scheme != "http" || u.User != nil || u.Hostname() == "" || net.ParseIP(u.Hostname()) == nil || !net.ParseIP(u.Hostname()).IsLoopback() {
 		return errors.New("-vm-url must be a loopback HTTP origin")
@@ -198,13 +218,19 @@ func runQueue(args []string) error {
 	queueCtx, cancelQueue := context.WithCancel(context.Background())
 	queueDone := make(chan error, 1)
 	go func() { queueDone <- q.Run(queueCtx) }()
-	collector := &queueCollector{profile: p, actual: make(map[string]time.Time, p.Devices)}
+	collector := &queueCollector{
+		profile: p,
+		first:   make(map[string]time.Time, p.Devices),
+		last:    make(map[string]time.Time, p.Devices),
+		calls:   make(map[string]uint64, p.Devices),
+	}
 	tasks := make([]engine.Task, 0, p.Devices)
 	for d := 0; d < p.Devices; d++ {
 		device := benchmarkfixture.DeviceName(d)
 		tasks = append(tasks, engine.Task{ID: fmt.Sprintf("fixture-%02d", d+1), Target: device, Interval: p.Interval, Timeout: min(p.Interval, 10*time.Second), Collector: collector, ConfigFingerprint: "synthetic-fixture-v1"})
 	}
 	scheduler := &engine.Scheduler{Tasks: tasks, Sink: q, Workers: min(24, p.Devices), Jitter: 0}
+	runStarted := time.Now().UTC()
 	schedulerCtx, cancelScheduler := context.WithCancel(context.Background())
 	schedulerDone := make(chan error, 1)
 	go func() { schedulerDone <- scheduler.Run(schedulerCtx) }()
@@ -235,6 +261,36 @@ func runQueue(args []string) error {
 	}
 	ticker.Stop()
 	deadline.Stop()
+	stopReason := "one_cycle"
+	if *runFor > 0 {
+		stopReason = "duration_elapsed"
+		runDeadline := time.NewTimer(*runFor)
+		poll := time.NewTicker(100 * time.Millisecond)
+		lastProgress := time.Now()
+		finished := false
+		for !finished {
+			select {
+			case <-runDeadline.C:
+				finished = true
+			case <-poll.C:
+				status := q.Status()
+				if *stopOnSaturation && status.DroppedBatches > 0 {
+					stopReason = "queue_saturated"
+					finished = true
+					continue
+				}
+				if time.Since(lastProgress) >= 30*time.Second {
+					collector.mu.Lock()
+					calls, samples := sumCalls(collector.calls), collector.samples
+					collector.mu.Unlock()
+					_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"progress_utc": time.Now().UTC(), "collection_calls": calls, "samples_collected": samples, "queue": status})
+					lastProgress = time.Now()
+				}
+			}
+		}
+		poll.Stop()
+		runDeadline.Stop()
+	}
 	cancelScheduler()
 	<-schedulerDone
 	if !*keepPending {
@@ -259,12 +315,29 @@ func runQueue(args []string) error {
 	if err := q.Close(); err != nil {
 		return err
 	}
-	collectedAt := make(map[string]string, p.Devices)
+	firstCollectionAt := make(map[string]string, p.Devices)
+	lastCollectionAt := make(map[string]string, p.Devices)
+	collectionCalls := make(map[string]uint64, p.Devices)
 	collector.mu.Lock()
-	for key, at := range collector.actual {
-		collectedAt[key] = at.Format(time.RFC3339Nano)
+	for key, at := range collector.first {
+		firstCollectionAt[key] = at.Format(time.RFC3339Nano)
 	}
+	for key, at := range collector.last {
+		lastCollectionAt[key] = at.Format(time.RFC3339Nano)
+	}
+	for key, calls := range collector.calls {
+		collectionCalls[key] = calls
+	}
+	totalSamples := collector.samples
 	collector.mu.Unlock()
-	report := map[string]any{"profile": p, "samples_per_cycle": p.Devices * (p.Gauges + p.Counters), "actual_collection_times_utc": collectedAt, "queue": q.Status(), "pending_preserved_for_restart": q.Status().PendingBatches > 0}
+	report := map[string]any{"profile": p, "run_started_utc": runStarted, "run_ended_utc": time.Now().UTC(), "stop_reason": stopReason, "samples_per_cycle": p.Devices * (p.Gauges + p.Counters), "samples_collected": totalSamples, "collection_calls": sumCalls(collectionCalls), "collection_calls_by_device": collectionCalls, "first_collection_times_utc": firstCollectionAt, "last_collection_times_utc": lastCollectionAt, "scheduler_status": scheduler.Status(), "queue": q.Status(), "pending_preserved_for_restart": q.Status().PendingBatches > 0}
 	return json.NewEncoder(os.Stdout).Encode(report)
+}
+
+func sumCalls(calls map[string]uint64) uint64 {
+	var total uint64
+	for _, count := range calls {
+		total += count
+	}
+	return total
 }
