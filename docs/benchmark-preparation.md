@@ -18,7 +18,7 @@ These checks are the first proposed tests after A4, in an isolated environment. 
 
 1. Verify signed/checksummed upstream artifacts, exact version, architecture, license/NOTICE, and config syntax/dry-run. No external targets.
 2. Start a tiny synthetic fixture and verify target discovery, expected labels, sample types, units, timestamps, and missing-data behavior for each candidate.
-3. Send a small Prometheus exposition payload through the HomeMonitor custom-sample path and vmagent's supported import endpoint; verify both reach the same isolated VictoriaMetrics sink. If vmagent does not preserve the required queue/label/timestamp semantics for this path, mark B blocked rather than adding an adapter pre-emptively.
+3. Use a shared loopback fixture for each interface: HomeMonitor collects unique HTTP/JSON paths, while B and C scrape its Prometheus endpoint. Check values and labels against each sample's actual timestamp; do not force matching timestamps between independent runs.
 4. Exercise a brief sink outage and collector restart with a small bounded backlog. Compare lost, duplicate, stale, and replayed samples. Reject any unexplained difference.
 5. Check one short representative query and one counter reset/gauge spike/missing interval against expected results. Validate alert rules with upstream tools; use a local mock Alertmanager sink only if delivery timing is under test.
 
@@ -83,6 +83,12 @@ Prefer official tooling where it covers the job:
 - Existing repository scripts cover a small synthetic VictoriaMetrics import/query probe and current rollup-specific acceptance. Review and reuse only their pure fixtures/parsers if useful; do not use scripts tied to a live process, storage path, or A4. They do not measure cgroup/block physical I/O, broad component comparisons, or standardized JSON results.
 
 A small project-specific fixture adapter/result collector may be justified only for the gaps between HomeMonitor's JSON samples and Prometheus exposition and for the unified cross-component result record. Reuse upstream servers, generators, config validators, and storage tools.
+
+## Synthetic fixture tools
+
+`cmd/homemonitor-benchmark-fixture` and `internal/benchmarkfixture` provide a loopback-only synthetic HTTP/JSON and Prometheus source plus a test adapter using HomeMonitor's real Scheduler and durable metric queue. `serve` exposes `/json/synthetic-NN` and `/metrics`; JSON is capped at 128 mappings per source, uses unique paths per device, and returns generated timestamp metadata. The Prometheus endpoint emits the full selected profile with actual scrape timestamps. Values are deterministic from device, series, and the UTC minute containing each actual timestamp.
+
+The queue mode supports a full 24-device, 9,600-series profile without changing production collector limits. It exercises Scheduler, queue batching, persistence, and delivery; it does not claim that the production HTTP/JSON collector accepts 9,600 fields or validate the complete application service path. Keep each candidate's source, queue, and storage directories separate. Compare each candidate's data to the fixture formula at its own timestamps rather than manufacturing cross-candidate timestamp equality.
 
 ## Dependency licenses and project license
 
