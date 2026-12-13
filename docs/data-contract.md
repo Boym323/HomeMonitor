@@ -52,10 +52,15 @@ operator setting, and automatic multi-tier downsampling is not assumed.
 
 The in-process rollup implementation accepts one series at a time, creates
 UTC-aligned half-open windows `[start,end)`, omits empty windows, and preserves
-min/max and count. Higher
-level average is `sum(child average * child count) / sum(child count)`, never
-the unweighted average of child averages. Counter rollups need reset-aware
-delta processing and are not represented as gauge averages.
+min/max and count. A window's raw gauge average is the arithmetic mean of the
+observed samples. Higher level average is
+`sum(child average * child count) / sum(child count)`, never the unweighted
+average of child averages. This weights observations by sample count, not by
+elapsed time: with irregular sample times it does not represent a held-value,
+time-weighted average. The current API does not expose a time-weighted gauge
+average; any future requirement for one must define gap/staleness and coverage
+semantics separately. Counter rollups need reset-aware delta processing and
+are not represented as gauge averages.
 
 ## Verification limits
 
@@ -69,3 +74,8 @@ does not. The revised isolated acceptance script expects the example's 1 ms
 deduplication settings to suppress exact retry duplicates; that runtime check,
 restart interaction, long-term retention, physical host writes, and production
 integrations remain pending.
+
+VictoriaMetrics MetricsQL documents `avg_over_time` as an average over raw
+samples. An isolated irregular-timestamp API probe returned the sample mean
+12.5 for values 5, 10, 15, and 20; this verifies observation weighting for
+that fixture, not elapsed-time weighting. See the [MetricsQL rollup reference](https://docs.victoriametrics.com/MetricsQL.html#avg_over_time).
