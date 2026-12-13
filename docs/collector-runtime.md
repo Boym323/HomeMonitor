@@ -76,7 +76,14 @@ root delay/dispersion, update interval, and synchronization state; reference
 host identifiers are discarded. The command timeout is capped at 15 seconds
 and output at 4 KiB. The configured service account must already have socket
 access. No Chrony package, group membership, or live daemon configuration is
-installed or changed by this repository. See the [Chrony command reference](https://chrony-project.org/doc/latest/chronyc.html).
+installed or changed by this repository. The opt-in `TestChronyRealDaemonIntegration`
+starts a disposable Chrony daemon with no sources or listening ports and `-x`
+(clock control disabled), then exercises the real collector through its Unix
+socket. Run it with a separately extracted Chrony package by setting
+`HOMEMONITOR_CHRONYD_BIN` and `HOMEMONITOR_CHRONYC_BIN` to the binary paths and
+running `go test ./internal/collectors/chrony -run '^TestChronyRealDaemonIntegration$' -count=1`.
+The default test suite skips this integration unless both paths are supplied.
+See the [Chrony command reference](https://chrony-project.org/doc/latest/chronyc.html).
 
 Scheduler status is held in memory while running. On a controlled handoff,
 `Quiesce` requires a persistent state store, stops new dispatches, waits for
@@ -95,10 +102,11 @@ watcher interval if the incident processor is busy.
 
 The generic HTTP/JSON module is fixture-tested, including the TLS token path
 and array lookup. HTML has a synthetic HTTPS fixture test. GPSD has a synthetic
-TCP JSON fixture test. Chrony uses an executable fixture; SNMP uses a synthetic loopback
-UDP agent. A sanitized Proxmox REST configuration example is provided, but no
-live Proxmox, Chrony, GPSD, or SNMP integration has been configured or
-verified. Metric batches use the bounded persistent at-least-once queue
+TCP JSON fixture test. Chrony has an executable fixture test and the opt-in
+real-daemon integration above. SNMP uses a synthetic loopback UDP agent. A
+sanitized Proxmox REST configuration example is provided, but no production
+Proxmox, Chrony, GPSD, or SNMP endpoint has been configured or verified. Metric
+batches use the bounded persistent at-least-once queue
 described in the README; an ambiguous downstream acknowledgement replays the
 original timestamped batch. If queue acknowledgement or its directory sync is
 uncertain, the queue persists a fail-closed marker when possible and refuses
