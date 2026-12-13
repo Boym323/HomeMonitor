@@ -207,11 +207,25 @@ needs attention. A private
 regular mode-0600 lock file prevents overlapping helper invocations; symlinked
 and group/world-accessible lock files are rejected. Service restarts call
 `/usr/bin/systemctl` directly and do not resolve the command through the
-caller's `PATH`.
+caller's `PATH`. While waiting for candidate readiness, the helper also checks
+systemd's `ActiveState` and `Result`. If `Restart=on-failure` is retrying a
+process that already exited, the helper begins rollback as soon as systemd
+reports the failed result instead of waiting out the entire health timeout.
 
-This operation is not run by the build, CI, or application. It has not been
-validated against the live DEV units; actual restart, timeout, rollback, poller
-handoff, queue replay, and metric continuity remain pending runtime acceptance.
+This operation is not run by the build, CI, or application. DEV acceptance on
+13 December 2026 bootstrapped the stable release layout, activated the tested
+commit, passed a guarded identical-build handoff, and restored the previous
+release after a deliberately unhealthy candidate. The same probe showed that
+waiting through systemd's repeated candidate restarts can outlast a collection
+interval; the helper now detects systemd's failed process result while it is
+restarting and begins rollback promptly. The unhealthy-candidate rollback was
+repeated successfully after that fix. The first deliberately slow failure
+probe recorded one missed run; the fast repeated rollback did not increase the
+counter. The missed run remains in status and is not reset. This demonstrates
+the combined-service handoff and rollback path on DEV, but does not prove schema
+migrations, long-running replay, or every split poller/API deployment scenario.
+Synthetic systemd integration tests cover the split-service paths separately.
+
 The manifest detects missing or changed release files; it is an integrity
 check, not a signature or provenance attestation. Config preflight checks
 syntax, bounds, and supported collector construction, not live credentials,

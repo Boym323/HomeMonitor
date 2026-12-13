@@ -442,11 +442,13 @@ def _loopback_http_url(url):
     return address.is_loopback
 
 
-def _wait_ready(health_url, status_url, timeout, health_check, status_check, readiness_check=None):
+def _wait_ready(health_url, status_url, timeout, health_check, status_check, readiness_check=None, failure_check=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if health_check(health_url) and status_check(status_url) and (readiness_check is None or readiness_check()):
             return True
+        if failure_check is not None and failure_check():
+            return False
         time.sleep(min(0.25, max(0, deadline - time.monotonic())))
     return False
 
@@ -661,9 +663,23 @@ def update_release(
         try:
             _switch(current, candidate)
             _start_candidate(runner, service)
+
+            def candidate_failed():
+                try:
+                    state = _systemctl_value(runner, service, "ActiveState")
+                    result = _systemctl_value(runner, service, "Result")
+                except RuntimeError:
+                    return False
+                # Restart=on-failure can leave systemd in "activating" while
+                # it retries a process that has already exited. Stop that loop
+                # through the normal rollback restart as soon as the failure
+                # result is visible.
+                return state in {"activating", "failed"} and result != "success"
+
             if _wait_ready(
                 health_url, status_url, timeout, health_check, status_check,
                 lambda: readiness_check(handoff_started_at),
+                candidate_failed,
             ):
                 return candidate
             raise RuntimeError("candidate readiness check timed out")
