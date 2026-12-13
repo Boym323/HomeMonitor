@@ -73,7 +73,8 @@ func Prometheus(at time.Time, p Profile) string {
 }
 
 // PrometheusBurst emits multiple distinct timestamped samples per active series.
-// It is intended for bounded queue-capacity stress, not performance profiles.
+// It uses high-entropy values only for bounded queue-capacity stress; performance
+// runs must use the default one sample, which preserves Value's normal formula.
 func PrometheusBurst(at time.Time, p Profile, samplesPerSeries int, interval time.Duration) string {
 	at = at.UTC()
 	if samplesPerSeries < 1 || samplesPerSeries > 16 || interval < time.Duration(samplesPerSeries)*time.Millisecond*2 {
@@ -88,21 +89,43 @@ func PrometheusBurst(at time.Time, p Profile, samplesPerSeries int, interval tim
 			metricName := MetricName(series.Gauge, i)
 			for sample := 0; sample < samplesPerSeries; sample++ {
 				sampleAt := at.Add(time.Duration(sample-samplesPerSeries+1) * step)
-				writePromSample(&out, metricName, deviceName, series.Gauge, device, i, sampleAt, sampleAt.UnixMilli())
+				value := Value(series.Gauge, device, i, sampleAt)
+				if samplesPerSeries > 1 {
+					value = burstValue(series.Gauge, device, i, sampleAt)
+				}
+				writePromSample(&out, metricName, deviceName, series.Gauge, device, i, sampleAt, sampleAt.UnixMilli(), value)
 			}
 		}
 		for i := 0; i < p.Counters; i++ {
 			metricName := MetricName(series.Counter, i)
 			for sample := 0; sample < samplesPerSeries; sample++ {
 				sampleAt := at.Add(time.Duration(sample-samplesPerSeries+1) * step)
-				writePromSample(&out, metricName, deviceName, series.Counter, device, i, sampleAt, sampleAt.UnixMilli())
+				value := Value(series.Counter, device, i, sampleAt)
+				if samplesPerSeries > 1 {
+					value = burstValue(series.Counter, device, i, sampleAt)
+				}
+				writePromSample(&out, metricName, deviceName, series.Counter, device, i, sampleAt, sampleAt.UnixMilli(), value)
 			}
 		}
 	}
 	return out.String()
 }
 
-func writePromSample(out *strings.Builder, metricName, deviceName string, kind series.Kind, device, index int, at time.Time, stamp int64) {
+func burstValue(kind series.Kind, device, index int, at time.Time) float64 {
+	x := uint64(at.UnixNano()) ^ uint64(device+1)*0x9e3779b97f4a7c15 ^ uint64(index+1)*0xbf58476d1ce4e5b9
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	x ^= x >> 31
+	noise := float64(x%1000) / 1000
+	if kind == series.Counter {
+		return float64(device*100000+index*100) + float64(at.UnixMilli()) + noise
+	}
+	return float64(x%1000000) / 100
+}
+
+func writePromSample(out *strings.Builder, metricName, deviceName string, kind series.Kind, device, index int, at time.Time, stamp int64, value float64) {
 	unit := "ratio"
 	if kind == series.Counter {
 		unit = "items"
@@ -115,7 +138,7 @@ func writePromSample(out *strings.Builder, metricName, deviceName string, kind s
 	out.WriteString(`",homemonitor_unit="`)
 	out.WriteString(unit)
 	out.WriteString(`"} `)
-	out.WriteString(strconv.FormatFloat(Value(kind, device, index, at), 'g', -1, 64))
+	out.WriteString(strconv.FormatFloat(value, 'g', -1, 64))
 	out.WriteByte(' ')
 	out.WriteString(strconv.FormatInt(stamp, 10))
 	out.WriteByte('\n')

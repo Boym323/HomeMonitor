@@ -43,12 +43,32 @@ func TestPrometheusBurstUsesDistinctActualTimestamps(t *testing.T) {
 		t.Fatalf("got %d burst samples, want 8", len(lines))
 	}
 	seen := make(map[string]bool)
+	gaugeValues := make(map[string]bool)
 	for _, line := range lines[:4] {
 		parts := strings.Fields(line)
 		if len(parts) != 3 || seen[parts[2]] {
 			t.Fatalf("burst sample timestamp missing or duplicated: %q", line)
 		}
 		seen[parts[2]] = true
+		gaugeValues[parts[1]] = true
+	}
+	if len(gaugeValues) != 4 {
+		t.Fatalf("capacity burst values should not gain repeat-value compression: got %d distinct values", len(gaugeValues))
+	}
+	previous := 0.0
+	for i, line := range lines[4:] {
+		parts := strings.Fields(line)
+		if len(parts) != 3 {
+			t.Fatalf("invalid counter burst sample %q", line)
+		}
+		value, err := strconv.ParseFloat(parts[1], 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i > 0 && value <= previous {
+			t.Fatalf("capacity burst counter is not increasing: previous=%g current=%g", previous, value)
+		}
+		previous = value
 	}
 	if got := lines[3]; !strings.HasSuffix(got, " "+strconv.FormatInt(at.UnixMilli(), 10)) {
 		t.Fatalf("last burst timestamp %q does not match actual scrape time", got)
