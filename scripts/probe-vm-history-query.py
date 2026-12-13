@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Measure day/year HomeMonitor graph queries over a disposable raw history fixture."""
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+from urllib.parse import urlencode
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+
+MIN_FREE_BYTES = 2 * 1024**3
+SERIES = 4
+DAILY_HISTORY_DAYS = 365
+DAY_SAMPLES = 288
+REPETITIONS = 15
+MAX_RESPONSE_BYTES = 8 << 20
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, new_url):
+        return None
+
+
+def open_local(request: Request, timeout: float = 10):
+    return build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=timeout)
+
+
+def request_bytes(url: str, data: bytes | None = None, content_type: str | None = None) -> bytes:
+    headers = {"Content-Type": content_type} if content_type else {}
+    try:
+        with open_local(Request(url, data=data, headers=headers)) as response:
+            body = response.read(MAX_RESPONSE_BYTES + 1)
+    except HTTPError as exc:
+        detail = exc.read(2048).decode("utf-8", errors="replace")
+        raise RuntimeError(f"probe endpoint returned HTTP {exc.code}: {detail}") from exc
+    if len(body) > MAX_RESPONSE_BYTES:
+        raise RuntimeError("probe response exceeded 8 MiB")
+    return body
+
+
+def free_bytes(path: Path) -> int:
+    usage = shutil.disk_usage(path)
+    if usage.free < MIN_FREE_BYTES + (64 << 20):
+        raise RuntimeError("probe stopped to preserve the 2 GiB free-space reserve")
+    return usage.free
+
+
+def reserve_ports() -> tuple[int, int]:
+    with socket.socket() as first, socket.socket() as second:
+        first.bind(("127.0.0.1", 0))
+        second.bind(("127.0.0.1", 0))
+        return first.getsockname()[1], second.getsockname()[1]
+
+
+def digest(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def percentile(values: list[float], p: float) -> float:
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, math.ceil(len(ordered) * p) - 1)]
+
+
+def stop(process: subprocess.Popen | None) -> None:
+    if process is None or process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+
+
+def cgroup_stats() -> dict[str, int] | None:
+    try:
+        path = None
+        for line in Path("/proc/self/cgroup").read_text().splitlines():
+            hierarchy, controllers, group = line.split(":", 2)
+            if hierarchy == "0" and controllers == "":
+                path = Path("/sys/fs/cgroup") / group.lstrip("/")
+                break
+        if path is None or (path / "memory.max").read_text().strip() != str(512 << 20):
+            return None
+        return {
+            "memory_max_bytes": 512 << 20,
+            "memory_peak_bytes": int((path / "memory.peak").read_text().strip()),
+            "cpu_usage_usec": int(next(line.split()[1] for line in (path / "cpu.stat").read_text().splitlines() if line.startswith("usage_usec "))),
+        }
+    except (OSError, ValueError, StopIteration):
+        return None
+
+
+def make_history(metric: str, device: str, start_day: int, end_day: int, end_seconds: int):
+    """One observation/day for 365 days plus five-minute samples for the latest day."""
+    chunks: list[bytes] = []
+    for series in range(SERIES):
+        labels = f'device="{device}",homemonitor_kind="gauge",homemonitor_unit="units",series="{series:02d}"'
+        for day in range(start_day - 1, end_day):
+            if day == end_day - 1:
+                continue
+            timestamp = day * 86400 + 12 * 3600
+            value = (series + (day % 17)) % 101
+            chunks.append(f"{metric}{{{labels}}} {value} {timestamp * 1000}\n".encode())
+        current_midnight = (end_day - 1) * 86400
+        for offset in range(0, DAY_SAMPLES * 300, 300):
+            timestamp = current_midnight + offset
+            if timestamp > end_seconds:
+                break
+            value = (series + offset // 300) % 101
+            chunks.append(f"{metric}{{{labels}}} {value} {timestamp * 1000}\n".encode())
+    for index in range(0, len(chunks), 4000):
+        yield b"".join(chunks[index:index + 4000])
+
+
+def validate_graph(body: bytes, expected_series: int, min_points: int) -> dict:
+    data = json.loads(body)
+    rows = data.get("data", {}).get("result")
+    if data.get("status") != "success" or not isinstance(rows, list) or len(rows) != expected_series:
+        raise ValueError(f"graph returned unexpected status or series count: {data.get('status')}, {len(rows) if isinstance(rows, list) else 'invalid'}")
+    series_ids = [row.get("metric", {}).get("series") for row in rows]
+    if len(set(series_ids)) != expected_series or None in series_ids:
+        raise ValueError("graph returned duplicate or missing series identities")
+    stat_points = {name: 0 for name in ("min", "avg", "max")}
+    for row in rows:
+        for name in stat_points:
+            points = row.get(name)
+            if not isinstance(points, list) or len(points) < min_points:
+                raise ValueError(f"graph {name} has fewer than {min_points} aligned points")
+            observed = sum(1 for point in points if isinstance(point, list) and len(point) == 2 and point[1] is not None)
+            if observed < min_points:
+                raise ValueError(f"graph {name} has fewer than {min_points} non-null points for a series")
+            stat_points[name] += observed
+    if not all(stat_points.values()):
+        raise ValueError("graph returned no non-null statistic points")
+    return {"series": len(rows), "non_null_points_by_stat": stat_points, "response_bytes": len(body)}
+
+
+def run(args) -> dict:
+    vm_binary = Path(args.vm_binary).resolve()
+    repo = Path(args.repo_root).resolve()
+    root = Path(args.temp_root).resolve()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    disk_before = free_bytes(root)
+    if not vm_binary.is_file() or not os.access(vm_binary, os.X_OK):
+        raise ValueError("VictoriaMetrics executable is missing")
+    with tempfile.TemporaryDirectory(prefix="hm-history-query-", dir=root) as temporary:
+        work = Path(temporary)
+        os.chmod(work, 0o700)
+        data_dir = work / "vm-data"
+        data_dir.mkdir(mode=0o700)
+        vm_port, api_port = reserve_ports()
+        vm_url = f"http://127.0.0.1:{vm_port}"
+        api_url = f"http://127.0.0.1:{api_port}"
+        version = subprocess.run([str(vm_binary), "-version"], capture_output=True, text=True, timeout=15, check=True).stdout.strip()
+        vm_args = [str(vm_binary), f"-storageDataPath={data_dir}", f"-httpListenAddr=127.0.0.1:{vm_port}",
+                   "-retentionPeriod=2y", "-memory.allowedPercent=10", "-search.maxMemoryPerQuery=64MiB",
+                   "-search.maxResponseSeries=200", "-search.maxPointsPerTimeseries=1500",
+                   "-search.maxConcurrentRequests=4", "-search.latencyOffset=30s", "-search.disableCache"]
+        log_file = (work / "vm.log").open("wb")
+        vm = subprocess.Popen(vm_args, stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True)
+        api = None
+        try:
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if vm.poll() is not None:
+                    raise RuntimeError("disposable VictoriaMetrics exited before readiness")
+                try:
+                    request_bytes(vm_url + "/health")
+                    break
+                except Exception:
+                    time.sleep(0.25)
+            else:
+                raise TimeoutError("disposable VictoriaMetrics did not become ready")
+
+            end_day = int(time.time()) // 86400
+            # Query complete UTC days ending at today's midnight, leaving the
+            # active live day outside the historical fixture.
+            end_seconds = end_day * 86400
+            start_day = end_day - DAILY_HISTORY_DAYS
+            metric = "hm_history_gauge_" + format(time.time_ns() & 0xFFFFFF, "06x")
+            device = "synthetic-history"
+            sample_count = 0
+            for payload in make_history(metric, device, start_day, end_day, end_seconds):
+                free_bytes(root)
+                request_bytes(vm_url + "/api/v1/import/prometheus", payload, "text/plain; version=0.0.4")
+                sample_count += payload.count(b"\n")
+
+            binary = work / "homemonitor"
+            build = subprocess.run(["go", "build", "-o", str(binary), "./cmd/homemonitor"], cwd=repo,
+                                   capture_output=True, text=True, timeout=120, check=False)
+            if build.returncode:
+                raise RuntimeError("HomeMonitor API build failed")
+            hm_hash = digest(binary)
+            hm_version = subprocess.run(["go", "version", "-m", str(binary)], capture_output=True, text=True,
+                                        timeout=15, check=True).stdout
+            revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True,
+                                      timeout=10, check=True).stdout.strip()
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8",
+                   "HOMEMONITOR_PROCESS_MODE": "api", "HOMEMONITOR_LISTEN_ADDR": f"127.0.0.1:{api_port}",
+                   "HOMEMONITOR_VICTORIA_URL": vm_url, "HOMEMONITOR_WEB_DIR": str(work)}
+            api_log = (work / "api.log").open("wb")
+            api = subprocess.Popen([str(binary)], cwd=repo, env=env, stdout=api_log, stderr=subprocess.STDOUT,
+                                   start_new_session=True)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if api.poll() is not None:
+                    raise RuntimeError("HomeMonitor API exited before readiness")
+                try:
+                    request_bytes(api_url + "/healthz")
+                    break
+                except Exception:
+                    time.sleep(0.2)
+            else:
+                raise TimeoutError("HomeMonitor API did not become ready")
+
+            # The dataset is historical backfill; wait beyond VM's query visibility offset.
+            time.sleep(31)
+            end = datetime.fromtimestamp(end_seconds, timezone.utc)
+            year_start = datetime.fromtimestamp(start_day * 86400, timezone.utc)
+            day_start = datetime.fromtimestamp((end_day - 1) * 86400, timezone.utc)
+            queries = {
+                "day": (day_start, end, DAY_SAMPLES + 1, DAY_SAMPLES),
+                "year": (year_start, end, DAILY_HISTORY_DAYS, DAILY_HISTORY_DAYS),
+            }
+            latencies: dict[str, list[float]] = {name: [] for name in queries}
+            summaries = {}
+            for name, (start, stop_at, width, minimum_points) in queries.items():
+                params = urlencode({"metric": metric, "device": device, "from": start.isoformat().replace("+00:00", "Z"),
+                                    "to": stop_at.isoformat().replace("+00:00", "Z"), "width": str(width), "kind": "gauge"})
+                last = None
+                for iteration in range(REPETITIONS):
+                    before = time.perf_counter()
+                    last = request_bytes(api_url + "/api/v1/metrics?" + params)
+                    latencies[name].append(time.perf_counter() - before)
+                    summary = validate_graph(last, SERIES, minimum_points)
+                    if iteration == REPETITIONS - 1:
+                        summaries[name] = summary
+
+            return {
+                "status": "pass", "synthetic": True, "stream_aggregation": False,
+                "workload": {"series": SERIES, "days_of_raw_history": DAILY_HISTORY_DAYS,
+                             "samples": sample_count, "latest_day_period_seconds": 300,
+                             "year_points_per_series_minimum": DAILY_HISTORY_DAYS,
+                             "repetitions_per_query": REPETITIONS},
+                "queries": {name: {"p50_seconds": sorted(values)[len(values)//2],
+                                    "p95_seconds": percentile(values, 0.95), "requests": len(values),
+                                    **summaries[name]} for name, values in latencies.items()},
+                "environment": {"victoria_metrics_version": version, "victoria_metrics_sha256": digest(vm_binary),
+                                "homemonitor_commit": revision, "homemonitor_sha256": hm_hash,
+                                "homemonitor_build_metadata": hm_version.strip(),
+                                "historical_backfill_cache_disabled": True,
+                                "cgroup": cgroup_stats(), "free_bytes_before": disk_before,
+                                "free_bytes_after": free_bytes(root)},
+                "limitations": ["One device and four series only; does not establish full 9,600-series system load or A/B/C performance.",
+                                "Synthetic one-sample-per-day history is used outside the latest day; physical host I/O is unavailable."],
+            }
+        finally:
+            stop(api)
+            stop(vm)
+            log_file.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--vm-binary", default="/usr/local/bin/victoria-metrics-prod")
+    parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[1]))
+    parser.add_argument("--temp-root", default="/var/tmp")
+    args = parser.parse_args()
+    try:
+        print(json.dumps(run(args), sort_keys=True))
+    except Exception as exc:
+        parser.exit(1, f"history query probe failed: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
