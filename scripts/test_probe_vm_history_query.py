@@ -4,6 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("probe-vm-history-query.py")
@@ -12,6 +13,7 @@ if SPEC is None or SPEC.loader is None:
     raise RuntimeError("could not load historical query probe")
 PROBE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PROBE)
+TEST_SERIES = 4
 
 
 class HistoryFixtureTest(unittest.TestCase):
@@ -19,31 +21,61 @@ class HistoryFixtureTest(unittest.TestCase):
         start_day = 100
         end_day = start_day + PROBE.DAILY_HISTORY_DAYS
         end_seconds = end_day * 86400
-        lines = [line for batch in PROBE.make_history("metric", "device", start_day, end_day, end_seconds)
+        devices = 2
+        series_per_device = 4
+        day_samples = 3
+        lines = [line for batch in PROBE.make_history(start_day, end_day, end_seconds, devices=devices,
+                                                       series_per_device=series_per_device, day_samples=day_samples,
+                                                       batch_samples=17)
                  for line in batch.decode().splitlines()]
-        self.assertEqual(len(lines), PROBE.SERIES * (PROBE.DAILY_HISTORY_DAYS + PROBE.DAY_SAMPLES))
-        for series in range(PROBE.SERIES):
-            selected = [line for line in lines if f'series="{series:02d}"' in line]
-            self.assertEqual(len(selected), PROBE.DAILY_HISTORY_DAYS + PROBE.DAY_SAMPLES)
+        self.assertEqual(len(lines), devices * series_per_device * (PROBE.DAILY_HISTORY_DAYS + day_samples))
+        groups = {}
+        for line in lines:
+            metric_labels = line.split(" ", 1)[0]
+            groups.setdefault(metric_labels, []).append(line)
+        self.assertEqual(len(groups), devices * series_per_device)
+        for selected in groups.values():
+            self.assertEqual(len(selected), PROBE.DAILY_HISTORY_DAYS + day_samples)
             timestamps = [int(line.rsplit(" ", 1)[1]) for line in selected]
             self.assertEqual(len(timestamps), len(set(timestamps)))
             self.assertTrue(any(timestamp == (end_day - 1) * 86400 * 1000 for timestamp in timestamps))
+        self.assertEqual(PROBE.ACTIVE_SERIES, 9600)
+        self.assertEqual(PROBE.ACTIVE_SERIES / 60, 160)
+
+    def test_series_inventory_requires_all_expected_device_metric_pairs(self):
+        rows = [
+            {"device": f"synthetic-{device:02d}", "__name__": f"hm_history_{kind}_{'total_' if kind == 'counter' else ''}{series:03d}"}
+            for device in range(PROBE.DEVICES)
+            for kind in ("gauge", "counter")
+            for series in range(PROBE.SERIES_PER_DEVICE // 2)
+        ]
+        response = json.dumps({"status": "success", "data": rows}).encode()
+        with patch.object(PROBE, "request_bytes", return_value=response):
+            self.assertEqual(PROBE.verify_active_series("http://127.0.0.1:8428"), {
+                "series": 9600, "devices": 24, "series_per_device": 400,
+            })
+
+    def test_series_inventory_rejects_missing_device_series(self):
+        response = json.dumps({"status": "success", "data": []}).encode()
+        with patch.object(PROBE, "request_bytes", return_value=response):
+            with self.assertRaisesRegex(ValueError, "active-series mismatch"):
+                PROBE.verify_active_series("http://127.0.0.1:8428")
 
     def test_graph_validation_requires_each_stat_to_have_aligned_points(self):
         rows = []
-        for series in range(PROBE.SERIES):
+        for series in range(TEST_SERIES):
             rows.append({"metric": {"series": str(series)}, **{
                 stat: [[index, str(index)] for index in range(3)] for stat in ("min", "avg", "max")
             }})
-        result = PROBE.validate_graph(json.dumps({"status": "success", "data": {"result": rows}}).encode(), 4, 3)
-        self.assertEqual(result["series"], 4)
-        self.assertEqual(result["non_null_points_by_stat"], {"min": 12, "avg": 12, "max": 12})
+        result = PROBE.validate_graph(json.dumps({"status": "success", "data": {"result": rows}}).encode(), TEST_SERIES, 3)
+        self.assertEqual(result["series"], TEST_SERIES)
+        self.assertEqual(result["non_null_points_by_stat"], {"min": TEST_SERIES * 3, "avg": TEST_SERIES * 3, "max": TEST_SERIES * 3})
 
     def test_graph_validation_rejects_too_few_points(self):
         rows = [{"metric": {"series": str(series)}, **{stat: [[0, "1"]] for stat in ("min", "avg", "max")}}
-                for series in range(PROBE.SERIES)]
+                for series in range(TEST_SERIES)]
         with self.assertRaisesRegex(ValueError, "fewer than 2"):
-            PROBE.validate_graph(json.dumps({"status": "success", "data": {"result": rows}}).encode(), 4, 2)
+            PROBE.validate_graph(json.dumps({"status": "success", "data": {"result": rows}}).encode(), TEST_SERIES, 2)
 
     def test_graph_validation_rejects_missing_series(self):
         with self.assertRaisesRegex(ValueError, "unexpected status or series count"):
@@ -52,18 +84,18 @@ class HistoryFixtureTest(unittest.TestCase):
     def test_graph_validation_rejects_duplicate_series_identity(self):
         rows = [{"metric": {"series": "same"}, **{
             stat: [[index, "1"] for index in range(2)] for stat in ("min", "avg", "max")
-        }} for _ in range(PROBE.SERIES)]
+        }} for _ in range(TEST_SERIES)]
         body = json.dumps({"status": "success", "data": {"result": rows}}).encode()
         with self.assertRaisesRegex(ValueError, "duplicate or missing series identities"):
-            PROBE.validate_graph(body, PROBE.SERIES, 2)
+            PROBE.validate_graph(body, TEST_SERIES, 2)
 
     def test_graph_validation_rejects_nulls_with_incomplete_history(self):
         rows = [{"metric": {"series": str(series)}, **{
             stat: [[0, "1"], [1, None]] for stat in ("min", "avg", "max")
-        }} for series in range(PROBE.SERIES)]
+        }} for series in range(TEST_SERIES)]
         body = json.dumps({"status": "success", "data": {"result": rows}}).encode()
         with self.assertRaisesRegex(ValueError, "non-null points"):
-            PROBE.validate_graph(body, PROBE.SERIES, 2)
+            PROBE.validate_graph(body, TEST_SERIES, 2)
 
 
 if __name__ == "__main__":

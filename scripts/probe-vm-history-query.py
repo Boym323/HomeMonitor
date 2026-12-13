@@ -19,11 +19,16 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 
 MIN_FREE_BYTES = 2 * 1024**3
-SERIES = 4
+DEVICES = 24
+SERIES_PER_DEVICE = 400
+ACTIVE_SERIES = DEVICES * SERIES_PER_DEVICE
 DAILY_HISTORY_DAYS = 365
-DAY_SAMPLES = 288
+DAY_SAMPLES = 1440
+DAY_GRAPH_POINTS = 24 * 60 // 5 + 1
+IMPORT_BATCH_SAMPLES = 20000
 REPETITIONS = 15
 MAX_RESPONSE_BYTES = 8 << 20
+QUERY_SERIES = 1
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -105,26 +110,43 @@ def cgroup_stats() -> dict[str, int] | None:
         return None
 
 
-def make_history(metric: str, device: str, start_day: int, end_day: int, end_seconds: int):
-    """One observation/day for 365 days plus five-minute samples for the latest day."""
-    chunks: list[bytes] = []
-    for series in range(SERIES):
-        labels = f'device="{device}",homemonitor_kind="gauge",homemonitor_unit="units",series="{series:02d}"'
-        for day in range(start_day - 1, end_day):
-            if day == end_day - 1:
-                continue
-            timestamp = day * 86400 + 12 * 3600
-            value = (series + (day % 17)) % 101
-            chunks.append(f"{metric}{{{labels}}} {value} {timestamp * 1000}\n".encode())
-        current_midnight = (end_day - 1) * 86400
-        for offset in range(0, DAY_SAMPLES * 300, 300):
-            timestamp = current_midnight + offset
-            if timestamp > end_seconds:
-                break
-            value = (series + offset // 300) % 101
-            chunks.append(f"{metric}{{{labels}}} {value} {timestamp * 1000}\n".encode())
-    for index in range(0, len(chunks), 4000):
-        yield b"".join(chunks[index:index + 4000])
+def make_history(start_day: int, end_day: int, end_seconds: int, *, devices: int = DEVICES,
+                 series_per_device: int = SERIES_PER_DEVICE, day_samples: int = DAY_SAMPLES,
+                 batch_samples: int = IMPORT_BATCH_SAMPLES):
+    """Create 365 daily observations and one complete minute-sampled day per series."""
+    if series_per_device <= 0 or series_per_device % 2 or day_samples <= 0 or batch_samples <= 0:
+        raise ValueError("history fixture dimensions must be positive and series count even")
+    gauge_count = series_per_device // 2
+    lines: list[bytes] = []
+    for device_index in range(devices):
+        device = f"synthetic-{device_index:02d}"
+        for series in range(series_per_device):
+            kind = "gauge" if series < gauge_count else "counter"
+            metric_index = series if kind == "gauge" else series - gauge_count
+            metric = f"hm_history_{kind}_{'total_' if kind == 'counter' else ''}{metric_index:03d}"
+            labels = f'device="{device}",homemonitor_kind="{kind}",homemonitor_unit="units"'
+            for day in range(start_day - 1, end_day):
+                if day == end_day - 1:
+                    continue
+                timestamp = day * 86400 + 12 * 3600
+                day_index = day - start_day + 1
+                value = (metric_index + day_index) % 101 if kind == "gauge" else day_index * day_samples
+                lines.append(f"{metric}{{{labels}}} {value} {timestamp * 1000}\n".encode())
+                if len(lines) >= batch_samples:
+                    yield b"".join(lines)
+                    lines.clear()
+            current_midnight = (end_day - 1) * 86400
+            for minute in range(day_samples):
+                timestamp = current_midnight + minute * 60
+                if timestamp > end_seconds:
+                    break
+                value = (metric_index + minute) % 101 if kind == "gauge" else (DAILY_HISTORY_DAYS * day_samples) + minute
+                lines.append(f"{metric}{{{labels}}} {value} {timestamp * 1000}\n".encode())
+                if len(lines) >= batch_samples:
+                    yield b"".join(lines)
+                    lines.clear()
+    if lines:
+        yield b"".join(lines)
 
 
 def validate_graph(body: bytes, expected_series: int, min_points: int) -> dict:
@@ -132,8 +154,8 @@ def validate_graph(body: bytes, expected_series: int, min_points: int) -> dict:
     rows = data.get("data", {}).get("result")
     if data.get("status") != "success" or not isinstance(rows, list) or len(rows) != expected_series:
         raise ValueError(f"graph returned unexpected status or series count: {data.get('status')}, {len(rows) if isinstance(rows, list) else 'invalid'}")
-    series_ids = [row.get("metric", {}).get("series") for row in rows]
-    if len(set(series_ids)) != expected_series or None in series_ids:
+    series_ids = [json.dumps(row.get("metric"), sort_keys=True) for row in rows]
+    if any(identity == "null" for identity in series_ids) or len(set(series_ids)) != expected_series:
         raise ValueError("graph returned duplicate or missing series identities")
     stat_points = {name: 0 for name in ("min", "avg", "max")}
     for row in rows:
@@ -148,6 +170,30 @@ def validate_graph(body: bytes, expected_series: int, min_points: int) -> dict:
     if not all(stat_points.values()):
         raise ValueError("graph returned no non-null statistic points")
     return {"series": len(rows), "non_null_points_by_stat": stat_points, "response_bytes": len(body)}
+
+
+def verify_active_series(vm_url: str) -> dict[str, int]:
+    selector = '{__name__=~"hm_history_.*"}'
+    body = request_bytes(vm_url + "/api/v1/series?" + urlencode({"match[]": selector}))
+    result = json.loads(body)
+    rows = result.get("data") if result.get("status") == "success" else None
+    if not isinstance(rows, list):
+        raise ValueError("VictoriaMetrics returned an invalid active-series response")
+    identities = {(row.get("device"), row.get("__name__")) for row in rows if isinstance(row, dict)}
+    expected = {
+        (f"synthetic-{device:02d}", f"hm_history_{kind}_{'total_' if kind == 'counter' else ''}{series:03d}")
+        for device in range(DEVICES)
+        for kind in ("gauge", "counter")
+        for series in range(SERIES_PER_DEVICE // 2)
+    }
+    if len(identities) != ACTIVE_SERIES or identities != expected:
+        raise ValueError(f"VictoriaMetrics active-series mismatch: observed {len(identities)}, expected {ACTIVE_SERIES}")
+    per_device: dict[str, int] = {}
+    for device, _ in identities:
+        per_device[device] = per_device.get(device, 0) + 1
+    if len(per_device) != DEVICES or any(count != SERIES_PER_DEVICE for count in per_device.values()):
+        raise ValueError("VictoriaMetrics did not retain 400 series for each synthetic device")
+    return {"series": len(identities), "devices": len(per_device), "series_per_device": SERIES_PER_DEVICE}
 
 
 def run(args) -> dict:
@@ -192,13 +238,17 @@ def run(args) -> dict:
             # active live day outside the historical fixture.
             end_seconds = end_day * 86400
             start_day = end_day - DAILY_HISTORY_DAYS
-            metric = "hm_history_gauge_" + format(time.time_ns() & 0xFFFFFF, "06x")
-            device = "synthetic-history"
+            metric = "hm_history_gauge_000"
+            device = "synthetic-00"
             sample_count = 0
-            for payload in make_history(metric, device, start_day, end_day, end_seconds):
+            for payload in make_history(start_day, end_day, end_seconds):
                 free_bytes(root)
                 request_bytes(vm_url + "/api/v1/import/prometheus", payload, "text/plain; version=0.0.4")
                 sample_count += payload.count(b"\n")
+            expected_samples = ACTIVE_SERIES * (DAILY_HISTORY_DAYS + DAY_SAMPLES)
+            if sample_count != expected_samples:
+                raise ValueError(f"fixture generated {sample_count} samples; expected {expected_samples}")
+            series_summary = verify_active_series(vm_url)
 
             binary = work / "homemonitor"
             build = subprocess.run(["go", "build", "-o", str(binary), "./cmd/homemonitor"], cwd=repo,
@@ -234,7 +284,7 @@ def run(args) -> dict:
             year_start = datetime.fromtimestamp(start_day * 86400, timezone.utc)
             day_start = datetime.fromtimestamp((end_day - 1) * 86400, timezone.utc)
             queries = {
-                "day": (day_start, end, DAY_SAMPLES + 1, DAY_SAMPLES),
+                "day": (day_start, end, DAY_SAMPLES + 1, DAY_GRAPH_POINTS),
                 "year": (year_start, end, DAILY_HISTORY_DAYS, DAILY_HISTORY_DAYS),
             }
             latencies: dict[str, list[float]] = {name: [] for name in queries}
@@ -247,14 +297,21 @@ def run(args) -> dict:
                     before = time.perf_counter()
                     last = request_bytes(api_url + "/api/v1/metrics?" + params)
                     latencies[name].append(time.perf_counter() - before)
-                    summary = validate_graph(last, SERIES, minimum_points)
+                    summary = validate_graph(last, QUERY_SERIES, minimum_points)
                     if iteration == REPETITIONS - 1:
                         summaries[name] = summary
 
             return {
                 "status": "pass", "synthetic": True, "stream_aggregation": False,
-                "workload": {"series": SERIES, "days_of_raw_history": DAILY_HISTORY_DAYS,
-                             "samples": sample_count, "latest_day_period_seconds": 300,
+                "workload": {"devices": DEVICES, "series": ACTIVE_SERIES, "samples": sample_count,
+                             "verified_stored_series": series_summary,
+                             "series_per_device": SERIES_PER_DEVICE,
+                             "samples_per_series": DAILY_HISTORY_DAYS + DAY_SAMPLES,
+                             "days_of_raw_history": DAILY_HISTORY_DAYS,
+                             "samples_per_series_on_latest_day": DAY_SAMPLES,
+                             "latest_day_period_seconds": 60,
+                             "query_series": QUERY_SERIES,
+                             "expected_latest_day_samples_per_second": ACTIVE_SERIES / 60,
                              "year_points_per_series_minimum": DAILY_HISTORY_DAYS,
                              "repetitions_per_query": REPETITIONS},
                 "queries": {name: {"p50_seconds": sorted(values)[len(values)//2],
@@ -266,7 +323,7 @@ def run(args) -> dict:
                                 "historical_backfill_cache_disabled": True,
                                 "cgroup": cgroup_stats(), "free_bytes_before": disk_before,
                                 "free_bytes_after": free_bytes(root)},
-                "limitations": ["One device and four series only; does not establish full 9,600-series system load or A/B/C performance.",
+                "limitations": ["All 9,600 series are loaded, but each API request selects one device and one metric; this is not a full A/B/C performance comparison.",
                                 "Synthetic one-sample-per-day history is used outside the latest day; physical host I/O is unavailable."],
             }
         finally:
