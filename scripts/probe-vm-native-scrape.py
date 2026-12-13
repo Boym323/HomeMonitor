@@ -220,7 +220,7 @@ def main() -> int:
         if parity_result["samples"] != expected_samples:
             raise ValueError("native scrape raw export sample count differs from fixture scrape count")
 
-        build_info = subprocess.run(["go", "version", "-m", str(fixture_binary)], capture_output=True, text=True, timeout=15, check=True).stdout.strip()
+        build_info = subprocess.run(["/usr/local/go/bin/go", "version", "-m", str(fixture_binary)], capture_output=True, text=True, timeout=15, check=True).stdout.strip()
         source_commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
         vm_version = subprocess.run([str(vm_binary), "-version"], capture_output=True, text=True, check=True).stdout.strip()
         result = {
