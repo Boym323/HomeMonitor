@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one complete synthetic HomeMonitor queue-to-VictoriaMetrics parity cycle."""
+"""Run a complete synthetic HomeMonitor queue-to-VictoriaMetrics raw parity probe."""
 
 import argparse
 from datetime import datetime, timezone
@@ -81,14 +81,21 @@ def expected_series() -> dict[tuple[str, str], tuple[str, str, int]]:
 def parse_and_verify_export(data: bytes, report: dict) -> dict:
     expected = expected_series()
     first_times = report["first_collection_times_utc"]
-    if len(first_times) != DEVICES:
-        raise ValueError("queue report does not include one first collection timestamp per device")
+    last_times = report["last_collection_times_utc"]
+    calls_by_device = report["collection_calls_by_device"]
+    if len(first_times) != DEVICES or len(last_times) != DEVICES or len(calls_by_device) != DEVICES:
+        raise ValueError("queue report does not include first/last timestamps and calls for every device")
     expected_times = {}
     for device_name, raw in first_times.items():
         at = datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc)
         expected_times[device_name] = int(at.timestamp() * 1000)
+    last_expected_times = {
+        device_name: int(datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc).timestamp() * 1000)
+        for device_name, raw in last_times.items()
+    }
 
     seen = set()
+    timestamps_by_device = {}
     matched_points = 0
     for line in data.splitlines():
         if not line:
@@ -115,22 +122,30 @@ def parse_and_verify_export(data: bytes, report: dict) -> dict:
             raise ValueError(f"series labels differ from the fixture contract for {device}/{metric}")
         timestamps = record.get("timestamps")
         values = record.get("values")
-        if not isinstance(timestamps, list) or not isinstance(values, list) or len(timestamps) != 1 or len(values) != 1:
-            raise ValueError("full-profile one-cycle export has missing or duplicate points")
-        timestamp = timestamps[0]
-        if type(timestamp) is not int or timestamp != expected_times.get(device):
-            raise ValueError(f"sample timestamp differs from the collector time for {device}/{metric}")
-        try:
-            value = float(values[0])
-        except (TypeError, ValueError) as exc:
-            raise ValueError("VictoriaMetrics export contains a non-numeric sample") from exc
-        wanted = expected_value(kind, int(device[-2:]) - 1, index, timestamp)
-        if not math.isfinite(value) or value != wanted:
-            raise ValueError(f"sample value differs from the fixture contract for {device}/{metric}")
-        matched_points += 1
+        expected_count = calls_by_device.get(device)
+        if (type(expected_count) is not int or expected_count < 1 or not isinstance(timestamps, list)
+                or not isinstance(values, list) or len(timestamps) != expected_count or len(values) != expected_count):
+            raise ValueError(f"raw export has missing or duplicate points for {device}/{metric}")
+        if any(type(timestamp) is not int for timestamp in timestamps) or timestamps != sorted(set(timestamps)):
+            raise ValueError(f"raw export contains duplicate or invalid timestamps for {device}/{metric}")
+        if timestamps[0] != expected_times.get(device) or timestamps[-1] != last_expected_times.get(device):
+            raise ValueError(f"sample timestamps differ from the collector run times for {device}/{metric}")
+        previous = timestamps_by_device.setdefault(device, timestamps)
+        if previous != timestamps:
+            raise ValueError(f"series timestamps differ within device {device}")
+        for timestamp, raw_value in zip(timestamps, values, strict=True):
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("VictoriaMetrics export contains a non-numeric sample") from exc
+            wanted = expected_value(kind, int(device[-2:]) - 1, index, timestamp)
+            if not math.isfinite(value) or value != wanted:
+                raise ValueError(f"sample value differs from the fixture contract for {device}/{metric}")
+            matched_points += 1
 
-    if len(seen) != EXPECTED_SAMPLES or matched_points != EXPECTED_SAMPLES:
-        raise ValueError(f"raw export has {matched_points} samples; expected exactly {EXPECTED_SAMPLES}")
+    expected_points = sum(calls_by_device.values()) * (GAUGES + COUNTERS)
+    if len(seen) != EXPECTED_SAMPLES or matched_points != expected_points or expected_points != report.get("samples_collected"):
+        raise ValueError(f"raw export has {matched_points} samples; expected exactly {expected_points}")
     return {"series": len(seen), "samples": matched_points, "labels_timestamps_values_equal": True, "duplicates": 0}
 
 
@@ -154,6 +169,8 @@ def run(args) -> dict:
     work_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if free_bytes(work_parent) < MIN_FREE_BYTES:
         raise ValueError("at least 2 GiB must remain free before starting the isolated parity probe")
+    if args.cycles < 1 or args.cycles > 6:
+        raise ValueError("cycles must be between 1 and 6 for this short correctness probe")
 
     with tempfile.TemporaryDirectory(prefix="hm-raw-parity-", dir=work_parent) as raw_work:
         work = Path(raw_work)
@@ -208,20 +225,26 @@ def run(args) -> dict:
                 "--devices", str(DEVICES), "--gauges", str(GAUGES), "--counters", str(COUNTERS),
                 "--interval", "60s", "--collection-timeout", "30s", "--drain-timeout", "30s",
             ]
-            queue_result = subprocess.run(queue_args, capture_output=True, text=True, timeout=90, check=False)
+            run_seconds = 0
+            if args.cycles > 1:
+                run_seconds = (args.cycles - 1) * 60 + 30
+                queue_args.extend(["--run-for", f"{run_seconds}s"])
+            queue_result = subprocess.run(queue_args, capture_output=True, text=True, timeout=run_seconds + 90, check=False)
             if queue_result.returncode != 0:
                 raise RuntimeError("HomeMonitor full-profile queue cycle failed")
             report = json.loads(queue_result.stdout.strip().splitlines()[-1])
-            if report.get("samples_collected") != EXPECTED_SAMPLES or report.get("collection_calls") != DEVICES:
-                raise ValueError("HomeMonitor queue did not collect exactly one complete profile cycle")
-            if report.get("stop_reason") != "one_cycle" or report.get("pending_preserved_for_restart"):
+            expected_samples = EXPECTED_SAMPLES * args.cycles
+            if report.get("samples_collected") != expected_samples or report.get("collection_calls") != DEVICES * args.cycles:
+                raise ValueError("HomeMonitor queue collected an unexpected number of full profile cycles")
+            expected_stop = "one_cycle" if args.cycles == 1 else "duration_elapsed"
+            if report.get("stop_reason") != expected_stop or report.get("pending_preserved_for_restart"):
                 raise ValueError("HomeMonitor queue cycle did not finish in a drained state")
             queue_status = report.get("queue", {})
             if (queue_status.get("pending_batches") != 0 or queue_status.get("dropped_batches") != 0
                     or queue_status.get("uncertain") or queue_status.get("last_delivery_error")):
                 raise ValueError("HomeMonitor queue reported pending, dropped, or uncertain data")
-            if any(value != 1 for value in report.get("collection_calls_by_device", {}).values()):
-                raise ValueError("a synthetic device did not complete exactly one collection")
+            if any(value != args.cycles for value in report.get("collection_calls_by_device", {}).values()):
+                raise ValueError("a synthetic device did not complete the expected collection count")
             if any(status.get("missed_runs", 0) != 0 or status.get("queue_saturated", 0) != 0 for status in report.get("scheduler_status", {}).values()):
                 raise ValueError("scheduler reported a missed run or queue saturation")
 
@@ -232,6 +255,10 @@ def run(args) -> dict:
                 datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
                 for value in report["first_collection_times_utc"].values()
             ]
+            observed_times.extend(
+                datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+                for value in report["last_collection_times_utc"].values()
+            )
             export = request_bytes(base, "/api/v1/export", {
                 "match[]": '{__name__=~"hm_bench_.*"}',
                 "start": f"{min(observed_times) - 1:.3f}",
@@ -244,7 +271,7 @@ def run(args) -> dict:
                 raise ValueError("the parity probe would leave less than the required 2 GiB free")
             config = {
                 "profile": {"devices": DEVICES, "gauges_per_device": GAUGES, "counters_per_device": COUNTERS,
-                            "interval": "60s", "collection_cycles": 1},
+                            "interval": "60s", "collection_cycles": args.cycles},
                 "queue_capacity_bytes": 64 * 1024**2,
                 "victoria_metrics_flags": [
                     "-retentionPeriod=1d", "-memory.allowedPercent=10", "-search.maxMemoryPerQuery=64MiB",
@@ -256,7 +283,8 @@ def run(args) -> dict:
             }
             return {
                 "status": "pass", "profile": {"devices": DEVICES, "gauges_per_device": GAUGES, "counters_per_device": COUNTERS,
-                            "active_series": EXPECTED_SAMPLES, "samples_per_cycle": EXPECTED_SAMPLES},
+                            "active_series": EXPECTED_SAMPLES, "collection_cycles": args.cycles,
+                            "samples_per_cycle": EXPECTED_SAMPLES, "samples_total": expected_samples},
                 "parity": parity, "queue": queue_status,
                 "collection": {"run_started_utc": report["run_started_utc"], "run_ended_utc": report["run_ended_utc"],
                                 "calls": report["collection_calls"], "samples": report["samples_collected"],
@@ -282,6 +310,7 @@ def main() -> None:
     parser.add_argument("--vm-binary", default="/usr/local/bin/victoria-metrics-prod", help="VictoriaMetrics executable used for a disposable local instance")
     parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[1]))
     parser.add_argument("--temp-root", default="/var/tmp", help="directory on a filesystem with at least 2 GiB free")
+    parser.add_argument("--cycles", type=int, default=1, help="complete 60-second full-profile cycles (1..6; longer runs belong in the soak harness)")
     args = parser.parse_args()
     try:
         result = run(args)

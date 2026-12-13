@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import unittest
 from unittest.mock import patch
+from datetime import datetime, timezone
 
 
 SCRIPT = Path(__file__).with_name("parity-victoriametrics.py")
@@ -35,9 +36,13 @@ class ExportValidationTest(unittest.TestCase):
         self.profile.start()
         self.addCleanup(self.profile.stop)
         self.timestamp = 1_797_172_800_000
-        self.report = {"first_collection_times_utc": {"synthetic-01": "2026-12-13T14:40:00Z"}}
+        self.report = {
+            "first_collection_times_utc": {"synthetic-01": "2026-12-13T14:40:00Z"},
+            "last_collection_times_utc": {"synthetic-01": "2026-12-13T14:40:00Z"},
+            "collection_calls_by_device": {"synthetic-01": 1},
+            "samples_collected": 2,
+        }
         # Pin the timestamp to the current synthetic fixture time used above.
-        from datetime import datetime, timezone
         self.timestamp = int(datetime.fromisoformat(self.report["first_collection_times_utc"]["synthetic-01"].replace("Z", "+00:00")).astimezone(timezone.utc).timestamp() * 1000)
         self.rows = []
         for metric, (kind, unit, index) in PARITY.expected_series().items():
@@ -56,6 +61,35 @@ class ExportValidationTest(unittest.TestCase):
         result = PARITY.parse_and_verify_export(self.export(), self.report)
         self.assertEqual(result, {"series": 2, "samples": 2, "labels_timestamps_values_equal": True, "duplicates": 0})
 
+    def test_multiple_cycles_require_equal_timestamps_for_every_series(self):
+        second = self.timestamp + 60_000
+        second_time = datetime.fromtimestamp(second / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
+        self.report["last_collection_times_utc"]["synthetic-01"] = second_time
+        self.report["collection_calls_by_device"]["synthetic-01"] = 2
+        self.report["samples_collected"] = 4
+        for row in self.rows:
+            labels = row["metric"]
+            kind = labels["homemonitor_kind"]
+            index = 0
+            row["timestamps"] = [self.timestamp, second]
+            row["values"].append(PARITY.expected_value(kind, 0, index, second))
+        result = PARITY.parse_and_verify_export(self.export(), self.report)
+        self.assertEqual(result["samples"], 4)
+
+    def test_series_with_different_cycle_timestamps_fail(self):
+        second = self.timestamp + 60_000
+        second_time = datetime.fromtimestamp(second / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
+        self.report["last_collection_times_utc"]["synthetic-01"] = second_time
+        self.report["collection_calls_by_device"]["synthetic-01"] = 2
+        self.report["samples_collected"] = 4
+        for row in self.rows:
+            labels = row["metric"]
+            row["timestamps"] = [self.timestamp, second]
+            row["values"].append(PARITY.expected_value(labels["homemonitor_kind"], 0, 0, second))
+        self.rows[1]["timestamps"] = [self.timestamp, second + 1]
+        with self.assertRaisesRegex(ValueError, "timestamp differs|timestamps differ"):
+            PARITY.parse_and_verify_export(self.export(), self.report)
+
     def test_duplicate_series_fails(self):
         with self.assertRaisesRegex(ValueError, "duplicate series"):
             PARITY.parse_and_verify_export(self.export() + self.export().splitlines(keepends=True)[0], self.report)
@@ -72,7 +106,7 @@ class ExportValidationTest(unittest.TestCase):
 
     def test_wrong_timestamp_fails(self):
         self.rows[0]["timestamps"] = [self.timestamp + 1]
-        with self.assertRaisesRegex(ValueError, "timestamp differs"):
+        with self.assertRaisesRegex(ValueError, "timestamps differ"):
             PARITY.parse_and_verify_export(self.export(), self.report)
 
     def test_wrong_value_fails(self):
