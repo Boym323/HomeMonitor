@@ -17,6 +17,11 @@ victoria-metrics-prod \
 
 The retention is a short-test placeholder, not a long-term policy. Apply the same VictoriaMetrics version, retention, aggregation, deduplication, and query limits in every candidate.
 
+Both checked-in scrape configs explicitly set `honor_timestamps: true`, so a
+synthetic target's sample timestamps remain identical across native scraping
+and vmagent. vmagent otherwise uses local scrape timestamps by default; see the
+[v1.93.0 upstream release note](https://docs.victoriametrics.com/victoriametrics/changelog/changelog_2023/#v1-93-0).
+
 ## vmagent with a bounded persistent queue
 
 ```sh
