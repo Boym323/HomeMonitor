@@ -76,7 +76,7 @@ The simplest free-component proposal is VictoriaMetrics Community single-node wi
 
 Prefer official tooling where it covers the job:
 
-- VictoriaMetrics provides config dry-run, `/targets`, `/metrics`, vmagent persistent remote-write queue, Prometheus exposition import, vmalert, and vmbackup/vmrestore.
+- VictoriaMetrics provides config dry-run, `/targets`, `/metrics`, vmagent persistent remote-write queue, Prometheus exposition import, vmalert, and vmbackup/vmrestore. Its built-in caches are a candidate optimization without another service. The rollup result cache can accelerate repeated range queries with the same expression and step, but historical backfills can leave cached results incomplete; test warm-cache behavior and use uncached/reset-cache queries around backfill rather than treating cache output as a completeness signal.
 - `promtool` supports config/rule checks, rule unit tests, TSDB analysis and `promtool tsdb bench write`; it benchmarks Prometheus TSDB, not VictoriaMetrics storage and is not a replacement for a cross-candidate harness.
 - `snmp_exporter` ships an upstream generator for MIB-based modules. Use its generator rather than inventing a MIB parser.
 - `scripts/parity-victoriametrics.py` starts a fresh disposable VictoriaMetrics instance, sends complete 24-device/9,600-series cycles through HomeMonitor's real Scheduler and durable queue, and compares a full raw export by metric, labels, timestamp, and value. It records binary hashes and build metadata. The default short mode supports up to six 60-second cycles. An explicit `--allow-long-soak` enables up to 76 cycles and must run under a systemd time limit and resource guards. Neither mode proves outage recovery, stream rollup correctness, API fallback, long-range query latency, or physical I/O.
@@ -100,6 +100,7 @@ Apache-2.0 is a reasonable candidate for HomeMonitor if the owner wants permissi
 ## Sources
 
 - [VictoriaMetrics vmagent](https://docs.victoriametrics.com/victoriametrics/vmagent/) and [single-node scraping](https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/)
+- [VictoriaMetrics rollup result cache and cache tuning](https://docs.victoriametrics.com/victoriametrics/#rollup-result-cache)
 - [vmbackup](https://docs.victoriametrics.com/victoriametrics/vmbackup/) and [vmrestore](https://docs.victoriametrics.com/victoriametrics/vmrestore/)
 - [Prometheus promtool](https://prometheus.io/docs/prometheus/latest/command-line/promtool/)
 - [snmp_exporter generator](https://github.com/prometheus/snmp_exporter/tree/main/generator)
