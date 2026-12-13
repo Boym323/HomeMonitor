@@ -24,19 +24,25 @@ class RawGraphValidationTest(unittest.TestCase):
         self.assertGreater(len(set(gaps)), 1)
 
     def test_gauge_spike_min_average_and_max_are_checked(self):
-        row = {"min": [[1, "5"]], "avg": [[1, "12.5"]], "max": [[1, "20"]]}
+        row = {"min": [[0, None], [1, "5"]], "avg": [[0, None], [1, "12.5"]], "max": [[0, None], [1, "20"]]}
         self.assertEqual(PROBE.validate_graph(graph_response(row), "gauge"), {"min": 5, "avg": 12.5, "max": 20})
 
     def test_counter_reset_uses_reset_aware_delta(self):
-        self.assertEqual(PROBE.validate_graph(graph_response({"avg": [[1, "18"]]}), "counter"), {"increase": 18})
+        self.assertEqual(PROBE.validate_graph(graph_response({"avg": [[0, None], [1, "18"]]}), "counter"), {"increase": 18})
 
     def test_missing_gauge_statistic_fails(self):
+        row = {"min": [[0, None], [1, "5"]], "avg": [[0, None], [1, "12.5"]]}
         with self.assertRaisesRegex(ValueError, "raw gauge max"):
-            PROBE.validate_graph(graph_response({"min": [[1, "5"]], "avg": [[1, "12.5"]]}), "gauge")
+            PROBE.validate_graph(graph_response(row), "gauge")
 
     def test_missing_counter_series_fails(self):
         with self.assertRaisesRegex(ValueError, "exactly one series"):
             PROBE.validate_graph(json.dumps({"status": "success", "data": {"result": []}}).encode(), "counter")
+
+    def test_empty_window_cannot_be_filled_with_zero(self):
+        row = {"min": [[0, 0], [1, "5"]], "avg": [[0, 0], [1, "12.5"]], "max": [[0, 0], [1, "20"]]}
+        with self.assertRaisesRegex(ValueError, "preserve the empty window as null"):
+            PROBE.validate_graph(graph_response(row), "gauge")
 
 
 if __name__ == "__main__":

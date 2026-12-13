@@ -78,6 +78,13 @@ def non_null_values(result: dict, key: str) -> list[float]:
     return output
 
 
+def has_explicit_null(result: dict, key: str) -> bool:
+    values = result.get(key)
+    return isinstance(values, list) and any(
+        isinstance(point, list) and len(point) == 2 and point[1] is None for point in values
+    )
+
+
 def validate_graph(body: bytes, kind: str) -> dict:
     response = json.loads(body)
     if response.get("status") != "success":
@@ -91,10 +98,14 @@ def validate_graph(body: bytes, kind: str) -> dict:
         for name, expected in (("min", 5), ("avg", 12.5), ("max", 20)):
             if not any(math.isclose(value, expected, rel_tol=1e-9, abs_tol=1e-9) for value in observed[name]):
                 raise ValueError(f"raw gauge {name} did not contain the expected value")
+            if not has_explicit_null(row, name):
+                raise ValueError(f"raw gauge {name} did not preserve the empty window as null")
         return {name: expected for name, expected in (("min", 5), ("avg", 12.5), ("max", 20))}
     observed = non_null_values(row, "avg")
     if not any(math.isclose(value, 18, rel_tol=1e-9, abs_tol=1e-9) for value in observed):
         raise ValueError("raw counter query did not produce the expected reset-aware increase")
+    if not has_explicit_null(row, "avg"):
+        raise ValueError("raw counter query did not preserve the empty window as null")
     return {"increase": 18}
 
 
@@ -221,7 +232,7 @@ def run(args) -> dict:
             return {
                 "status": "pass", "range": {"from": from_time, "to": to_time, "query_visibility_wait_seconds": 31},
                 "samples_per_series": 4, "series": 2, "sample_offsets_seconds": SAMPLE_OFFSETS_SECONDS,
-                "irregular_sampling": True, "stream_aggregation": False,
+                "irregular_sampling": True, "leading_empty_window_preserved": True, "stream_aggregation": False,
                 "expected_api_results": results,
                 "victoria_metrics": {"version": vm_version.stdout.strip(), "sha256": vm_sha},
                 "homemonitor": {"commit": source_commit.stdout.strip(), "binary_sha256": hm_sha,
