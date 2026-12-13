@@ -141,6 +141,9 @@ func (c *Collector) Collect(ctx context.Context, target string) ([]series.Sample
 						hdop, haveHDOP = n, true
 					}
 				case "SKY":
+					if n, ok := number(message["hdop"]); ok && n >= 0 {
+						hdop, haveHDOP = n, true
+					}
 					if n, ok := number(message["uSat"]); ok && n >= 0 && n <= maxSatellites && n == float64(int(n)) {
 						used, haveUsed = n, true
 					} else if satellites, ok := message["satellites"].([]any); ok {

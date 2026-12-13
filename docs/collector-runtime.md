@@ -36,7 +36,7 @@ a sanitized Proxmox node status mapping; no live Proxmox endpoint or account has
 been configured or tested. GPSD uses a fixed TCP endpoint and bounded JSON-line
 reads; it exports fix mode, used satellite count, and HDOP only. It does not
 collect position coordinates. The loopback configuration in the example is a
-placeholder and has not been tested against a live GPSD service.
+placeholder; no hardware receiver is configured or tested.
 HTTP JSON uses a dedicated transport with environment proxy lookup disabled,
 one connection per origin, bounded connect/TLS/request timeouts, and redirects
 rejected. Configured URLs therefore connect directly; any required proxy must
@@ -49,7 +49,7 @@ GPSD sample contract:
 | --- | --- | --- | --- |
 | `gpsd_fix_mode` | state | `state` | The GPSD TPV `mode` value from 0 to 3; omitted when absent or invalid. |
 | `gpsd_satellites_used` | gauge | `satellites` | SKY `uSat`, or the count of entries with `used: true`; omitted when neither field is available. |
-| `gpsd_hdop` | gauge | `ratio` | Numeric HDOP value from TPV; omitted when absent or invalid. |
+| `gpsd_hdop` | gauge | `ratio` | Numeric HDOP value from TPV or SKY; omitted when absent or invalid. |
 
 The collector does not convert an absent field to zero. Location coordinates,
 receiver timestamps, and individual satellite details are not exported; all
@@ -101,9 +101,15 @@ operation. The alert-rule commit hook is nonblocking and retries on a later
 watcher interval if the incident processor is busy.
 
 The generic HTTP/JSON module is fixture-tested, including the TLS token path
-and array lookup. HTML has a synthetic HTTPS fixture test. GPSD has a synthetic
-TCP JSON fixture test. Chrony has an executable fixture test and the opt-in
-real-daemon integration above. SNMP uses a synthetic loopback UDP agent. A
+and array lookup. HTML has a synthetic HTTPS fixture test. GPSD has both a
+synthetic TCP JSON fixture and the opt-in `TestGPSDRealDaemonIntegration`, which
+starts an isolated upstream daemon and feeds synthetic NMEA over loopback. Run
+it with an extracted GPSD package by setting `HOMEMONITOR_GPSD_BIN` to the
+daemon path and any required shared-library search path in `LD_LIBRARY_PATH`,
+then run `go test ./internal/collectors/gpsd -run '^TestGPSDRealDaemonIntegration$' -count=1`.
+The default test suite skips this integration unless the binary path is set.
+Chrony has an executable fixture test and the opt-in real-daemon integration
+above. SNMP uses a synthetic loopback UDP agent. A
 sanitized Proxmox REST configuration example is provided, but no production
 Proxmox, Chrony, GPSD, or SNMP endpoint has been configured or verified. Metric
 batches use the bounded persistent at-least-once queue

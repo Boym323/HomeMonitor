@@ -30,8 +30,8 @@ func TestCollectGPSDSyntheticTelemetry(t *testing.T) {
 		}
 		requestLine <- line
 		_, _ = conn.Write([]byte("{\"class\":\"VERSION\"}\n" +
-			"{\"class\":\"TPV\",\"mode\":3,\"lat\":51.5,\"lon\":-0.1,\"hdop\":0.9}\n" +
-			"{\"class\":\"SKY\",\"uSat\":8}\n"))
+			"{\"class\":\"TPV\",\"mode\":3,\"lat\":51.5,\"lon\":-0.1}\n" +
+			"{\"class\":\"SKY\",\"uSat\":8,\"hdop\":0.9}\n"))
 	}()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	c, err := New(map[string]string{"receiver": "tcp://127.0.0.1:" + port})
