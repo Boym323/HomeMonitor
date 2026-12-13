@@ -1,0 +1,85 @@
+"""Unit tests for the disposable full-profile raw parity probe."""
+
+import importlib.util
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+
+SCRIPT = Path(__file__).with_name("parity-victoriametrics.py")
+SPEC = importlib.util.spec_from_file_location("hm_vm_raw_parity", SCRIPT)
+if SPEC is None or SPEC.loader is None:
+    raise RuntimeError("could not load VictoriaMetrics raw parity probe")
+PARITY = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(PARITY)
+
+
+class FixtureContractTest(unittest.TestCase):
+    def test_profile_contains_exactly_9600_unique_series(self):
+        series = PARITY.expected_series()
+        self.assertEqual(len(series), 9600)
+        self.assertEqual(len(set(series)), 9600)
+        self.assertIn(("synthetic-01", "hm_bench_gauge_000"), series)
+        self.assertIn(("synthetic-24", "hm_bench_counter_199_total"), series)
+
+    def test_gauge_and_counter_values_use_utc_minute(self):
+        timestamp = 1_797_172_800_000
+        self.assertEqual(PARITY.expected_value("gauge", 0, 0, timestamp), ((timestamp // 60_000 * 7) % 10_000) / 100)
+        self.assertEqual(PARITY.expected_value("counter", 2, 3, timestamp), float(200_000 + 300 + timestamp // 60_000))
+
+
+class ExportValidationTest(unittest.TestCase):
+    def setUp(self):
+        self.profile = patch.multiple(PARITY, DEVICES=1, GAUGES=1, COUNTERS=1, EXPECTED_SAMPLES=2)
+        self.profile.start()
+        self.addCleanup(self.profile.stop)
+        self.timestamp = 1_797_172_800_000
+        self.report = {"first_collection_times_utc": {"synthetic-01": "2026-12-13T14:40:00Z"}}
+        # Pin the timestamp to the current synthetic fixture time used above.
+        from datetime import datetime, timezone
+        self.timestamp = int(datetime.fromisoformat(self.report["first_collection_times_utc"]["synthetic-01"].replace("Z", "+00:00")).astimezone(timezone.utc).timestamp() * 1000)
+        self.rows = []
+        for metric, (kind, unit, index) in PARITY.expected_series().items():
+            device, name = metric
+            self.rows.append({
+                "metric": {"__name__": name, "collector": "http_json", "device": device,
+                           "homemonitor_kind": kind, "homemonitor_unit": unit},
+                "timestamps": [self.timestamp],
+                "values": [PARITY.expected_value(kind, 0, index, self.timestamp)],
+            })
+
+    def export(self):
+        return b"".join(json.dumps(row).encode() + b"\n" for row in self.rows)
+
+    def test_exact_full_export_passes(self):
+        result = PARITY.parse_and_verify_export(self.export(), self.report)
+        self.assertEqual(result, {"series": 2, "samples": 2, "labels_timestamps_values_equal": True, "duplicates": 0})
+
+    def test_duplicate_series_fails(self):
+        with self.assertRaisesRegex(ValueError, "duplicate series"):
+            PARITY.parse_and_verify_export(self.export() + self.export().splitlines(keepends=True)[0], self.report)
+
+    def test_missing_point_fails(self):
+        self.rows[0]["values"] = []
+        with self.assertRaisesRegex(ValueError, "missing or duplicate points"):
+            PARITY.parse_and_verify_export(self.export(), self.report)
+
+    def test_wrong_labels_fail(self):
+        self.rows[0]["metric"]["collector"] = "wrong"
+        with self.assertRaisesRegex(ValueError, "labels differ"):
+            PARITY.parse_and_verify_export(self.export(), self.report)
+
+    def test_wrong_timestamp_fails(self):
+        self.rows[0]["timestamps"] = [self.timestamp + 1]
+        with self.assertRaisesRegex(ValueError, "timestamp differs"):
+            PARITY.parse_and_verify_export(self.export(), self.report)
+
+    def test_wrong_value_fails(self):
+        self.rows[0]["values"] = [999]
+        with self.assertRaisesRegex(ValueError, "value differs"):
+            PARITY.parse_and_verify_export(self.export(), self.report)
+
+
+if __name__ == "__main__":
+    unittest.main()
