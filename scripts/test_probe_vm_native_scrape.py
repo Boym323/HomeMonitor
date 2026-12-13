@@ -37,6 +37,14 @@ class NativeScrapeProbeTest(unittest.TestCase):
         self.assertEqual(len(report["first_collection_times_utc"]), 24)
         self.assertEqual(set(report["collection_calls_by_device"].values()), {2})
 
+    def test_long_soak_requires_explicit_opt_in_and_is_bounded(self):
+        probe.validate_scrapes(6)
+        with self.assertRaisesRegex(ValueError, "require --allow-long-soak"):
+            probe.validate_scrapes(7)
+        probe.validate_scrapes(76, allow_long_soak=True)
+        with self.assertRaisesRegex(ValueError, "between 1 and 76"):
+            probe.validate_scrapes(77, allow_long_soak=True)
+
 
 if __name__ == "__main__":
     unittest.main()

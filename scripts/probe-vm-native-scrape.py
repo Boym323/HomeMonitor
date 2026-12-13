@@ -19,6 +19,8 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 MIN_FREE_BYTES = 2 * 1024**3
 EXPORT_LIMIT_BYTES = 128 << 20
 EXPECTED_SCRAPE_SAMPLES = 24 * 400
+MAX_SHORT_SCRAPES = 6
+MAX_SOAK_SCRAPES = 76
 PINNED_VM_SHA256 = "5018ff8b29c76a9cb798ddee9d0e7f191679c2b41498973039252a10381e2737"
 PARITY_SPEC = importlib.util.spec_from_file_location(
     "parity_victoriametrics", Path(__file__).with_name("parity-victoriametrics.py")
@@ -106,6 +108,13 @@ def queue_report_from_timestamps(timestamps_ms: list[int]) -> dict:
     }
 
 
+def validate_scrapes(scrapes: int, allow_long_soak: bool = False) -> None:
+    if scrapes < 1 or scrapes > MAX_SOAK_SCRAPES:
+        raise ValueError(f"scrapes must be between 1 and {MAX_SOAK_SCRAPES}")
+    if scrapes > MAX_SHORT_SCRAPES and not allow_long_soak:
+        raise ValueError("scrapes above 6 require --allow-long-soak and systemd supervision")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vm-binary", default="/usr/local/bin/victoria-metrics-prod")
@@ -113,10 +122,22 @@ def main() -> int:
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--temp-root", type=Path, default=Path("/var/tmp/homemonitor-native-scrape-probes"))
     parser.add_argument("--visibility-wait", type=int, default=31)
+    parser.add_argument("--scrapes", type=int, default=1, help="expected complete native scrapes (up to 6 short, up to 76 with --allow-long-soak)")
+    parser.add_argument("--allow-long-soak", action="store_true", help="allow more than 6 scrapes; run under systemd resource and time limits")
     parser.add_argument("--check-restart", action="store_true", help="restart VictoriaMetrics after the first scrape and verify persisted raw samples plus a new scrape")
     args = parser.parse_args()
     if not 31 <= args.visibility_wait <= 120:
         parser.error("visibility wait must be 31..120 seconds")
+    try:
+        validate_scrapes(args.scrapes, args.allow_long_soak)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.scrapes > MAX_SHORT_SCRAPES:
+        cgroups = Path("/proc/self/cgroup").read_text(encoding="utf-8", errors="replace")
+        if not any(".service" in line.split(":", 2)[-1] for line in cgroups.splitlines()):
+            parser.error("long native scrape runs must execute inside a systemd service unit")
+    if args.check_restart and args.scrapes != 1:
+        parser.error("--check-restart is a separate short check and cannot be combined with --scrapes")
 
     repo = args.repo_root.resolve(strict=True)
     vm_binary = Path(args.vm_binary).resolve(strict=True)
@@ -129,7 +150,8 @@ def main() -> int:
     temp_root = args.temp_root.resolve()
     temp_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     filesystem = subprocess.run(["findmnt", "-n", "-o", "FSTYPE", "--target", str(temp_root)], capture_output=True, text=True, check=True).stdout.strip()
-    if filesystem in {"tmpfs", "ramfs"} or shutil.disk_usage(temp_root).free < MIN_FREE_BYTES:
+    free_before = shutil.disk_usage(temp_root).free
+    if filesystem in {"tmpfs", "ramfs"} or free_before < MIN_FREE_BYTES:
         parser.error("temporary root must be disk-backed and leave at least 2 GiB free")
 
     run = Path(tempfile.mkdtemp(prefix="run-", dir=temp_root))
@@ -212,6 +234,23 @@ def main() -> int:
             if current == timestamps:
                 break
             timestamps = current
+        if args.scrapes > 1:
+            target_scrape_count = args.scrapes
+            scrape_deadline = time.monotonic() + (target_scrape_count - len(timestamps)) * 60 + 100
+            next_disk_check = time.monotonic()
+            while time.monotonic() < scrape_deadline:
+                if vm.poll() is not None:
+                    raise RuntimeError("VictoriaMetrics exited during the native scrape run")
+                if time.monotonic() >= next_disk_check:
+                    if shutil.disk_usage(temp_root).free < MIN_FREE_BYTES:
+                        raise RuntimeError("native scrape run stopped to preserve the 2 GiB free-space reserve")
+                    next_disk_check = time.monotonic() + 5
+                timestamps = fixture_scrape_timestamps(fixture_log_path)
+                if len(timestamps) >= target_scrape_count:
+                    break
+                time.sleep(0.5)
+            if len(timestamps) < target_scrape_count:
+                raise TimeoutError(f"native scraper completed only {len(timestamps)} of {target_scrape_count} expected cycles")
         restart_result = {"performed": False}
         if args.check_restart:
             before_restart = fixture_scrape_timestamps(fixture_log_path)
@@ -255,11 +294,18 @@ def main() -> int:
         build_info = subprocess.run(["/usr/local/go/bin/go", "version", "-m", str(fixture_binary)], capture_output=True, text=True, timeout=15, check=True).stdout.strip()
         source_commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
         vm_version = subprocess.run([str(vm_binary), "-version"], capture_output=True, text=True, check=True).stdout.strip()
+        free_after = shutil.disk_usage(temp_root).free
+        if free_after < MIN_FREE_BYTES:
+            raise RuntimeError("native scrape run finished below the 2 GiB free-space reserve")
         result = {
             "status": "pass",
             "candidate": "C-native-scrape",
             "profile": {"devices": 24, "gauges_per_device": 200, "counters_per_device": 200, "active_series": EXPECTED_SCRAPE_SAMPLES, "scrape_interval_seconds": 60},
             "scrapes_observed": len(timestamps),
+            "requested_scrapes": args.scrapes,
+            "long_soak_allowed": args.allow_long_soak,
+            "free_bytes_before": free_before,
+            "free_bytes_after": free_after,
             "samples_expected_and_observed": expected_samples,
             "raw_parity": parity_result,
             "fixture_sample_timestamps_ms": timestamps,
