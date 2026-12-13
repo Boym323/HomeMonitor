@@ -9,19 +9,17 @@ export comparison.
 """
 
 import argparse
+import calendar
 from datetime import datetime, timezone
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
 from pathlib import Path
 import re
-import shutil
 import socket
 import subprocess
 import tempfile
-import threading
 import time
 from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
@@ -32,9 +30,14 @@ GAUGES = 200
 COUNTERS = 200
 SERIES_PER_TARGET = DEVICES * (GAUGES + COUNTERS)
 MIN_FREE_BYTES = 2 * 1024**3
-MAX_TARGETS = 20
 MAX_RUNTIME_SECONDS = 1800
 QUERY_VISIBILITY_SECONDS = 31
+SCRAPE_INTERVAL_SECONDS = 2
+BURST_SAMPLES = 16
+EVENT_RE = re.compile(
+    r"generated_at=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z) "
+    r"sample_timestamp_ms=(\d+) samples=(\d+) burst_samples=(\d+)"
+)
 COUNTERS_TO_RECORD = (
     "vm_persistentqueue_bytes_dropped_total",
     "vm_persistentqueue_blocks_dropped_total",
@@ -122,10 +125,55 @@ def metric_totals(payload: str) -> dict[str, float | None]:
     return totals
 
 
-def expected_value(kind: str, device: int, index: int, cycle: int) -> float:
+def sample_timestamps(base_ns: int, burst_samples: int, interval_ns: int) -> list[tuple[int, int]]:
+    step_ns = interval_ns // (burst_samples * 2)
+    return [
+        (sample_at_ns // 1_000_000, sample_at_ns)
+        for sample in range(burst_samples)
+        for sample_at_ns in (base_ns + (sample - burst_samples + 1) * step_ns,)
+    ]
+
+
+def burst_value(kind: str, device: int, index: int, sample_at_ns: int) -> float:
+    mask = (1 << 64) - 1
+    x = (sample_at_ns ^ ((device + 1) * 0x9E3779B97F4A7C15) ^ ((index + 1) * 0xBF58476D1CE4E5B9)) & mask
+    x ^= x >> 30
+    x = (x * 0xBF58476D1CE4E5B9) & mask
+    x ^= x >> 27
+    x = (x * 0x94D049BB133111EB) & mask
+    x ^= x >> 31
+    noise = float(x % 1000) / 1000
     if kind == "counter":
-        return float(device * 100_000 + index * 100 + cycle)
-    return float((device * 17 + index * 13 + cycle * 7) % 10_000) / 100
+        timestamp_ms = sample_at_ns // 1_000_000
+        return float(device * 100_000 + index * 100) + float(timestamp_ms) + noise
+    return float(x % 1_000_000) / 100
+
+
+def parse_fixture_log(path: Path, burst_samples: int, interval_seconds: int) -> list[int]:
+    events = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        match = EVENT_RE.search(line)
+        if not match:
+            continue
+        generated_at, timestamp_ms, samples, reported_burst = match.groups()
+        seconds, _, fraction = generated_at[:-1].partition(".")
+        whole = datetime.strptime(seconds, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+        base_ns = calendar.timegm(whole.utctimetuple()) * 1_000_000_000 + int((fraction or "").ljust(9, "0"))
+        if base_ns // 1_000_000 != int(timestamp_ms):
+            raise ValueError(f"fixture log timestamp disagrees with generated_at in {path.name}")
+        if int(samples) != SERIES_PER_TARGET * burst_samples or int(reported_burst) != burst_samples:
+            raise ValueError(f"fixture log has an unexpected burst profile in {path.name}")
+        events.append(base_ns)
+    if not events:
+        raise ValueError(f"fixture log contains no completed scrape events: {path.name}")
+    interval_ns = interval_seconds * 1_000_000_000
+    seen = set()
+    for base_ns in events:
+        for timestamp_ms, _ in sample_timestamps(base_ns, burst_samples, interval_ns):
+            if timestamp_ms in seen:
+                raise ValueError(f"fixture generated repeated sample timestamps in {path.name}")
+            seen.add(timestamp_ms)
+    return events
 
 
 def expected_series(shard: str, instance: str) -> dict[tuple[str, str], dict[str, str]]:
@@ -150,18 +198,31 @@ def expected_series(shard: str, instance: str) -> dict[tuple[str, str], dict[str
     return result
 
 
-def verify_export(response, cycles_by_shard: dict[str, list[int]], targets: int, instances_by_shard: dict[str, str]) -> dict:
+def verify_export(
+    response,
+    events_by_shard: dict[str, list[int]],
+    targets: int,
+    instances_by_shard: dict[str, str],
+    burst_samples: int,
+    interval_seconds: int,
+) -> dict:
     """Stream the complete native export and validate every observed point."""
     expected_labels = {
         shard: expected_series(shard, instances_by_shard[shard])
-        for shard in cycles_by_shard
+        for shard in events_by_shard
     }
-    cycles_by_time = {
-        shard: {timestamp: cycle for cycle, timestamp in enumerate(timestamps)}
-        for shard, timestamps in cycles_by_shard.items()
-    }
-    if any(len(by_time) != len(cycles_by_shard[shard]) for shard, by_time in cycles_by_time.items()):
-        raise ValueError("fixture generated repeated timestamps within a shard")
+    points_by_time = {}
+    interval_ns = interval_seconds * 1_000_000_000
+    for shard, events in events_by_shard.items():
+        lookup = {}
+        for event_index, base_ns in enumerate(events):
+            for sample_index, (timestamp_ms, sample_at_ns) in enumerate(
+                sample_timestamps(base_ns, burst_samples, interval_ns)
+            ):
+                if timestamp_ms in lookup:
+                    raise ValueError(f"fixture generated repeated timestamps within shard {shard}")
+                lookup[timestamp_ms] = (event_index, sample_index, sample_at_ns)
+        points_by_time[shard] = lookup
 
     seen_series: set[tuple[str, str, str]] = set()
     points = 0
@@ -172,7 +233,7 @@ def verify_export(response, cycles_by_shard: dict[str, list[int]], targets: int,
         shard: {"series": 0, "observed_samples": 0, "missing_samples": 0,
                 "minimum_samples_per_series": None, "maximum_samples_per_series": 0,
                 "first_timestamp_ms": None, "last_timestamp_ms": None}
-        for shard in cycles_by_shard
+        for shard in events_by_shard
     }
     for line in response:
         digest.update(line)
@@ -184,7 +245,7 @@ def verify_export(response, cycles_by_shard: dict[str, list[int]], targets: int,
             raise ValueError("VictoriaMetrics export row has no metric labels")
         shard = labels.get("shard")
         key = (shard, labels.get("device"), labels.get("__name__"))
-        if shard not in cycles_by_shard or key in seen_series or key[1:] not in expected_labels[shard]:
+        if shard not in events_by_shard or key in seen_series or key[1:] not in expected_labels[shard]:
             raise ValueError("export contains an unexpected or duplicate series")
         seen_series.add(key)
         rows += 1
@@ -199,7 +260,7 @@ def verify_export(response, cycles_by_shard: dict[str, list[int]], targets: int,
             raise ValueError("export row has invalid timestamps or values")
         if any(type(timestamp) is not int for timestamp in timestamps) or timestamps != sorted(set(timestamps)):
             raise ValueError("export row contains duplicate, unordered, or invalid timestamps")
-        lookup = cycles_by_time[shard]
+        lookup = points_by_time[shard]
         kind = labels["homemonitor_kind"]
         device = int(labels["device"][-2:]) - 1
         metric = labels["__name__"]
@@ -229,18 +290,18 @@ def verify_export(response, cycles_by_shard: dict[str, list[int]], targets: int,
                 else max(shard_stats["last_timestamp_ms"], last)
             )
         for timestamp, raw_value in zip(timestamps, values, strict=True):
-            cycle = lookup[timestamp]
+            _event_index, _sample_index, sample_at_ns = lookup[timestamp]
             try:
                 value = float(raw_value)
             except (TypeError, ValueError) as exc:
                 raise ValueError("export contains a non-numeric sample") from exc
-            wanted = expected_value(kind, device, index, cycle)
+            wanted = burst_value(kind, device, index, sample_at_ns)
             if not math.isfinite(value) or value != wanted:
                 raise ValueError(f"sample value differs from fixture for {key} at {timestamp}")
             points += 1
 
     expected_rows = targets * SERIES_PER_TARGET
-    expected_points = sum(map(len, cycles_by_shard.values())) * SERIES_PER_TARGET
+    expected_points = sum(len(lookup) for lookup in points_by_time.values()) * SERIES_PER_TARGET
     if rows != expected_rows or len(seen_series) != expected_rows:
         raise ValueError(f"raw export has {rows} series; expected {expected_rows}")
     if points + missing != expected_points:
@@ -282,64 +343,6 @@ def stop_process(process: subprocess.Popen | None, timeout: int = 10) -> None:
         process.wait(timeout=10)
 
 
-class FixtureState:
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.cycles: dict[str, list[int]] = {}
-        self.errors = 0
-
-    def next_cycle(self, shard: str) -> tuple[int, int]:
-        with self.lock:
-            series = self.cycles.setdefault(shard, [])
-            cycle = len(series)
-            timestamp = int(time.time() * 1000)
-            if series and timestamp <= series[-1]:
-                timestamp = series[-1] + 1
-            series.append(timestamp)
-            return cycle, timestamp
-
-
-def make_handler(state: FixtureState, shard: str):
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def do_GET(self):
-            if self.path.partition("?")[0] != "/metrics":
-                self.send_error(400)
-                return
-            cycle, timestamp = state.next_cycle(shard)
-            lines = []
-            for device in range(DEVICES):
-                device_name = f"synthetic-{device + 1:02d}"
-                for kind, count in (("gauge", GAUGES), ("counter", COUNTERS)):
-                    prefix = "hm_bench_gauge" if kind == "gauge" else "hm_bench_counter"
-                    unit = "ratio" if kind == "gauge" else "items"
-                    for index in range(count):
-                        metric = f"{prefix}_{index:03d}" + ("_total" if kind == "counter" else "")
-                        value = expected_value(kind, device, index, cycle)
-                        lines.append(
-                            f'{metric}{{collector="http_json",device="{device_name}",'
-                            f'homemonitor_kind="{kind}",homemonitor_unit="{unit}"}} '
-                            f"{value:.12g} {timestamp}\n"
-                        )
-            body = "".join(lines).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            try:
-                self.wfile.write(body)
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                with state.lock:
-                    state.errors += 1
-
-        def log_message(self, _format, *_args):
-            return
-
-    return Handler
-
-
 def queue_disk_usage(path: Path) -> dict:
     logical = 0
     allocated = 0
@@ -358,39 +361,41 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vm-binary", type=Path, required=True)
     parser.add_argument("--vmagent-binary", type=Path, required=True)
+    parser.add_argument("--fixture-binary", type=Path, required=True)
     parser.add_argument("--vm-sha256", required=True)
     parser.add_argument("--vmagent-sha256", required=True)
+    parser.add_argument("--fixture-sha256", required=True)
     parser.add_argument("--report", type=Path, required=True)
-    parser.add_argument("--targets", type=int, default=10)
+    parser.add_argument("--burst-samples", type=int, default=BURST_SAMPLES)
     parser.add_argument("--max-runtime-seconds", type=int, default=1800)
     parser.add_argument("--allow-saturate", action="store_true")
-    parser.add_argument("--keep-workdir", action="store_true")
     args = parser.parse_args()
     if not args.allow_saturate:
         parser.error("--allow-saturate is required because this test intentionally fills and drops a queue")
-    if not (1 <= args.targets <= MAX_TARGETS):
-        parser.error(f"--targets must be 1..{MAX_TARGETS}")
+    if not (2 <= args.burst_samples <= BURST_SAMPLES):
+        parser.error(f"--burst-samples must be 2..{BURST_SAMPLES}")
     if not (120 <= args.max_runtime_seconds <= MAX_RUNTIME_SECONDS):
         parser.error(f"--max-runtime-seconds must be 120..{MAX_RUNTIME_SECONDS}")
-    if not args.vm_binary.is_file() or not args.vmagent_binary.is_file():
-        parser.error("both pinned binaries must be existing regular files")
+    if not args.vm_binary.is_file() or not args.vmagent_binary.is_file() or not args.fixture_binary.is_file():
+        parser.error("all three pinned binaries must be existing regular files")
 
     started = time.monotonic()
     workdir = Path(tempfile.mkdtemp(prefix="homemonitor-vmagent-saturation-", dir="/var/tmp"))
     report_path = args.report.resolve()
     report_path.parent.mkdir(parents=True, exist_ok=True)
     vm = agent = None
-    servers = []
+    fixture_processes = []
     logs = {}
     final_report = {
         "probe": "vmagent-persistent-queue-saturation",
         "started_at_utc": datetime.now(timezone.utc).isoformat(),
         "source_commit": os.environ.get("GIT_COMMIT", "unknown"),
-        "targets": args.targets,
+        "targets": 1,
         "series_per_target": SERIES_PER_TARGET,
-        "aggregate_active_series": args.targets * SERIES_PER_TARGET,
-        "aggregate_target_samples_per_second": args.targets * SERIES_PER_TARGET,
-        "scrape_interval_seconds": 1,
+        "aggregate_active_series": SERIES_PER_TARGET,
+        "scrape_interval_seconds": SCRAPE_INTERVAL_SECONDS,
+        "burst_samples_per_series_per_scrape": args.burst_samples,
+        "aggregate_target_samples_per_second": SERIES_PER_TARGET * args.burst_samples / SCRAPE_INTERVAL_SECONDS,
         "requested_queue_limit_bytes": 64 * 1024**2,
         "max_runtime_seconds": args.max_runtime_seconds,
         "outcome": "failed",
@@ -405,44 +410,66 @@ def main() -> int:
             raise RuntimeError("less than 2 GiB free before starting the probe")
         vm_hash = sha256_file(args.vm_binary)
         agent_hash = sha256_file(args.vmagent_binary)
-        if vm_hash != args.vm_sha256 or agent_hash != args.vmagent_sha256:
-            raise RuntimeError("one or both upstream binary SHA-256 values do not match the pinned values")
+        fixture_hash = sha256_file(args.fixture_binary)
+        if vm_hash != args.vm_sha256 or agent_hash != args.vmagent_sha256 or fixture_hash != args.fixture_sha256:
+            raise RuntimeError("one or more pinned binary SHA-256 values do not match")
         final_report["binaries"] = {
             "victoria_metrics": {"path_basename": args.vm_binary.name, "sha256": vm_hash},
             "vmagent": {"path_basename": args.vmagent_binary.name, "sha256": agent_hash},
+            "fixture": {"path_basename": args.fixture_binary.name, "sha256": fixture_hash},
         }
         final_report["versions"] = {
             "victoria_metrics": subprocess.run([str(args.vm_binary), "-version"], capture_output=True, text=True, timeout=10).stdout.strip(),
             "vmagent": subprocess.run([str(args.vmagent_binary), "-version"], capture_output=True, text=True, timeout=10).stdout.strip(),
+            "fixture_build_metadata": subprocess.run(["go", "version", "-m", str(args.fixture_binary)], capture_output=True, text=True, timeout=10).stdout.strip(),
         }
 
-        source_ports = [choose_port() for _ in range(args.targets)]
+        source_port = choose_port()
         agent_port = choose_port()
         vm_port = choose_port()
-        while len(set(source_ports + [agent_port, vm_port])) != args.targets + 2:
-            source_ports = [choose_port() for _ in range(args.targets)]
+        while len({source_port, agent_port, vm_port}) != 3:
+            source_port = choose_port()
             agent_port, vm_port = choose_port(), choose_port()
-        state = FixtureState()
-        for shard, port in enumerate(source_ports):
-            server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(state, f"{shard:02d}"))
-            server.daemon_threads = True
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            servers.append(server)
-        instances_by_shard = {f"{shard:02d}": f"127.0.0.1:{port}" for shard, port in enumerate(source_ports)}
+        shard = "00"
+        instance = f"127.0.0.1:{source_port}"
+        instances_by_shard = {shard: instance}
+        fixture_log = workdir / "fixture.log"
+        fixture_handle = fixture_log.open("wb")
+        logs["fixture"] = fixture_handle
+        fixture_process = subprocess.Popen(
+            [str(args.fixture_binary), "serve", f"-listen=127.0.0.1:{source_port}",
+             f"-devices={DEVICES}", f"-gauges={GAUGES}", f"-counters={COUNTERS}",
+             f"-interval={SCRAPE_INTERVAL_SECONDS}s", f"-burst-samples={args.burst_samples}"],
+            stdout=fixture_handle, stderr=subprocess.STDOUT,
+        )
+        fixture_processes.append(fixture_process)
+        fixture_deadline = time.monotonic() + 30
+        while time.monotonic() < fixture_deadline:
+            if fixture_process.poll() is not None:
+                raise RuntimeError("synthetic Go fixture exited before becoming ready")
+            try:
+                get_local(f"http://127.0.0.1:{source_port}/healthz")
+                break
+            except Exception:
+                time.sleep(0.25)
+        else:
+            raise RuntimeError("synthetic Go fixture did not become healthy")
+        fixture_metadata = subprocess.run(["go", "version", "-m", str(args.fixture_binary)], capture_output=True, text=True, timeout=10).stdout.strip()
         final_report["fixture"] = {
-            "listen_address": "127.0.0.1", "target_ports": source_ports,
+            "listen_address": "127.0.0.1", "target_port": source_port,
+            "binary_sha256": fixture_hash, "build_metadata": fixture_metadata,
+            "profile": {"devices": DEVICES, "gauges_per_device": GAUGES,
+                        "counters_per_device": COUNTERS, "burst_samples": args.burst_samples,
+                        "interval_seconds": SCRAPE_INTERVAL_SECONDS},
             "hash": sha256_file(Path(__file__)),
         }
 
         scrape_config = workdir / "vmagent-scrape.yml"
         scrape_config.write_text(
-            "global:\n  scrape_interval: 1s\n  scrape_timeout: 2s\n"
+            f"global:\n  scrape_interval: {SCRAPE_INTERVAL_SECONDS}s\n  scrape_timeout: 1s\n"
             "scrape_configs:\n  - job_name: homemonitor-saturation\n"
             "    honor_labels: true\n    honor_timestamps: true\n    static_configs:\n"
-            + "".join(
-                f'      - targets: ["127.0.0.1:{port}"]\n        labels:\n          shard: "{shard:02d}"\n'
-                for shard, port in enumerate(source_ports)
-            ),
+            + f'      - targets: ["127.0.0.1:{source_port}"]\n        labels:\n          shard: "{shard}"\n',
             encoding="utf-8",
         )
         final_report["scrape_config_sha256"] = sha256_file(scrape_config)
@@ -453,14 +480,14 @@ def main() -> int:
         queue_dir.mkdir()
         agent_log = (workdir / "vmagent.log").open("wb")
         vm_log = (workdir / "victoriametrics.log").open("wb")
-        logs = {"vmagent": agent_log, "victoria_metrics": vm_log}
+        logs.update({"vmagent": agent_log, "victoria_metrics": vm_log})
         remote_url = f"http://127.0.0.1:{vm_port}/api/v1/write"
         agent = subprocess.Popen(
             [str(args.vmagent_binary), f"-promscrape.config={scrape_config}",
              f"-remoteWrite.tmpDataPath={queue_dir}", "-remoteWrite.maxDiskUsagePerURL=64MiB",
              f"-remoteWrite.url={remote_url}", f"-remoteWrite.queuePath={queue_path}",
              f"-httpListenAddr=127.0.0.1:{agent_port}",
-             "-promscrape.maxScrapeSize=16MB"],
+             "-promscrape.maxScrapeSize=64MB"],
             stdout=agent_log, stderr=subprocess.STDOUT,
         )
         agent_metrics_url = f"http://127.0.0.1:{agent_port}/metrics"
@@ -482,6 +509,7 @@ def main() -> int:
         saturation_deadline = time.monotonic() + args.max_runtime_seconds
         last_disk_check = 0.0
         saturation_metrics = None
+        scrape_count_at_first_drop = None
         while time.monotonic() < saturation_deadline:
             if agent.poll() is not None:
                 raise RuntimeError("vmagent exited during the saturation phase")
@@ -492,30 +520,33 @@ def main() -> int:
             current = metric_totals(get_local(agent_metrics_url).decode())
             dropped = current.get("vm_persistentqueue_bytes_dropped_total") or 0
             if dropped > (before_metrics.get("vm_persistentqueue_bytes_dropped_total") or 0):
-                saturation_metrics = current
-                break
-            time.sleep(1)
+                if scrape_count_at_first_drop is None:
+                    scrape_count_at_first_drop = current.get("vm_promscrape_scrapes_total") or 0
+                else:
+                    current_scrapes = current.get("vm_promscrape_scrapes_total") or 0
+                    failures = current.get("vm_promscrape_scrapes_failed_total") or 0
+                    if current_scrapes > scrape_count_at_first_drop and failures == 0:
+                        saturation_metrics = current
+                        break
+            time.sleep(0.25)
         if saturation_metrics is None:
             raise TimeoutError("queue did not report dropped bytes before the saturation deadline")
 
-        with state.lock:
-            final_report["fixture_cycles_by_shard"] = {shard: list(times) for shard, times in state.cycles.items()}
-            final_report["fixture_write_errors"] = state.errors
         final_report["counters_at_saturation"] = saturation_metrics
         final_report["queue_at_saturation"] = queue_disk_usage(queue_dir)
         if final_report["queue_at_saturation"]["logical_bytes"] > 600 * 1024**2:
             raise RuntimeError("persistent queue exceeded the 600 MiB saturation safety bound")
         final_report["saturation_elapsed_seconds"] = round(time.monotonic() - saturation_started, 3)
-        for server in servers:
-            server.shutdown()
-            server.server_close()
-        servers.clear()
-        time.sleep(2)
-        with state.lock:
-            final_report["fixture_cycles_by_shard"] = {shard: list(times) for shard, times in state.cycles.items()}
-            final_report["fixture_write_errors"] = state.errors
         stop_process(agent, timeout=30)
         agent = None
+        stop_process(fixture_process, timeout=30)
+        fixture_processes.clear()
+        events = parse_fixture_log(fixture_log, args.burst_samples, SCRAPE_INTERVAL_SECONDS)
+        final_report["fixture_events_by_shard"] = {shard: events}
+        final_report["fixture_event_counts_by_shard"] = {shard: len(events)}
+        successful_scrapes = saturation_metrics.get("vm_promscrape_scrapes_total")
+        if successful_scrapes is None or int(successful_scrapes) != len(events):
+            raise RuntimeError("fixture event log count differs from vmagent's completed scrape count")
 
         vm = subprocess.Popen(
             [str(args.vm_binary), f"-storageDataPath={vm_data}", f"-httpListenAddr=127.0.0.1:{vm_port}",
@@ -592,15 +623,17 @@ def main() -> int:
         opener = build_opener(ProxyHandler({}))
         request = Request(export_url, headers={"Accept": "application/x-ndjson"})
         with opener.open(request, timeout=900) as response:
-            parity = verify_export(guarded_lines(response, workdir, final_report), final_report["fixture_cycles_by_shard"], args.targets, instances_by_shard)
-        expected_samples = sum(map(len, final_report["fixture_cycles_by_shard"].values())) * SERIES_PER_TARGET
+            parity = verify_export(
+                guarded_lines(response, workdir, final_report), final_report["fixture_events_by_shard"],
+                1, instances_by_shard, args.burst_samples, SCRAPE_INTERVAL_SECONDS,
+            )
+        expected_samples = parity["expected_samples"]
         final_report["raw_export_parity"] = parity
         final_report["sample_loss_fraction"] = parity["missing_samples"] / expected_samples if expected_samples else 0
         final_report["safely_retained_samples"] = parity["observed_samples"]
         final_report["equivalent_outage_seconds_at_160_samples_per_second"] = parity["observed_samples"] / 160
         final_report["queue_disk_after_drain"] = queue_disk_usage(queue_dir)
         final_report["storage_dir_bytes"] = sum(p.stat().st_size for p in vm_data.rglob("*") if p.is_file())
-        final_report["fixture_write_errors"] = state.errors
         final_report["free_bytes_after"] = free_bytes(Path("/var/tmp"))
         final_report["runtime_seconds"] = round(time.monotonic() - started, 3)
         loss_bytes = (saturation_metrics.get("vm_persistentqueue_bytes_dropped_total") or 0) - (
@@ -608,8 +641,6 @@ def main() -> int:
         )
         if loss_bytes <= 0 or parity["missing_samples"] <= 0:
             raise RuntimeError("saturation did not produce both a dropped-byte counter and an exact raw sample deficit")
-        if final_report["fixture_write_errors"]:
-            raise RuntimeError("fixture observed incomplete HTTP writes")
         if final_report["free_bytes_after"] < MIN_FREE_BYTES:
             raise RuntimeError("free space fell below the mandatory 2 GiB floor after the probe")
         scrape_failures = saturation_metrics.get("vm_promscrape_scrapes_failed_total")
@@ -633,9 +664,8 @@ def main() -> int:
         final_report["workdir_retained"] = True
         raise
     finally:
-        for server in servers:
-            server.shutdown()
-            server.server_close()
+        for fixture_process in fixture_processes:
+            stop_process(fixture_process, timeout=30)
         stop_process(agent)
         stop_process(vm)
         for log in logs.values():
@@ -652,15 +682,13 @@ def main() -> int:
             }
         except (OSError, StopIteration, ValueError):
             final_report["systemd_resource_usage"] = None
-        if final_report.get("outcome") != "failed" and not args.keep_workdir:
-            shutil.rmtree(workdir, ignore_errors=True)
-        elif workdir.exists():
+        if workdir.exists():
             final_report["workdir"] = str(workdir)
             final_report["workdir_retained"] = True
         final_report["completed_at_utc"] = datetime.now(timezone.utc).isoformat()
         report_path.write_text(json.dumps(final_report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps({key: final_report.get(key) for key in (
-        "outcome", "targets", "series_per_target", "fixture_cycles_by_shard",
+        "outcome", "targets", "series_per_target", "fixture_event_counts_by_shard",
         "counters_at_saturation", "raw_export_parity", "sample_loss_fraction",
         "runtime_seconds", "free_bytes_before", "free_bytes_after", "error", "workdir_retained",
     )}, sort_keys=True))

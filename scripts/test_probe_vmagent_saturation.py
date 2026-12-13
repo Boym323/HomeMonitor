@@ -2,6 +2,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import tempfile
 import unittest
 
 
@@ -26,7 +27,7 @@ vmagent_remotewrite_samples_dropped_total{url="a"} 3
 
     def test_full_export_verifies_values_and_counts_missing_samples(self):
         shard = "00"
-        cycles = {shard: [1_000, 2_000]}
+        events = {shard: [1_000_000_000, 3_000_000_000]}
         instance = "127.0.0.1:19090"
         labels_by_series = probe.expected_series(shard, instance)
         rows = []
@@ -34,35 +35,54 @@ vmagent_remotewrite_samples_dropped_total{url="a"} 3
             device = int(device_name[-2:]) - 1
             kind = "counter" if metric.endswith("_total") else "gauge"
             index = int(metric.removesuffix("_total").rsplit("_", 1)[-1])
-            timestamps = [1_000, 2_000]
-            values = [
-                str(probe.expected_value(kind, device, index, cycle))
-                for cycle in range(len(timestamps))
+            points = [
+                (timestamp_ms, str(probe.burst_value(kind, device, index, sample_at_ns)))
+                for base_ns in events[shard]
+                for timestamp_ms, sample_at_ns in probe.sample_timestamps(base_ns, 2, 2_000_000_000)
             ]
             if metric == "hm_bench_gauge_000" and device_name == "synthetic-01":
-                timestamps = timestamps[:1]
-                values = values[:1]
-            rows.append(json.dumps({"metric": labels, "timestamps": timestamps, "values": values}).encode() + b"\n")
+                points = points[:3]
+            rows.append(json.dumps({
+                "metric": labels,
+                "timestamps": [timestamp for timestamp, _ in points],
+                "values": [value for _, value in points],
+            }).encode() + b"\n")
 
-        result = probe.verify_export(io.BytesIO(b"".join(rows)), cycles, 1, {shard: instance})
+        result = probe.verify_export(io.BytesIO(b"".join(rows)), events, 1, {shard: instance}, 2, 2)
         self.assertEqual(result["series"], probe.SERIES_PER_TARGET)
-        self.assertEqual(result["expected_samples"], probe.SERIES_PER_TARGET * 2)
-        self.assertEqual(result["observed_samples"], probe.SERIES_PER_TARGET * 2 - 1)
+        self.assertEqual(result["expected_samples"], probe.SERIES_PER_TARGET * 4)
+        self.assertEqual(result["observed_samples"], probe.SERIES_PER_TARGET * 4 - 1)
         self.assertEqual(result["missing_samples"], 1)
         self.assertEqual(result["duplicate_series"], 0)
         self.assertEqual(len(result["export_sha256"]), 64)
         self.assertEqual(result["per_shard"][shard]["missing_samples"], 1)
-        self.assertEqual(result["per_shard"][shard]["minimum_samples_per_series"], 1)
-        self.assertEqual(result["per_shard"][shard]["maximum_samples_per_series"], 2)
+        self.assertEqual(result["per_shard"][shard]["minimum_samples_per_series"], 3)
+        self.assertEqual(result["per_shard"][shard]["maximum_samples_per_series"], 4)
 
     def test_full_export_rejects_duplicate_timestamps(self):
         shard = "00"
         instance = "127.0.0.1:19090"
         labels = probe.expected_series(shard, instance)
         first_labels = next(iter(labels.values()))
-        rows = [json.dumps({"metric": first_labels, "timestamps": [1_000, 1_000], "values": [1, 1]}).encode() + b"\n"]
+        rows = [json.dumps({"metric": first_labels, "timestamps": [500, 500], "values": [1, 1]}).encode() + b"\n"]
         with self.assertRaisesRegex(ValueError, "duplicate, unordered"):
-            probe.verify_export(io.BytesIO(b"".join(rows)), {shard: [1_000]}, 1, {shard: instance})
+            probe.verify_export(io.BytesIO(b"".join(rows)), {shard: [1_000_000_000]}, 1, {shard: instance}, 2, 2)
+
+    def test_fixture_log_parser_keeps_nanosecond_timestamp(self):
+        timestamp = "2026-12-13T22:25:00.123456789Z"
+        timestamp_ms = 1_797_200_700_123
+        content = (
+            "2026/12/13 22:25:00 fixture request path=/metrics "
+            f"generated_at={timestamp} sample_timestamp_ms={timestamp_ms} "
+            f"samples={probe.SERIES_PER_TARGET * 16} burst_samples=16\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.log"
+            path.write_text(content, encoding="utf-8")
+            events = probe.parse_fixture_log(path, 16, 2)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0] % 1_000_000_000, 123_456_789)
+        self.assertEqual(events[0] // 1_000_000, timestamp_ms)
 
 
 if __name__ == "__main__":
