@@ -69,12 +69,17 @@ class ExportedPointsTest(unittest.TestCase):
 
     def test_parser_preserves_duplicate_original_timestamps(self):
         response = (
-            b'{"metric":{"device":"synthetic"},"values":[10,10],"timestamps":[1234,1234]}\n'
+            b'{"metric":{"device":"synthetic","homemonitor_kind":"gauge","homemonitor_unit":"celsius"},"values":[10,10],"timestamps":[1234,1234]}\n'
         )
         self.assertEqual(
-            ACCEPTANCE.parse_exported_points(response, "synthetic"),
+            ACCEPTANCE.parse_exported_points(response, "synthetic", {"homemonitor_kind": "gauge", "homemonitor_unit": "celsius"}),
             [(1234, 10.0), (1234, 10.0)],
         )
+
+    def test_parser_rejects_lost_rollup_identity_labels(self):
+        response = b'{"metric":{"device":"synthetic","homemonitor_kind":"gauge"},"values":[10],"timestamps":[1234]}\n'
+        with self.assertRaisesRegex(ValueError, "identity labels"):
+            ACCEPTANCE.parse_exported_points(response, "synthetic", {"homemonitor_kind": "gauge", "homemonitor_unit": "celsius"})
 
     def test_victoria_metrics_service_template_deduplicates_replayed_samples(self):
         template = (SCRIPT.parents[1] / "deploy" / "victoriametrics.service.example").read_text()
@@ -89,6 +94,7 @@ class ExportedPointsTest(unittest.TestCase):
             with self.subTest(rule=rule.splitlines()[0]):
                 self.assertRegex(rule, r"(?m)^  by: \[.*\bdevice\b.*\]")
                 self.assertRegex(rule, r"(?m)^  by: \[.*\bhomemonitor_unit\b.*\]")
+                self.assertRegex(rule, r"(?m)^  by: \[.*\bhomemonitor_kind\b.*\]")
                 self.assertNotRegex(rule, r"(?m)^  dedup_interval:")
 
     def test_parser_rejects_mismatched_values_and_timestamps(self):

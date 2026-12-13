@@ -213,9 +213,10 @@ touch VictoriaMetrics data.
 
 `deploy/aggregation.yaml.example` configures 5-minute, 1-hour, and 1-day gauge
 levels (`min`, `max`, `sum_samples`, `count_samples`) and reset-aware counter
-increases, grouped by device and unit so output identities survive aggregation.
-VictoriaMetrics appends `_by_device_homemonitor_unit` to each derived metric;
-the graph API queries this same label-group suffix.
+increases, grouped by device, kind, and unit so output identities survive
+aggregation. VictoriaMetrics appends
+`_by_device_homemonitor_kind_homemonitor_unit` to each derived metric; the graph
+API queries this same label-group suffix.
 No stream aggregation dedup interval is configured: the global 1ms setting
 caused excessive dedup flushes, and a per-rule interval collapsed distinct
 samples in the disposable check. Storage-level dedup remains enabled for exact

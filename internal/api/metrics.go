@@ -195,7 +195,7 @@ func rollupInterval(step time.Duration) string {
 }
 
 func rollupMetricName(metric, interval, output string) string {
-	return metric + ":" + interval + "_by_device_homemonitor_unit_" + output
+	return metric + ":" + interval + "_by_device_homemonitor_kind_homemonitor_unit_" + output
 }
 
 func aggregatedGraphQueries(selector func(string) string, metric, kind, interval string, step time.Duration) map[string]string {
