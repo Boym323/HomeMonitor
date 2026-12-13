@@ -48,16 +48,27 @@ vmagent_remotewrite_samples_dropped_total{url="a"} 3
                 "values": [value for _, value in points],
             }).encode() + b"\n")
 
+        # VictoriaMetrics may change low significance digits on storage.
+        adjusted = json.loads(rows[0])
+        adjusted["values"][0] = str(float(adjusted["values"][0]) * (1 + 1e-13))
+        rows[0] = json.dumps(adjusted).encode() + b"\n"
+
         result = probe.verify_export(io.BytesIO(b"".join(rows)), events, 1, {shard: instance}, 2, 2)
         self.assertEqual(result["series"], probe.SERIES_PER_TARGET)
         self.assertEqual(result["expected_samples"], probe.SERIES_PER_TARGET * 4)
         self.assertEqual(result["observed_samples"], probe.SERIES_PER_TARGET * 4 - 1)
         self.assertEqual(result["missing_samples"], 1)
         self.assertEqual(result["duplicate_series"], 0)
+        self.assertEqual(result["precision_adjusted_samples"], 1)
+        self.assertLessEqual(result["maximum_relative_value_error"], probe.MAX_VALUE_RELATIVE_ERROR)
         self.assertEqual(len(result["export_sha256"]), 64)
         self.assertEqual(result["per_shard"][shard]["missing_samples"], 1)
         self.assertEqual(result["per_shard"][shard]["minimum_samples_per_series"], 3)
         self.assertEqual(result["per_shard"][shard]["maximum_samples_per_series"], 4)
+        adjusted["values"][0] = str(float(adjusted["values"][0]) * (1 + 1e-8))
+        rows[0] = json.dumps(adjusted).encode() + b"\n"
+        with self.assertRaisesRegex(ValueError, "sample value differs"):
+            probe.verify_export(io.BytesIO(b"".join(rows)), events, 1, {shard: instance}, 2, 2)
 
     def test_full_export_rejects_duplicate_timestamps(self):
         shard = "00"

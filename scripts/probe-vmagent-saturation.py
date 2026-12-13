@@ -34,6 +34,9 @@ MAX_RUNTIME_SECONDS = 1800
 QUERY_VISIBILITY_SECONDS = 31
 SCRAPE_INTERVAL_SECONDS = 2
 BURST_SAMPLES = 16
+# VictoriaMetrics documents that the least significant digits of values above
+# 12 significant decimal digits may change during storage compression.
+MAX_VALUE_RELATIVE_ERROR = 5e-12
 EVENT_RE = re.compile(
     r"generated_at=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z) "
     r"sample_timestamp_ms=(\d+) samples=(\d+) burst_samples=(\d+)"
@@ -226,6 +229,8 @@ def verify_export(
 
     seen_series: set[tuple[str, str, str]] = set()
     points = 0
+    precision_adjusted_points = 0
+    maximum_relative_value_error = 0.0
     missing = 0
     digest = hashlib.sha256()
     rows = 0
@@ -296,8 +301,12 @@ def verify_export(
             except (TypeError, ValueError) as exc:
                 raise ValueError("export contains a non-numeric sample") from exc
             wanted = burst_value(kind, device, index, sample_at_ns)
-            if not math.isfinite(value) or value != wanted:
+            relative_error = abs(value - wanted) / abs(wanted) if wanted else (0.0 if value == 0 else math.inf)
+            if not math.isfinite(value) or not math.isfinite(relative_error) or relative_error > MAX_VALUE_RELATIVE_ERROR:
                 raise ValueError(f"sample value differs from fixture for {key} at {timestamp}")
+            if value != wanted:
+                precision_adjusted_points += 1
+            maximum_relative_value_error = max(maximum_relative_value_error, relative_error)
             points += 1
 
     expected_rows = targets * SERIES_PER_TARGET
@@ -312,6 +321,9 @@ def verify_export(
         "observed_samples": points,
         "missing_samples": missing,
         "duplicate_series": 0,
+        "precision_adjusted_samples": precision_adjusted_points,
+        "maximum_relative_value_error": maximum_relative_value_error,
+        "allowed_relative_value_error": MAX_VALUE_RELATIVE_ERROR,
         "export_sha256": digest.hexdigest(),
         "per_shard": per_shard,
     }
