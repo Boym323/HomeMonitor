@@ -6,12 +6,42 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
+
+func TestAggregationPreservesKindForAPISelectors(t *testing.T) {
+	data, err := os.ReadFile("../../deploy/aggregation.yaml.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rules []struct {
+		By []string `yaml:"by"`
+	}
+	if err := yaml.Unmarshal(data, &rules); err != nil {
+		t.Fatal(err)
+	}
+	if len(rules) != 6 {
+		t.Fatalf("got %d aggregation rules, want 6", len(rules))
+	}
+	for i, rule := range rules {
+		found := false
+		for _, label := range rule.By {
+			if label == "homemonitor_kind" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("aggregation rule %d groups by %v; API selector requires homemonitor_kind", i+1, rule.By)
+		}
+	}
+}
 
 func TestRollupMetricNameIncludesConfiguredIdentityLabels(t *testing.T) {
 	if got, want := rollupMetricName("temperature_celsius", "5m", "min"), "temperature_celsius:5m_by_device_homemonitor_unit_min"; got != want {
