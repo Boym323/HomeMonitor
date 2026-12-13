@@ -72,6 +72,24 @@ Every metric has a `value` (or null), unit, collection method, and `verified`/`u
 
 The simplest free-component proposal is VictoriaMetrics Community single-node with one global retention period selected from measured capacity, plus `vmbackup`/`vmrestore` to a separate local filesystem or existing independently backed-up storage. This uses no additional database or RRD tier. It does **not** create separate raw, 5-minute, hourly, and daily retention windows: Community single-node applies the same global retention to stored series. Stream aggregation can reduce query cost but is not tiered retention. If independent downsample retention is a hard requirement, treat it as an architecture decision; do not imply that stream aggregation alone provides it. `vmbackup`/`vmrestore` are disaster-recovery tools, not a substitute for retention or off-host backup. A local backup on the same disk does not protect against disk loss.
 
+### First capacity estimate for the target profile
+
+For 24 devices × 400 raw series at 60-second intervals, raw ingestion is 160 samples/s or 13.824 million/day. The checked stream aggregation rules add 8.294 million 5-minute, 0.691 million hourly, and 28,800 daily output samples/day (four outputs for each gauge series and two for each counter series).
+
+VictoriaMetrics' upstream sizing guidance uses about 1 byte/sample as a planning average, adds one retention cycle (a month when retention exceeds 30 days), recommends 25% extra capacity for merge headroom, and says to add index space. This is a vendor estimate, not a measured HomeMonitor result; label cardinality and compression can change it. Applying that method gives:
+
+| Data and retention target | Rows including retention cycle | Approximate data space with 25% headroom |
+| --- | ---: | ---: |
+| Raw, 90 days (+30 day cycle) | 1.659 billion | 2.07 GB (1.93 GiB) |
+| 5-minute rollups, 1 year (+30 days) | 3.276 billion | 4.10 GB (3.81 GiB) |
+| Hourly rollups, 5 years (+30 days) | 1.282 billion | 1.60 GB (1.49 GiB) |
+| Daily rollups, 10 years (+30 days) | 106 million | 0.13 GB (0.12 GiB) |
+| **Tiered target total** | **6.323 billion** | **7.90 GB (7.36 GiB), plus indexes** |
+
+Community single-node cannot implement those four retention windows in one instance. A single global 90-day retention holding raw plus all configured rollups is estimated at 3.43 GB (3.19 GiB) plus indexes, but it does not preserve the longer rollup histories. One global 10-year retention holding raw and every rollup for all ten years is estimated at 105 GB (97.8 GiB) plus indexes, because it retains raw data longer than the target. A separate backup copy needs its own additional capacity.
+
+Before sizing a DEV or production disk, measure actual `vm_data_size_bytes` per non-index row with the pinned release, after merge, using representative labels and the chosen scrape interval. The current model is an estimate only. The owner must choose whether to provide substantially more disk for one simple global-retention instance, approve an independently tested multi-instance tiering design, or change the long-term retention target. Do not select among these in code or infer tiered retention from the stream aggregation configuration.
+
 ## Upstream tool review
 
 Prefer official tooling where it covers the job:
@@ -101,6 +119,7 @@ Apache-2.0 is a reasonable candidate for HomeMonitor if the owner wants permissi
 
 - [VictoriaMetrics vmagent](https://docs.victoriametrics.com/victoriametrics/vmagent/) and [single-node scraping](https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/)
 - [VictoriaMetrics rollup result cache and cache tuning](https://docs.victoriametrics.com/victoriametrics/#rollup-result-cache)
+- [VictoriaMetrics retention and disk sizing guidance](https://docs.victoriametrics.com/guides/understand-your-setup-size/)
 - [vmbackup](https://docs.victoriametrics.com/victoriametrics/vmbackup/) and [vmrestore](https://docs.victoriametrics.com/victoriametrics/vmrestore/)
 - [Prometheus promtool](https://prometheus.io/docs/prometheus/latest/command-line/promtool/)
 - [snmp_exporter generator](https://github.com/prometheus/snmp_exporter/tree/main/generator)
