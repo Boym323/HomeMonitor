@@ -69,6 +69,14 @@ def stop(process: subprocess.Popen | None) -> None:
         process.wait(timeout=10)
 
 
+def start_vm(vm_binary: Path, vm_data: Path, vm_port: int, config: Path, environment: dict[str, str], log) -> subprocess.Popen:
+    return subprocess.Popen([
+        str(vm_binary), f"-storageDataPath={vm_data}", f"-httpListenAddr=127.0.0.1:{vm_port}",
+        "-retentionPeriod=30d", "-memory.allowedPercent=10", "-dedup.minScrapeInterval=1ms",
+        f"-promscrape.config={config}",
+    ], env=environment, stdout=log, stderr=subprocess.STDOUT)
+
+
 def fixture_scrape_timestamps(log_path: Path) -> list[int]:
     timestamps = []
     for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -105,6 +113,7 @@ def main() -> int:
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--temp-root", type=Path, default=Path("/var/tmp/homemonitor-native-scrape-probes"))
     parser.add_argument("--visibility-wait", type=int, default=31)
+    parser.add_argument("--check-restart", action="store_true", help="restart VictoriaMetrics after the first scrape and verify persisted raw samples plus a new scrape")
     args = parser.parse_args()
     if not 31 <= args.visibility_wait <= 120:
         parser.error("visibility wait must be 31..120 seconds")
@@ -172,11 +181,7 @@ def main() -> int:
         else:
             raise TimeoutError("synthetic fixture did not become ready")
 
-        vm = subprocess.Popen([
-            str(vm_binary), f"-storageDataPath={vm_data}", f"-httpListenAddr=127.0.0.1:{vm_port}",
-            "-retentionPeriod=30d", "-memory.allowedPercent=10", "-dedup.minScrapeInterval=1ms",
-            f"-promscrape.config={config}",
-        ], env=environment, stdout=vm_log, stderr=subprocess.STDOUT)
+        vm = start_vm(vm_binary, vm_data, vm_port, config, environment, vm_log)
         vm_url = f"http://127.0.0.1:{vm_port}"
         deadline = time.monotonic() + 100
         timestamps = []
@@ -207,6 +212,33 @@ def main() -> int:
             if current == timestamps:
                 break
             timestamps = current
+        restart_result = {"performed": False}
+        if args.check_restart:
+            before_restart = fixture_scrape_timestamps(fixture_log_path)
+            if not before_restart:
+                raise ValueError("native scrape disappeared before the restart check")
+            stop(vm)
+            vm = None
+            vm = start_vm(vm_binary, vm_data, vm_port, config, environment, vm_log)
+            restart_deadline = time.monotonic() + 100
+            after_restart = before_restart
+            while time.monotonic() < restart_deadline:
+                if vm.poll() is not None:
+                    raise RuntimeError("VictoriaMetrics exited during the restart check")
+                current = fixture_scrape_timestamps(fixture_log_path)
+                if len(current) > len(before_restart):
+                    after_restart = current
+                    break
+                time.sleep(0.5)
+            else:
+                raise TimeoutError("VictoriaMetrics did not resume native scraping within 100 seconds")
+            restart_result = {
+                "performed": True,
+                "scrapes_before_restart": len(before_restart),
+                "scrapes_after_restart": len(after_restart) - len(before_restart),
+                "gap_between_scrapes_seconds": (after_restart[len(before_restart)] - before_restart[-1]) / 1000,
+                "persistent_queue": False,
+            }
         time.sleep(args.visibility_wait)
         timestamps = fixture_scrape_timestamps(fixture_log_path)
         report_basis = queue_report_from_timestamps(timestamps)
@@ -236,6 +268,7 @@ def main() -> int:
             "config_sha256": sha256_file(config),
             "probe_script_sha256": sha256_file(Path(__file__).resolve()),
             "query_visibility_wait_seconds": args.visibility_wait,
+            "restart_check": restart_result,
             "stream_aggregation": False,
             "queue": "none in native scrape path",
             "production_or_active_dev_data_used": False,
