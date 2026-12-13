@@ -51,6 +51,24 @@ class RawGraphValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "preserve the empty window as null"):
             PROBE.validate_graph(graph_response(row), "gauge")
 
+    def test_incomplete_rollup_fallback_requires_raw_min_average_and_late_max(self):
+        row = {"min": [[0, "7"]], "avg": [[0, "13"]], "max": [[0, "999"]]}
+        self.assertEqual(
+            PROBE.validate_incomplete_rollup_fallback(graph_response(row)),
+            {"min": 7, "avg": 13, "max": 999, "incomplete_rollup_rejected": True},
+        )
+
+    def test_fallback_validator_rejects_stale_rollup_values(self):
+        row = {"min": [[0, "10"]], "avg": [[0, "30"]], "max": [[0, "20"]]}
+        with self.assertRaisesRegex(ValueError, "raw min values"):
+            PROBE.validate_incomplete_rollup_fallback(graph_response(row))
+
+    def test_incomplete_rollup_fixture_includes_a_late_raw_maximum(self):
+        exposition = PROBE.incomplete_rollup_exposition("synthetic_metric", "synthetic-device", "units", 1800)
+        lines = exposition.decode().splitlines()
+        self.assertTrue(any(line.startswith('synthetic_metric{') and " 999 " in line for line in lines))
+        self.assertEqual(sum(":5m_by_device_homemonitor_kind_homemonitor_unit_count_samples{" in line for line in lines), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

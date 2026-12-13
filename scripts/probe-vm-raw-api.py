@@ -110,6 +110,36 @@ def validate_graph(body: bytes, kind: str) -> dict:
     return {"increase": 18}
 
 
+def incomplete_rollup_exposition(metric: str, device: str, unit: str, start_seconds: int) -> bytes:
+    labels = f'device="{device}",homemonitor_kind="gauge",homemonitor_unit="{unit}"'
+    lines = []
+    for offset, value in ((60, 7), (360, 11), (480, 15), (660, 999)):
+        lines.append(f'{metric}{{{labels}}} {value} {(start_seconds + offset) * 1000}')
+    outputs = (
+        ("min", 10), ("max", 20), ("sum_samples", 30), ("count_samples", 1),
+    )
+    for offset in range(0, 16 * 60, 5 * 60):
+        timestamp = (start_seconds + offset) * 1000 - (1000 if offset == 0 else 0)
+        for output, value in outputs:
+            rollup = f"{metric}:5m_by_device_homemonitor_kind_homemonitor_unit_{output}"
+            lines.append(f'{rollup}{{{labels}}} {value} {timestamp}')
+    return ("\n".join(lines) + "\n").encode()
+
+
+def validate_incomplete_rollup_fallback(body: bytes) -> dict:
+    response = json.loads(body)
+    rows = response.get("data", {}).get("result")
+    if response.get("status") != "success" or not isinstance(rows, list) or len(rows) != 1:
+        raise ValueError("HomeMonitor fallback graph did not return exactly one series")
+    row = rows[0]
+    expected = {"min": 7, "avg": 13, "max": 999}
+    for name, value in expected.items():
+        observed = non_null_values(row, name)
+        if not any(math.isclose(point, value, rel_tol=1e-9, abs_tol=1e-9) for point in observed):
+            raise ValueError(f"incomplete rollup was not replaced by raw {name} values")
+    return {**expected, "incomplete_rollup_rejected": True}
+
+
 def stop_process(process: subprocess.Popen | None) -> None:
     if process is None or process.poll() is not None:
         return
@@ -181,6 +211,13 @@ def run(args) -> dict:
                         f"{value} {timestamp * 1000}\n"
                     )
             request_bytes(vm_url + "/api/v1/import/prometheus", "".join(exposition).encode(), "text/plain; version=0.0.4")
+            fallback_metric = "hm_rollup_fallback_" + format(time.time_ns() & 0xFFFFFF, "06x")
+            fallback_device = "synthetic-rollup-fallback"
+            request_bytes(
+                vm_url + "/api/v1/import/prometheus",
+                incomplete_rollup_exposition(fallback_metric, fallback_device, "units", end_seconds - 15 * 60),
+                "text/plain; version=0.0.4",
+            )
             # Respect the configured query visibility delay before calling the API.
             time.sleep(31)
 
@@ -230,11 +267,25 @@ def run(args) -> dict:
                 except ValueError as exc:
                     raise ValueError(f"{exc}; API range={from_time}..{to_time}") from exc
 
+            fallback_from = datetime.fromtimestamp(end_seconds - 15 * 60, timezone.utc).isoformat().replace("+00:00", "Z")
+            fallback_to = datetime.fromtimestamp(end_seconds, timezone.utc).isoformat().replace("+00:00", "Z")
+            fallback_query = urlencode({
+                "metric": fallback_metric, "device": fallback_device, "from": fallback_from,
+                "to": fallback_to, "width": "4", "kind": "gauge",
+            })
+            try:
+                rollup_fallback = validate_incomplete_rollup_fallback(
+                    request_bytes(api_url + "/api/v1/metrics?" + fallback_query)
+                )
+            except ValueError as exc:
+                raise ValueError(f"{exc}; fallback range={fallback_from}..{fallback_to}") from exc
+
             return {
                 "status": "pass", "range": {"from": from_time, "to": to_time, "query_visibility_wait_seconds": 31},
                 "samples_per_series": 4, "series": 2, "sample_offsets_seconds": SAMPLE_OFFSETS_SECONDS,
                 "irregular_sampling": True, "leading_empty_window_preserved": True, "stream_aggregation": False,
                 "expected_api_results": results,
+                "incomplete_rollup_fallback": rollup_fallback,
                 "victoria_metrics": {"version": vm_version.stdout.strip(), "sha256": vm_sha},
                 "homemonitor": {"commit": source_commit.stdout.strip(), "binary_sha256": hm_sha,
                                 "build_metadata": hm_build.stdout.strip()},
