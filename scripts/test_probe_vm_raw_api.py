@@ -44,6 +44,13 @@ class RawGraphValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "preserve the empty window as null"):
             PROBE.validate_graph(graph_response(row), "gauge")
 
+    def test_later_null_does_not_substitute_for_empty_leading_window(self):
+        row = {"min": [[0, 0], [1, None], [2, "5"]],
+               "avg": [[0, 0], [1, None], [2, "12.5"]],
+               "max": [[0, 0], [1, None], [2, "20"]]}
+        with self.assertRaisesRegex(ValueError, "preserve the empty window as null"):
+            PROBE.validate_graph(graph_response(row), "gauge")
+
 
 if __name__ == "__main__":
     unittest.main()

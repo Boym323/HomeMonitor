@@ -78,10 +78,11 @@ def non_null_values(result: dict, key: str) -> list[float]:
     return output
 
 
-def has_explicit_null(result: dict, key: str) -> bool:
+def has_leading_null(result: dict, key: str) -> bool:
     values = result.get(key)
-    return isinstance(values, list) and any(
-        isinstance(point, list) and len(point) == 2 and point[1] is None for point in values
+    return (
+        isinstance(values, list) and bool(values) and isinstance(values[0], list)
+        and len(values[0]) == 2 and values[0][1] is None
     )
 
 
@@ -98,13 +99,13 @@ def validate_graph(body: bytes, kind: str) -> dict:
         for name, expected in (("min", 5), ("avg", 12.5), ("max", 20)):
             if not any(math.isclose(value, expected, rel_tol=1e-9, abs_tol=1e-9) for value in observed[name]):
                 raise ValueError(f"raw gauge {name} did not contain the expected value")
-            if not has_explicit_null(row, name):
+            if not has_leading_null(row, name):
                 raise ValueError(f"raw gauge {name} did not preserve the empty window as null")
         return {name: expected for name, expected in (("min", 5), ("avg", 12.5), ("max", 20))}
     observed = non_null_values(row, "avg")
     if not any(math.isclose(value, 18, rel_tol=1e-9, abs_tol=1e-9) for value in observed):
         raise ValueError("raw counter query did not produce the expected reset-aware increase")
-    if not has_explicit_null(row, "avg"):
+    if not has_leading_null(row, "avg"):
         raise ValueError("raw counter query did not preserve the empty window as null")
     return {"increase": 18}
 
