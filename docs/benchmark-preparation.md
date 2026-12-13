@@ -1,6 +1,6 @@
 # Architecture comparison preparation
 
-This is a plan and generic configuration set only. No component is installed or started by these files. Do not access, read, stop, restart, or change benchmark A4. Run comparisons only after A4 is confirmed complete and an isolated test window is separately authorized. Use synthetic data and separate datadirs; leave production and LibreNMS untouched.
+This document contains generic configurations and procedures; it does not install or start components. Benchmark A4 ended with an overall `PARTIAL` result. Preserve its evidence and do not overwrite or repurpose its artifacts. New comparisons use synthetic data, fresh isolated datadirs, and disposable loopback instances; leave production and LibreNMS untouched.
 
 ## Candidate paths
 
@@ -14,15 +14,14 @@ Use the same deterministic synthetic source and series labels, values, timestamp
 
 ## Short elimination phase first
 
-These checks are the first proposed tests after A4, in an isolated environment. They are intentionally short and should reject incompatible candidates before any long run:
+The initial short elimination checks are recorded in the protected DokuWiki project plan. They established artifact/version/config validity, full-profile fixture reachability, and short outage/restart behavior for selected paths, but did not close full raw-data parity, complete rollup correctness, or all recovery cases. Do not repeat completed checks without a specific evidence gap. Remaining correctness gates, before any new long comparison, are:
 
-1. Verify signed/checksummed upstream artifacts, exact version, architecture, license/NOTICE, and config syntax/dry-run. No external targets.
-2. Start a tiny synthetic fixture and verify target discovery, expected labels, sample types, units, timestamps, and missing-data behavior for each candidate.
-3. Use a shared loopback fixture for each interface: HomeMonitor collects unique HTTP/JSON paths, while B and C scrape its Prometheus endpoint. Check values and labels against each sample's actual timestamp; do not force matching timestamps between independent runs.
-4. Exercise a brief sink outage and collector restart with a small bounded backlog. Compare lost, duplicate, stale, and replayed samples. Reject any unexplained difference.
-5. Check one short representative query and one counter reset/gauge spike/missing interval against expected results. Validate alert rules with upstream tools; use a local mock Alertmanager sink only if delivery timing is under test.
+1. Run a clean, complete raw-data parity check with exact expected and exported samples, labels, timestamps, values, missing samples, and duplicates.
+2. Verify raw query results and API fallback against retained source data on a disposable VictoriaMetrics instance. Treat stream rollups as unusable until gauge and counter outputs pass exact live checks, including late replay and incomplete windows.
+3. Finish isolated outage, restart, replay, saturation, and recovery checks for each candidate that remains under consideration. Record actual retained queue capacity and explicit data deficits.
+4. Verify remaining collector integrations, alerts, backup/restore, and update/rollback paths with synthetic or simulated endpoints.
 
-Only candidates that pass every data correctness and safety gate advance. Do not benchmark alternatives that cannot provide equivalent data or recovery semantics. These short probes are proposals, not executed results.
+Only candidates that pass every data correctness and safety gate advance. Do not benchmark alternatives that cannot provide equivalent data or recovery semantics. Keep each result `PARTIAL` when required evidence is missing.
 
 ## Long benchmark phase for survivors
 
@@ -44,7 +43,7 @@ Project targets for the whole monitoring service group (HomeMonitor, VictoriaMet
 
 Acceptance requires all correctness gates and all measurable performance targets to pass. The synthetic expected and observed sample sets must match exactly by metric, labels, timestamp, and value; unexplained losses or duplicates fail. Missing observations must remain missing, never become zero. Gauge spikes, counter resets, late samples, rollup min/max/sum/count, alert transitions, and restored query results must match their expected fixture. Queue saturation and restart behavior must be explicit and measured; a candidate that silently loses samples or cannot enforce its declared capacity fails. Any unavailable required physical I/O metric makes the result partial. Report CPU, RAM, IOPS, capacity and latency fields even when a value is unavailable.
 
-Do not publish A4 results to GitHub. After A4 is independently confirmed complete, place its concise result record under the protected DokuWiki page `projekty:homemonitor:historie#a4`, with the schema-conforming JSON and supporting CSV attached to the `projekty:homemonitor:historie` media namespace as `<run-id>-A4-results.json` and `<run-id>-A4-metrics.csv`. Leave A4's existing source artifacts where they are and link to them from that record; do not read, copy, move, or summarize them before completion.
+Do not publish A4 results to GitHub. Its concise result and limitations belong in the protected DokuWiki history. Keep original A4 source artifacts immutable; add corrections as separately identified evidence and link to the originals rather than replacing them.
 
 ## Prepared upstream configurations
 
