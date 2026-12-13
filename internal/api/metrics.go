@@ -470,6 +470,7 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "storage query failed", http.StatusBadGateway)
 		return
 	}
+	hadRollupResults := kind != "state" && to.Sub(from) >= 10*time.Minute && len(combined) > 0
 	if kind != "state" && to.Sub(from) >= 10*time.Minute {
 		bucket := map[string]time.Duration{"5m": 5 * time.Minute, "1h": time.Hour, "24h": 24 * time.Hour}[rollupInterval(step)]
 		if !hasCompleteRollupCoverage(combined, queryFrom, queryTo, step, bucket, kind) {
@@ -488,6 +489,10 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 			combined, err = fetch(rawGraphQueries(selector(metric), kind, step))
 			if err != nil {
 				http.Error(w, "storage query failed", http.StatusBadGateway)
+				return
+			}
+			if len(combined) == 0 && hadRollupResults {
+				http.Error(w, "raw samples unavailable to verify retained rollups", http.StatusServiceUnavailable)
 				return
 			}
 		}

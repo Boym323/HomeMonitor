@@ -228,6 +228,46 @@ func TestMetricsFallsBackWhenRawSamplesAreMissingFromExistingRollupWindow(t *tes
 	}
 }
 
+type unavailableRawAfterRollupQuery struct {
+	rollupQueries int
+	rawFallback   bool
+}
+
+func (q *unavailableRawAfterRollupQuery) QueryRange(_ context.Context, query string, from, to time.Time, step time.Duration) ([]byte, error) {
+	if strings.Contains(query, `{__name__="temperature_celsius",device=`) {
+		q.rawFallback = true
+		return []byte(`{"status":"success","data":{"resultType":"matrix","result":[]}}`), nil
+	}
+	q.rollupQueries++
+	value := "7"
+	if strings.HasPrefix(query, "count_over_time({__name__=\"temperature_celsius:5m_by_device_homemonitor_kind_homemonitor_unit_count_samples\"") {
+		value = "1"
+	} else if strings.Contains(query, " - count_over_time(") {
+		value = "1440" // retained count_samples cannot be compared to expired raw rows
+	}
+	points := make([][]any, 0)
+	for at := from; !at.After(to); at = at.Add(step) {
+		points = append(points, []any{float64(at.Unix()), value})
+	}
+	body, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{map[string]any{"metric": map[string]string{"device": "dev-1", "homemonitor_kind": "gauge"}, "values": points}}}})
+	return body, nil
+}
+
+func TestMetricsMarksUnverifiableRetainedRollupWhenRawFallbackIsEmpty(t *testing.T) {
+	store := &unavailableRawAfterRollupQuery{}
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	h := Handler{Store: store, Now: func() time.Time { return now }}
+	r := httptest.NewRequest("GET", "/api/v1/metrics?metric=temperature_celsius&device=dev-1&from="+now.Add(-time.Hour).Format(time.RFC3339)+"&to="+now.Format(time.RFC3339)+"&width=20", nil)
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "raw samples unavailable to verify retained rollups") {
+		t.Fatalf("unverifiable retained rollup was not reported explicitly: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if store.rollupQueries == 0 || !store.rawFallback {
+		t.Fatalf("expected rollup inspection followed by raw fallback: %+v", store)
+	}
+}
+
 type incompleteCounterWindowQuery struct{ rawFallback bool }
 
 func (q *incompleteCounterWindowQuery) QueryRange(_ context.Context, query string, from, to time.Time, step time.Duration) ([]byte, error) {

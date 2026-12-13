@@ -3,6 +3,7 @@
   import uPlot from 'uplot';
   import 'uplot/dist/uPlot.min.css';
   import { prepareChart, type GraphSeries } from './graph-data';
+  import { graphHTTPError } from './graph-error';
 
   type QueryResponse = { status: string; data?: { result?: GraphSeries[] }; error?: string };
   type DeviceStatus = { state: 'unknown' | 'available' | 'degraded' | 'unavailable' };
@@ -62,7 +63,7 @@
       params.set('device', device.trim());
       params.set('kind', kind);
       const response = await fetch(`/api/v1/metrics?${params}`, { signal: controller.signal, headers: { Accept: 'application/json' } });
-      if (!response.ok) throw new Error(response.status === 503 ? 'Úložiště metrik není dostupné.' : `Dotaz selhal (HTTP ${response.status}).`);
+      if (!response.ok) throw graphHTTPError(response.status, await response.text());
       const body = await response.json() as QueryResponse;
       const rows = body.data?.result ?? [];
       const prepared = prepareChart(rows);
