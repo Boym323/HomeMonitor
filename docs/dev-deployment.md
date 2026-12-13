@@ -97,14 +97,18 @@ is rejected while the last accepted scheduler configuration remains active;
 restore a private regular file to resume updates. Alert-rule reload also uses a
 nonblocking processor lock: if incident journal work is in progress, that
 reload attempt is rejected and retried on the next watcher interval instead of
-making the scheduler wait on journal I/O. This behavior has unit/CI coverage,
-but its timing and filesystem behavior still need DEV runtime acceptance.
+making the scheduler wait on journal I/O. An opt-in transient-systemd runtime
+probe also verifies an atomic collector-inventory replacement, continued
+scheduled collection after an invalid replacement is rejected, and successful
+collection and queue delivery after the next valid replacement. The probe uses
+only a synthetic loopback source and sink; it does not exercise production
+inventory or notification endpoints.
 
 The split is an initial process boundary, not yet an update-continuity
-acceptance. Poller handoff, configuration reload, persistent metric queue,
-poller-lock contention, automated rollback, and runtime/systemd restart behavior
-still require their own runtime DEV acceptance before replacing the running
-combined unit.
+acceptance. Poller-mode handoff, poller-lock contention, and its combined update
+with the API still require runtime DEV acceptance before replacing the running
+combined unit. The existing transient tests separately cover persistent queue
+replay, automated rollback, and process restart behavior.
 Templates and sanitized environment examples are included in build artifacts;
 review and install them only in a separately approved DEV change.
 

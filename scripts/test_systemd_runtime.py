@@ -525,6 +525,178 @@ class SystemdRuntimeTest(unittest.TestCase):
                 self.assertFalse(state_dir.exists(), "temporary poller StateDirectory was not cleaned")
                 self.assertFalse(runtime_dir.exists(), "temporary poller RuntimeDirectory was not cleaned")
 
+    def test_atomic_inventory_reload_keeps_collection_running(self):
+        with tempfile.TemporaryDirectory(prefix="homemonitor-reload-runtime-", dir="/run") as temp:
+            root = Path(temp)
+            root.chmod(0o755)
+            config_path = root / "collectors.yaml"
+            binary = root / "homemonitor"
+            subprocess.run(["go", "build", "-o", str(binary), "./cmd/homemonitor"], cwd=REPO, check=True)
+            binary.chmod(0o755)
+
+            try:
+                service_user = pwd.getpwnam("nobody")
+                service_group = grp.getgrgid(service_user.pw_gid)
+            except KeyError:
+                self.skipTest("the nobody service account is required")
+
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                port = listener.getsockname()[1]
+
+            request_counts = Counter()
+            request_lock = threading.Lock()
+
+            class SourceHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    with request_lock:
+                        request_counts[self.path] += 1
+                    body = b'{"data":{"value":7}}\n'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *_args):
+                    pass
+
+            source = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SourceHandler)
+            source_thread = threading.Thread(target=source.serve_forever, daemon=True)
+            source_thread.start()
+            self.addCleanup(source.server_close)
+            self.addCleanup(source.shutdown)
+            self.addCleanup(source_thread.join, 2)
+
+            def inventory(endpoint):
+                return (
+                    "collectors:\n"
+                    "  - id: reload-probe\n"
+                    "    module: http_json\n"
+                    "    target: synthetic-reload-source\n"
+                    f"    endpoint: http://127.0.0.1:{source.server_address[1]}{endpoint}\n"
+                    "    metrics:\n"
+                    "      - name: synthetic_reload_value\n"
+                    "        unit: count\n"
+                    "        kind: gauge\n"
+                    "        path: data.value\n"
+                    "    interval: 5s\n"
+                    "    timeout: 2s\n"
+                ).encode()
+
+            def atomic_replace(payload):
+                candidate = root / f"collectors-{uuid.uuid4().hex}.yaml"
+                fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.write(fd, payload)
+                    os.fchown(fd, service_user.pw_uid, service_user.pw_gid)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.replace(candidate, config_path)
+                directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+
+            atomic_replace(inventory("/first"))
+            state_name = f"homemonitor-reload-{uuid.uuid4().hex}"
+            state_dir = Path("/var/lib") / state_name
+            unit = f"homemonitor-reload-{uuid.uuid4().hex}.service"
+            self.assertFalse(state_dir.exists(), "randomized reload StateDirectory already exists")
+            status_url = f"http://127.0.0.1:{port}/api/v1/status"
+            victoria_url, close_victoria = _start_synthetic_victoria_sink()
+            self.addCleanup(close_victoria)
+            hardening = [
+                "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes", "--property=PrivateDevices=yes",
+                "--property=ProtectSystem=strict", "--property=ProtectHome=yes",
+                "--property=ProtectKernelTunables=yes", "--property=ProtectKernelModules=yes",
+                "--property=ProtectControlGroups=yes", "--property=LockPersonality=yes",
+                "--property=RestrictSUIDSGID=yes", "--property=RestrictRealtime=yes",
+                "--property=CapabilityBoundingSet=", "--property=UMask=0077",
+            ]
+            command = [
+                "systemd-run", "--quiet", f"--unit={unit}", "--collect",
+                "--setenv=HOMEMONITOR_PROCESS_MODE=all",
+                f"--setenv=HOMEMONITOR_CONFIG={config_path}",
+                f"--setenv=HOMEMONITOR_DATA_DIR={state_dir}",
+                f"--setenv=HOMEMONITOR_VICTORIA_URL={victoria_url}",
+                f"--setenv=HOMEMONITOR_LISTEN_ADDR=127.0.0.1:{port}",
+                "--property=Type=simple", f"--property=User={service_user.pw_name}",
+                f"--property=Group={service_group.gr_name}", "--property=Restart=on-failure",
+                "--property=RestartSec=1s", "--property=TimeoutStopSec=15s",
+                f"--property=StateDirectory={state_name}", "--property=StateDirectoryMode=0700",
+                f"--property=ReadWritePaths={state_dir}", "--property=MemoryMax=256M", "--property=CPUQuota=50%",
+                *hardening, str(binary),
+            ]
+
+            def read_status():
+                with urllib.request.urlopen(status_url, timeout=1) as response:
+                    self.assertEqual(response.status, 200)
+                    return json.loads(response.read())
+
+            def wait_for_count(path, minimum, timeout=15):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    with request_lock:
+                        count = request_counts[path]
+                    if count >= minimum:
+                        return count
+                    if self.show(unit, "ActiveState") in ("failed", "inactive"):
+                        self.fail(f"reload probe service stopped before collecting {path}")
+                    time.sleep(0.1)
+                self.fail(f"reload probe did not collect {path} {minimum} times")
+
+            try:
+                self.run_system(*command)
+                self.wait_ready(unit, f"http://127.0.0.1:{port}/healthz")
+                wait_for_count("/first", 2)
+                first_status = read_status()["collectors"]["reload-probe"]
+                self.assertEqual(first_status["failures"], 0)
+                self.assertGreater(first_status["sample_count"], 0)
+
+                atomic_replace(inventory("/second"))
+                wait_for_count("/second", 2, timeout=20)
+                time.sleep(1)
+                second_status = read_status()["collectors"]["reload-probe"]
+                self.assertEqual(second_status["failures"], 0)
+                self.assertEqual(second_status["missed_runs"], 0)
+                with request_lock:
+                    old_count = request_counts["/first"]
+                    second_count = request_counts["/second"]
+
+                atomic_replace(b"collectors: [invalid\n")
+                wait_for_count("/second", second_count + 2, timeout=30)
+                self.assertEqual(read_status()["collectors"]["reload-probe"]["failures"], 0)
+                with request_lock:
+                    self.assertEqual(request_counts["/first"], old_count, "old inventory kept collecting after reload")
+                    self.assertGreaterEqual(request_counts["/second"], second_count + 2)
+
+                atomic_replace(inventory("/third"))
+                wait_for_count("/third", 2, timeout=20)
+                final = read_status()
+                collector = final["collectors"]["reload-probe"]
+                self.assertEqual(collector["failures"], 0)
+                self.assertEqual(collector["missed_runs"], 0)
+                queue = final["metric_queue"]
+                self.assertEqual(queue["dropped_batches"], 0)
+                self.assertFalse(queue["uncertain"])
+                self.assertFalse(collector["storage_error"])
+                drain_deadline = time.monotonic() + 10
+                while (queue["pending_batches"] != 0 or queue["pending_bytes"] != 0) and time.monotonic() < drain_deadline:
+                    time.sleep(0.1)
+                    queue = read_status()["metric_queue"]
+                self.assertEqual(queue["pending_batches"], 0)
+                self.assertEqual(queue["pending_bytes"], 0)
+                self.assertFalse(queue["last_delivery_error"])
+            finally:
+                self.run_system("systemctl", "stop", unit, check=False, capture_output=True, timeout=15)
+                self.run_system("systemctl", "reset-failed", unit, check=False, capture_output=True)
+                if state_dir.exists():
+                    shutil.rmtree(state_dir)
+                self.assertFalse(state_dir.exists(), "temporary reload StateDirectory was not cleaned")
+
     def test_poller_replays_persisted_metric_batch_after_restart(self):
         try:
             outage_seconds = int(os.environ.get("HOMEMONITOR_TEST_VM_OUTAGE_SECONDS", "0"))
