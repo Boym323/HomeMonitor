@@ -25,6 +25,7 @@ class FixtureContractTest(unittest.TestCase):
         PARITY.validate_cycles(76, allow_long_soak=True)
         with self.assertRaisesRegex(ValueError, "between 1 and 76"):
             PARITY.validate_cycles(77, allow_long_soak=True)
+        self.assertGreaterEqual(PARITY.EXPORT_LIMIT_BYTES, 80_500_000)
 
     def test_profile_contains_exactly_9600_unique_series(self):
         series = PARITY.expected_series()
