@@ -34,7 +34,11 @@ the VictoriaMetrics Community adapter.
   counts when retries are present. A replay after restart may be counted again
   by stream aggregation. The count comparison is unavailable after raw retention expires; that
   case remains an acceptance/design limit, and at-least-once delivery is not an
-  exactly-once guarantee.
+  exactly-once guarantee. If rollup rows exist but the raw fallback contains no
+  series, the API returns HTTP 503 with an explicit verification error instead
+  of returning a successful empty graph. This avoids implying that retained
+  values were checked or that the historical device had no samples; it does
+  not recover the expired raw data or make the rollup complete.
 - The deduplication order and interval semantics are documented in the
   [VictoriaMetrics stream aggregation deduplication guide](https://docs.victoriametrics.com/stream-aggregation/#deduplication)
   and [single-node deduplication guide](https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/#deduplication).
