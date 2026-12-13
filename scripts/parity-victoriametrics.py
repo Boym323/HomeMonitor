@@ -146,7 +146,10 @@ def parse_and_verify_export(data: bytes, report: dict) -> dict:
     expected_points = sum(calls_by_device.values()) * (GAUGES + COUNTERS)
     if len(seen) != EXPECTED_SAMPLES or matched_points != expected_points or expected_points != report.get("samples_collected"):
         raise ValueError(f"raw export has {matched_points} samples; expected exactly {expected_points}")
-    return {"series": len(seen), "samples": matched_points, "labels_timestamps_values_equal": True, "duplicates": 0}
+    return {
+        "series": len(seen), "samples": matched_points, "labels_timestamps_values_equal": True,
+        "duplicates": 0, "raw_export_bytes": len(data), "raw_export_sha256": hashlib.sha256(data).hexdigest(),
+    }
 
 
 def free_bytes(path: Path) -> int:
@@ -289,7 +292,8 @@ def run(args) -> dict:
                 "collection": {"run_started_utc": report["run_started_utc"], "run_ended_utc": report["run_ended_utc"],
                                 "calls": report["collection_calls"], "samples": report["samples_collected"],
                                 "calls_by_device": report["collection_calls_by_device"],
-                                "timestamps_utc": report["first_collection_times_utc"]},
+                                "first_timestamps_utc": report["first_collection_times_utc"],
+                                "last_timestamps_utc": report["last_collection_times_utc"]},
                 "victoria_metrics": {"sha256": vm_sha, "version": vm_version.stdout.strip()},
                 "fixture_binary_sha256": fixture_sha, "fixture_build_metadata": build_info.stdout.strip(),
                 "fixture_commit": source_commit.stdout.strip(), "probe_source_sha256": sha256_file(Path(__file__).resolve()),

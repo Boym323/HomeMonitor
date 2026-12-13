@@ -1,6 +1,7 @@
 """Unit tests for the disposable full-profile raw parity probe."""
 
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
 import unittest
@@ -58,8 +59,12 @@ class ExportValidationTest(unittest.TestCase):
         return b"".join(json.dumps(row).encode() + b"\n" for row in self.rows)
 
     def test_exact_full_export_passes(self):
-        result = PARITY.parse_and_verify_export(self.export(), self.report)
-        self.assertEqual(result, {"series": 2, "samples": 2, "labels_timestamps_values_equal": True, "duplicates": 0})
+        data = self.export()
+        result = PARITY.parse_and_verify_export(data, self.report)
+        self.assertEqual(result, {
+            "series": 2, "samples": 2, "labels_timestamps_values_equal": True, "duplicates": 0,
+            "raw_export_bytes": len(data), "raw_export_sha256": hashlib.sha256(data).hexdigest(),
+        })
 
     def test_multiple_cycles_require_equal_timestamps_for_every_series(self):
         second = self.timestamp + 60_000
