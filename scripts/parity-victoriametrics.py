@@ -23,6 +23,8 @@ COUNTERS = 200
 EXPECTED_SAMPLES = DEVICES * (GAUGES + COUNTERS)
 MIN_FREE_BYTES = 2 * 1024**3
 EXPORT_LIMIT_BYTES = 64 << 20
+MAX_SHORT_CYCLES = 6
+MAX_SOAK_CYCLES = 76
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
@@ -162,6 +164,13 @@ def reserve_loopback_port() -> int:
         return listener.getsockname()[1]
 
 
+def validate_cycles(cycles: int, allow_long_soak: bool = False) -> None:
+    if cycles < 1 or cycles > MAX_SOAK_CYCLES:
+        raise ValueError(f"cycles must be between 1 and {MAX_SOAK_CYCLES}")
+    if cycles > MAX_SHORT_CYCLES and not allow_long_soak:
+        raise ValueError("cycles above 6 require --allow-long-soak and systemd supervision")
+
+
 def run(args) -> dict:
     repo = Path(args.repo_root).resolve()
     vm_binary = Path(args.vm_binary).resolve()
@@ -172,8 +181,7 @@ def run(args) -> dict:
     work_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if free_bytes(work_parent) < MIN_FREE_BYTES:
         raise ValueError("at least 2 GiB must remain free before starting the isolated parity probe")
-    if args.cycles < 1 or args.cycles > 6:
-        raise ValueError("cycles must be between 1 and 6 for this short correctness probe")
+    validate_cycles(args.cycles, args.allow_long_soak)
 
     with tempfile.TemporaryDirectory(prefix="hm-raw-parity-", dir=work_parent) as raw_work:
         work = Path(raw_work)
@@ -288,6 +296,7 @@ def run(args) -> dict:
                 "status": "pass", "profile": {"devices": DEVICES, "gauges_per_device": GAUGES, "counters_per_device": COUNTERS,
                             "active_series": EXPECTED_SAMPLES, "collection_cycles": args.cycles,
                             "samples_per_cycle": EXPECTED_SAMPLES, "samples_total": expected_samples},
+                "soak": {"long_soak": args.cycles > MAX_SHORT_CYCLES, "scheduled_duration_seconds": run_seconds},
                 "parity": parity, "queue": queue_status,
                 "collection": {"run_started_utc": report["run_started_utc"], "run_ended_utc": report["run_ended_utc"],
                                 "calls": report["collection_calls"], "samples": report["samples_collected"],
@@ -314,7 +323,8 @@ def main() -> None:
     parser.add_argument("--vm-binary", default="/usr/local/bin/victoria-metrics-prod", help="VictoriaMetrics executable used for a disposable local instance")
     parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[1]))
     parser.add_argument("--temp-root", default="/var/tmp", help="directory on a filesystem with at least 2 GiB free")
-    parser.add_argument("--cycles", type=int, default=1, help="complete 60-second full-profile cycles (1..6; longer runs belong in the soak harness)")
+    parser.add_argument("--cycles", type=int, default=1, help="complete 60-second full-profile cycles (1..76)")
+    parser.add_argument("--allow-long-soak", action="store_true", help="allow 7..76 cycles; use a systemd unit with a time limit and resource guards")
     args = parser.parse_args()
     try:
         result = run(args)

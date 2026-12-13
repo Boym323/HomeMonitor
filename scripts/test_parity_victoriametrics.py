@@ -18,6 +18,14 @@ SPEC.loader.exec_module(PARITY)
 
 
 class FixtureContractTest(unittest.TestCase):
+    def test_long_soaks_require_explicit_opt_in_and_stop_at_76_cycles(self):
+        PARITY.validate_cycles(6)
+        with self.assertRaisesRegex(ValueError, "allow-long-soak"):
+            PARITY.validate_cycles(7)
+        PARITY.validate_cycles(76, allow_long_soak=True)
+        with self.assertRaisesRegex(ValueError, "between 1 and 76"):
+            PARITY.validate_cycles(77, allow_long_soak=True)
+
     def test_profile_contains_exactly_9600_unique_series(self):
         series = PARITY.expected_series()
         self.assertEqual(len(series), 9600)
