@@ -77,6 +77,11 @@ class QueueCapacityProbeTest(unittest.TestCase):
         self.assertEqual(PROBE.filesystem_type(Path("/var/tmp/probe"), mountinfo), "tmpfs")
         self.assertEqual(PROBE.filesystem_type(Path("/var/tmp/data/probe"), mountinfo), "ext4")
 
+    def test_persistent_report_may_be_a_sibling_of_disposable_runs(self):
+        PROBE.validate_output_path(Path("/var/tmp/result.json"), Path("/var/tmp"))
+        with self.assertRaisesRegex(ValueError, "outside the disposable run directory"):
+            PROBE.validate_output_path(Path("/var/tmp/hm-queue-capacity-run/result.json"), Path("/var/tmp"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -199,6 +199,13 @@ def filesystem_type(path: Path, mountinfo: str | None = None) -> str:
     return max(matches)[1]
 
 
+def validate_output_path(output: Path, temp_root: Path) -> None:
+    output = output.resolve()
+    temp_root = temp_root.resolve()
+    if output == temp_root or any(parent.name.startswith("hm-queue-capacity-") for parent in output.parents):
+        raise ValueError("output must be outside the disposable run directory")
+
+
 def run(args) -> dict:
     repo = Path(args.repo_root).resolve()
     root = Path(args.temp_root).resolve()
@@ -361,8 +368,10 @@ def main() -> None:
     args = parser.parse_args()
     output = Path(args.output).resolve()
     temp_root = Path(args.temp_root).resolve()
-    if output == temp_root or temp_root in output.parents:
-        parser.error("--output must be outside the disposable temporary root")
+    try:
+        validate_output_path(output, temp_root)
+    except ValueError as exc:
+        parser.error(str(exc))
     result = run(args)
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     output.write_text(json.dumps(result, sort_keys=True, indent=2) + "\n", encoding="utf-8")
