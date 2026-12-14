@@ -31,6 +31,16 @@ class CandidateHistoryTests(unittest.TestCase):
                             and 'homemonitor_unit="items"' in row for row in rows))
 
 
+class SystemdLimitTests(unittest.TestCase):
+    def test_parses_human_readable_systemd_runtime(self):
+        self.assertEqual(probe.systemd_timespan_usec("12min\n"), 720_000_000)
+        self.assertEqual(probe.systemd_timespan_usec("1h 40min\n"), 6_000_000_000)
+
+    def test_rejects_unbounded_or_invalid_systemd_runtime(self):
+        self.assertIsNone(probe.systemd_timespan_usec("infinity\n"))
+        self.assertIsNone(probe.systemd_timespan_usec("not-a-timespan\n"))
+
+
 class CandidateGraphValidationTests(unittest.TestCase):
     def response(self, count=289, value=42):
         points = [[index, value] for index in range(count)]

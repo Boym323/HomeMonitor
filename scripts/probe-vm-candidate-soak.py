@@ -103,6 +103,17 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def systemd_timespan_usec(value: str) -> int | None:
+    if not value.strip() or value.strip() == "infinity":
+        return None
+    result = subprocess.run(["systemd-analyze", "timespan", value.strip()], capture_output=True,
+                            text=True, timeout=10, check=False, env={**os.environ, "LC_ALL": "C"})
+    if result.returncode != 0:
+        return None
+    match = re.search(r"^\s*us:\s*(\d+)\s*$", result.stdout, re.MULTILINE)
+    return int(match.group(1)) if match else None
+
+
 def require_cgroup_limits() -> tuple[Path, dict]:
     raw = Path("/proc/self/cgroup").read_text(encoding="ascii")
     group = next((line.split("::", 1)[1] for line in raw.splitlines() if "::" in line), None)
@@ -124,11 +135,8 @@ def require_cgroup_limits() -> tuple[Path, dict]:
         raise RuntimeError("candidate soaks must run in a systemd service unit")
     runtime = subprocess.run(["systemctl", "show", unit, "--property=RuntimeMaxUSec", "--value"],
                              capture_output=True, text=True, timeout=10, check=False)
-    try:
-        runtime_usec = int(runtime.stdout.strip()) if runtime.returncode == 0 else 0
-    except ValueError:
-        runtime_usec = 0
-    if runtime_usec <= 0 or runtime_usec > 100 * 60 * 1_000_000:
+    runtime_usec = systemd_timespan_usec(runtime.stdout) if runtime.returncode == 0 else None
+    if runtime_usec is None or runtime_usec <= 0 or runtime_usec > 100 * 60 * 1_000_000:
         raise RuntimeError("candidate soak systemd service must have RuntimeMaxSec<=100 minutes")
     return cgroup, {
         "memory_max_bytes": memory_bytes, "cpu_quota_us": quota,
