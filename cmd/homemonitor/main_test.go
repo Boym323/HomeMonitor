@@ -113,6 +113,136 @@ func (s captureSink) Write(ctx context.Context, samples []series.Sample) error {
 	}
 }
 
+type startupReplayBarrier struct {
+	calls   atomic.Uint32
+	entered chan struct{}
+	release chan struct{}
+	newData chan []series.Sample
+}
+
+func (s *startupReplayBarrier) Write(ctx context.Context, samples []series.Sample) error {
+	copyOfSamples := append([]series.Sample(nil), samples...)
+	if s.calls.Add(1) == 1 {
+		close(s.entered)
+		select {
+		case <-s.release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	select {
+	case s.newData <- copyOfSamples:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+type startupSignalCollector struct {
+	started chan struct{}
+	sample  series.Sample
+}
+
+func (c startupSignalCollector) Collect(context.Context, string) ([]series.Sample, error) {
+	close(c.started)
+	return []series.Sample{c.sample}, nil
+}
+
+func TestSchedulerWaitsForPersistedQueueReplayBeforeFirstCollection(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := os.Chmod(dataDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	queueDir := filepath.Join(dataDir, "metric-queue")
+	oldSample := series.Sample{Metric: "synthetic_queued", Unit: "count", Kind: series.Gauge,
+		Labels: map[string]string{"device": "synthetic-host"}, Time: time.Now().Add(-time.Minute), Value: 1}
+	prepared, err := metricqueue.Open(queueDir, 64<<20, idleSink{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := prepared.Write(context.Background(), []series.Sample{oldSample}); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepared.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	barrier := &startupReplayBarrier{entered: make(chan struct{}), release: make(chan struct{}), newData: make(chan []series.Sample, 1)}
+	queue, err := metricqueue.Open(queueDir, 64<<20, barrier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	queueDone := make(chan error, 1)
+	go func() { queueDone <- queue.Run(ctx) }()
+	select {
+	case <-barrier.entered:
+	case <-time.After(time.Second):
+		t.Fatal("queue worker did not begin replaying its persisted batch")
+	}
+
+	collectionStarted := make(chan struct{})
+	newSample := series.Sample{Metric: "synthetic_new", Unit: "count", Kind: series.Gauge,
+		Labels: map[string]string{"device": "synthetic-host"}, Time: time.Now(), Value: 2}
+	scheduler := &engine.Scheduler{Tasks: []engine.Task{{ID: "synthetic", Target: "synthetic-host", Interval: time.Minute,
+		Timeout: time.Second, Collector: startupSignalCollector{started: collectionStarted, sample: newSample}}},
+		Sink: queue, Workers: 1}
+	schedulerStarted := make(chan struct{})
+	schedulerDone := make(chan error, 1)
+	go func() { schedulerDone <- runSchedulerAfterQueueDrain(ctx, queue, scheduler, schedulerStarted) }()
+	select {
+	case <-collectionStarted:
+		cancel()
+		t.Fatal("scheduler collected new data before persisted replay completed")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(barrier.release)
+	select {
+	case <-collectionStarted:
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("scheduler did not start after the durable queue drained")
+	}
+	select {
+	case batch := <-barrier.newData:
+		if len(batch) != 1 || batch[0].Metric != newSample.Metric || batch[0].Value != newSample.Value {
+			cancel()
+			t.Fatalf("new scheduled batch was not delivered exactly: %+v", batch)
+		}
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("new scheduled batch did not reach storage after replay")
+	}
+	deadline := time.Now().Add(time.Second)
+	for queue.Status().PendingBatches > 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if queue.Status().PendingBatches != 0 {
+		cancel()
+		t.Fatal("new scheduled batch was not acknowledged after storage accepted it")
+	}
+	cancel()
+	for name, done := range map[string]<-chan error{"scheduler": schedulerDone, "queue": queueDone} {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("%s stopped with error: %v", name, err)
+			}
+		case <-time.After(time.Second):
+			t.Errorf("%s did not stop after cancellation", name)
+		}
+	}
+	if status := queue.Status(); status.PendingBatches != 0 || status.DroppedBatches != 0 || status.Uncertain {
+		t.Fatalf("startup replay/collection left queue loss or uncertainty: %+v", status)
+	}
+	if err := queue.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestQuiesceSchedulerReturnsCheckpointFailure(t *testing.T) {
 	scheduler := &engine.Scheduler{
 		Tasks: []engine.Task{{ID: "synthetic", Target: "synthetic", Interval: time.Minute, Timeout: time.Second, Collector: idleCollector{}}},
@@ -1461,6 +1591,31 @@ func TestPollerSIGTERMCheckpointsAndKeepsUndeliveredMetricBatch(t *testing.T) {
 	if err := queue.Close(); err != nil {
 		t.Fatal(err)
 	}
+	inventory, _, err := loadInventorySnapshot("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks, err := buildInitialTasks(inventory)
+	if err != nil || len(tasks) == 0 {
+		t.Fatalf("load default scheduler tasks: tasks=%d err=%v", len(tasks), err)
+	}
+	checkpointStore, err := engine.NewFileStateStore(filepath.Join(dataDir, "scheduler-state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedAt := time.Now().Add(-time.Minute).UTC()
+	savedCheckpoint := engine.Checkpoint{Version: engine.SchedulerStateSchemaVersion, SavedAt: savedAt}
+	for _, task := range tasks {
+		savedCheckpoint.Tasks = append(savedCheckpoint.Tasks, engine.TaskCheckpoint{ID: task.ID,
+			ConfigFingerprint: task.ConfigFingerprint, NextRun: savedAt.Add(time.Minute), Backoff: time.Second})
+	}
+	if err := checkpointStore.Save(savedCheckpoint); err != nil {
+		t.Fatal(err)
+	}
+	checkpointBefore, err := os.ReadFile(filepath.Join(dataDir, "scheduler-state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	queuedFiles, err := filepath.Glob(filepath.Join(queueDir, "*.batch"))
 	if err != nil || len(queuedFiles) != 1 {
 		t.Fatalf("prepared queue files=%v err=%v", queuedFiles, err)
@@ -1552,14 +1707,17 @@ func TestPollerSIGTERMCheckpointsAndKeepsUndeliveredMetricBatch(t *testing.T) {
 	}
 	data, err := os.ReadFile(filepath.Join(dataDir, "scheduler-state.json"))
 	if err != nil {
-		t.Fatalf("poller did not persist scheduler checkpoint before exit: %v", err)
+		t.Fatalf("poller removed the saved scheduler checkpoint while replay was blocked: %v", err)
 	}
 	var checkpoint engine.Checkpoint
 	if err := json.Unmarshal(data, &checkpoint); err != nil {
 		t.Fatalf("decode scheduler checkpoint: %v", err)
 	}
 	if checkpoint.Version != engine.SchedulerStateSchemaVersion || checkpoint.SavedAt.IsZero() || len(checkpoint.Tasks) == 0 {
-		t.Fatalf("SIGTERM checkpoint is incomplete: %+v", checkpoint)
+		t.Fatalf("saved checkpoint was not preserved during blocked replay: %+v", checkpoint)
+	}
+	if !bytes.Equal(data, checkpointBefore) {
+		t.Fatal("scheduler checkpoint changed even though queue replay blocked scheduler startup")
 	}
 	queuedAfter, err := os.ReadFile(queuedFiles[0])
 	if err != nil || !bytes.Equal(queuedAfter, queuedBefore) {
