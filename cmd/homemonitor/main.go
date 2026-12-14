@@ -202,6 +202,9 @@ func runAll() {
 	})
 	apiHandler := api.Handler{
 		Store:             victoria.Client{BaseURL: vmURL},
+		Admin:             &pollerAdmin{path: configPath, scheduler: scheduler, alerts: alertProcessor},
+		AdminToken:        os.Getenv("HOMEMONITOR_ADMIN_TOKEN"),
+		SystemStatus:      func() any { return systemDiagnostics(dataDir) },
 		CollectorStatus:   func() any { return scheduler.Status() },
 		DeviceStatus:      func() any { return scheduler.DeviceStatuses(time.Now()) },
 		MetricQueueStatus: func() any { return metricQueue.Status() },
@@ -216,7 +219,7 @@ func runAll() {
 
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           api.SecureHeaders(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -306,8 +309,9 @@ func runSeparated(mode string) {
 			})
 		}
 		var listener net.Listener
-		controlServer, listener, err = control.NewServer(os.Getenv("HOMEMONITOR_CONTROL_SOCKET"), func() (api.RuntimeStatus, error) {
-			status := api.RuntimeStatus{Collectors: scheduler.Status(), Devices: scheduler.DeviceStatuses(time.Now()), Incidents: []string{}, MetricQueue: metricQueue.Status()}
+		admin := &pollerAdmin{path: os.Getenv("HOMEMONITOR_CONFIG"), scheduler: scheduler, alerts: alertProcessor}
+		controlServer, listener, err = control.NewServerWithConfig(os.Getenv("HOMEMONITOR_CONTROL_SOCKET"), func() (api.RuntimeStatus, error) {
+			status := api.RuntimeStatus{Collectors: scheduler.Status(), Devices: scheduler.DeviceStatuses(time.Now()), Incidents: []string{}, MetricQueue: metricQueue.Status(), System: systemDiagnostics(os.Getenv("HOMEMONITOR_DATA_DIR"))}
 			if alertProcessor != nil {
 				status.Incidents = alertProcessor.Active()
 				status.IncidentJournalError = alertProcessor.JournalFailed()
@@ -318,6 +322,9 @@ func runSeparated(mode string) {
 				return []string{}, nil
 			}
 			return alertProcessor.History(limit)
+		}, control.ConfigFunctions{
+			Read: admin.ReadConfig, Validate: admin.ValidateConfig,
+			Save: admin.SaveConfig, Test: admin.TestConfig,
 		})
 		if err != nil {
 			cancelRun()
@@ -348,11 +355,13 @@ func runSeparated(mode string) {
 		apiHandler := api.Handler{
 			Store:          victoria.Client{BaseURL: vmURL},
 			StatusProvider: control.Client{SocketPath: os.Getenv("HOMEMONITOR_CONTROL_SOCKET")},
+			Admin:          control.Client{SocketPath: os.Getenv("HOMEMONITOR_CONTROL_SOCKET")},
+			AdminToken:     os.Getenv("HOMEMONITOR_ADMIN_TOKEN"),
 		}
 		mux.Handle("/api/v1/", apiHandler.Routes())
 		mux.Handle("/", http.FileServer(http.Dir(webDir)))
 		server = &http.Server{
-			Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second,
+			Addr: addr, Handler: api.SecureHeaders(mux), ReadHeaderTimeout: 5 * time.Second,
 			IdleTimeout: 60 * time.Second, WriteTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10,
 		}
 		log.Printf("HomeMonitor API service listening on %s", addr)
@@ -620,6 +629,9 @@ func buildTasks(inventory config.Inventory) ([]engine.Task, error) {
 	}
 	tasks := make([]engine.Task, 0, len(inventory.Collectors))
 	for _, definition := range inventory.Collectors {
+		if !definition.IsEnabled() {
+			continue
+		}
 		collector, ok := registry.Lookup(definition.Module)
 		if !ok {
 			return nil, fmt.Errorf("collector module %q is unavailable", definition.Module)
@@ -862,31 +874,35 @@ func loadInventorySnapshot(path string) (config.Inventory, [32]byte, error) {
 			return inventory, version, fmt.Errorf("collector inventory unavailable")
 		}
 		info, err := os.Lstat(path)
-		if err != nil || !privateRegularInventory(info) {
+		if os.IsNotExist(err) {
+			inventory = config.Inventory{Collectors: []config.Collector{defaultSelfCollector()}}
+			version = sha256.Sum256([]byte("homemonitor-empty-inventory-v1"))
+		} else if err != nil || !privateRegularInventory(info) {
 			return inventory, version, fmt.Errorf("collector inventory unavailable")
+		} else {
+			file, err := openInventoryFile(path)
+			if err != nil {
+				return inventory, version, fmt.Errorf("collector inventory unavailable")
+			}
+			defer file.Close()
+			openedInfo, err := file.Stat()
+			if err != nil || !samePrivateInventoryFile(info, openedInfo) || !sameFileSnapshot(info, openedInfo) {
+				return inventory, version, fmt.Errorf("collector inventory unavailable")
+			}
+			data, err := io.ReadAll(io.LimitReader(file, (1<<20)+1))
+			if err != nil {
+				return inventory, version, fmt.Errorf("collector inventory unavailable")
+			}
+			afterInfo, err := file.Stat()
+			if err != nil || !samePrivateInventoryFile(openedInfo, afterInfo) || !sameFileSnapshot(openedInfo, afterInfo) {
+				return inventory, version, fmt.Errorf("collector inventory changed while being read")
+			}
+			inventory, err = config.Load(bytes.NewReader(data))
+			if err != nil {
+				return inventory, version, fmt.Errorf("collector inventory is invalid")
+			}
+			version = inventoryFileVersion(info, openedInfo, data)
 		}
-		file, err := openInventoryFile(path)
-		if err != nil {
-			return inventory, version, fmt.Errorf("collector inventory unavailable")
-		}
-		defer file.Close()
-		openedInfo, err := file.Stat()
-		if err != nil || !samePrivateInventoryFile(info, openedInfo) || !sameFileSnapshot(info, openedInfo) {
-			return inventory, version, fmt.Errorf("collector inventory unavailable")
-		}
-		data, err := io.ReadAll(io.LimitReader(file, (1<<20)+1))
-		if err != nil {
-			return inventory, version, fmt.Errorf("collector inventory unavailable")
-		}
-		afterInfo, err := file.Stat()
-		if err != nil || !samePrivateInventoryFile(openedInfo, afterInfo) || !sameFileSnapshot(openedInfo, afterInfo) {
-			return inventory, version, fmt.Errorf("collector inventory changed while being read")
-		}
-		inventory, err = config.Load(bytes.NewReader(data))
-		if err != nil {
-			return inventory, version, fmt.Errorf("collector inventory is invalid")
-		}
-		version = inventoryFileVersion(info, openedInfo, data)
 	} else {
 		inventory = config.Inventory{Collectors: []config.Collector{{ID: "self-process", Module: "self", Target: "home-monitor", Interval: config.Duration(30 * time.Second), Timeout: config.Duration(5 * time.Second)}}}
 	}

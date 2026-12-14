@@ -2,7 +2,7 @@
 
 ## Current state
 
-The functional DEV pilot architecture is selected and running: HomeMonitor candidate A collects metrics and sends them through its bounded persistent queue to VictoriaMetrics Community single-node. The DEV binary was updated from verified commit `1e717a6d2c633448b6dcb1c0d273299b5234343b` (SHA-256 `16f54c7f374577db6752ee2a6009b02594f5293f5b4c821a511189ba4c0629ee`) using the guarded atomic update helper; post-update health, queue delivery, and collection readiness passed. This is not a production migration or release.
+Architecture A is selected and active in the isolated DEV environment: HomeMonitor's Go collectors send raw metrics through its bounded persistent queue to VictoriaMetrics Community single-node. At the start of this work, DEV ran main commit `b45a854a09bbf5f3d5cd45f6aac9ec2ffacf63a6`; this development branch is not deployed. No production migration or public release is part of this project state.
 
 Raw samples are authoritative. Graph queries use MetricsQL over raw data and VictoriaMetrics' native query cache. Stream rollups are optional acceleration only: the API verifies them against raw data, falls back to raw values on disagreement or incomplete coverage, and reports unavailable history when raw samples have expired. The full A/B/C comparison used this raw-only query path without stream aggregation.
 
@@ -26,7 +26,7 @@ Benchmark A4 remains `PARTIAL`; the historical 755-insert difference remains une
 - A persistent HomeMonitor metric queue with a 64 MiB bound, explicit saturation status, and replay before new scheduled collection.
 - VictoriaMetrics Community single-node for raw storage, MetricsQL queries, and native cache.
 - Static Svelte/TypeScript/Vite assets; no production Node.js service.
-- YAML collection definitions. SQLite remains optional and is not required by the pilot.
+- YAML collection definitions; VictoriaMetrics remains the only database.
 - DokuWiki is authoritative for internal inventories, deployment procedures, machine-specific settings, and detailed operational evidence. The public repository contains generic source, synthetic fixtures, and sanitized development documentation only.
 
 The monitoring path is read only with respect to monitored systems. Home automation control remains outside HomeMonitor.
@@ -44,6 +44,6 @@ The monitoring path is read only with respect to monitored systems. Home automat
 
 ## Decision status
 
-Architecture A is selected for the functional DEV pilot. The one-round A/B comparison is complete, with C retained only as a performance reference. Raw data and MetricsQL remain the correctness path; stream aggregation and rollup repair are not pilot acceptance requirements. Existing collector, SNMP exporter, alert/incident, backup/restore, restart/replay, saturation, and guarded update/rollback checks are retained as previously passed evidence and are not repeated without a named gap.
+Architecture A is selected for the functional DEV pilot. The A/B/C comparison is historical evidence; this development work does not repeat it. Raw data and MetricsQL remain the correctness path; stream aggregation and rollup repair are not pilot acceptance requirements. Existing collector, SNMP exporter, alert/incident, backup/restore, restart/replay, saturation, and guarded update/rollback checks are retained as previously passed evidence and are not repeated without a named gap.
 
 The basic functional DEV gates pass. Release readiness remains `PARTIAL` pending owner decisions and follow-up evidence: the project license is undecided; long-term retention capacity and physical host writes versus LibreNMS remain unverified. No production migration, merge, or release has been performed.

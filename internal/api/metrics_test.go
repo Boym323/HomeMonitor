@@ -59,6 +59,174 @@ type coverageQuery struct {
 	queries []string
 }
 
+type catalogQuery struct {
+	rows  []map[string]string
+	stale bool
+}
+
+func (c catalogQuery) QueryRange(context.Context, string, time.Time, time.Time, time.Duration) ([]byte, error) {
+	return []byte(`{"status":"success","data":{"resultType":"matrix","result":[]}}`), nil
+}
+func (c catalogQuery) Series(context.Context, time.Time, time.Time) ([]map[string]string, error) {
+	return c.rows, nil
+}
+func (c catalogQuery) CurrentSamples(context.Context, time.Time) ([]byte, error) {
+	if c.stale {
+		return []byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`), nil
+	}
+	return []byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"temperature_celsius","device":"room-1"},"value":[1790000000,"21.5"]}]}}`), nil
+}
+func (c catalogQuery) LastSampleTimes(context.Context, time.Time) ([]byte, error) {
+	return []byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"device":"room-1","collector":"http_json","homemonitor_unit":"celsius","homemonitor_kind":"gauge","community":"private-label"},"value":[1790000000,"1789990000"]}]}}`), nil
+}
+
+func TestCatalogReturnsOnlyValidatedMetricMetadata(t *testing.T) {
+	h := Handler{Store: catalogQuery{rows: []map[string]string{
+		{"__name__": "temperature_celsius", "device": "room-1", "collector": "http_json", "homemonitor_unit": "celsius", "homemonitor_kind": "gauge", "community": "must-not-leak"},
+		{"__name__": "bad metric", "device": "room-1", "collector": "http_json", "homemonitor_unit": "celsius", "homemonitor_kind": "gauge"},
+		{"__name__": "temperature_celsius", "device": "room-1", "collector": "http_json", "homemonitor_unit": "celsius", "homemonitor_kind": "gauge"},
+		{"__name__": "temperature_celsius", "device": "room-1", "collector": "http_json", "homemonitor_unit": "celsius", "homemonitor_kind": "unknown"},
+	}}}
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/catalog", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("catalog failed: %d %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "must-not-leak") || strings.Contains(w.Body.String(), "community") {
+		t.Fatalf("unexpected labels leaked: %s", w.Body.String())
+	}
+	var got struct {
+		Metrics []catalogMetric `json:"metrics"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Metrics) != 1 || got.Metrics[0].Name != "temperature_celsius" || got.Metrics[0].LastValue == nil || *got.Metrics[0].LastValue != 21.5 || got.Metrics[0].LastAt == "" {
+		t.Fatalf("unexpected catalog: %+v", got.Metrics)
+	}
+}
+
+func TestCatalogExposesLastObservedTimeForStaleMetricWithoutLeakingLabels(t *testing.T) {
+	h := Handler{Store: catalogQuery{stale: true, rows: []map[string]string{{
+		"__name__": "temperature_celsius", "device": "room-1", "collector": "http_json", "homemonitor_unit": "celsius", "homemonitor_kind": "gauge", "community": "private-label",
+	}}}}
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/catalog", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("catalog failed: %d %s", w.Code, w.Body.String())
+	}
+	var got struct {
+		Metrics []catalogMetric `json:"metrics"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Metrics) != 1 || got.Metrics[0].LastValue != nil || got.Metrics[0].LastSampleAt != "2026-09-21T11:26:40Z" {
+		t.Fatalf("unexpected stale metric entry: %+v", got.Metrics)
+	}
+	if strings.Contains(w.Body.String(), "private-label") {
+		t.Fatalf("private labels leaked: %s", w.Body.String())
+	}
+}
+
+func TestCatalogRejectsQueryParameters(t *testing.T) {
+	h := Handler{Store: catalogQuery{}}
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/catalog?selector=up", nil))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("got %d, want 400", w.Code)
+	}
+}
+
+type fakeAdmin struct {
+	calls   int
+	version string
+	saveErr error
+}
+
+func (a *fakeAdmin) ReadConfig(context.Context) ([]byte, error) {
+	return []byte("collectors: []\n"), nil
+}
+func (a *fakeAdmin) ValidateConfig(context.Context, []byte) error { a.calls++; return nil }
+func (a *fakeAdmin) SaveConfig(_ context.Context, _ []byte, version string) error {
+	a.calls++
+	a.version = version
+	return a.saveErr
+}
+func (a *fakeAdmin) TestConfig(context.Context, []byte, string) error { a.calls++; return nil }
+
+func testAdminToken() string { return strings.Repeat("1", 32) }
+
+func TestAdminConfigurationRequiresBearerAndCSRFChecks(t *testing.T) {
+	service := &fakeAdmin{}
+	handler := Handler{Admin: service, AdminToken: testAdminToken()}.Routes()
+	body := `{"yaml":"collectors: []"}`
+
+	unauthorized := httptest.NewRequest(http.MethodPost, "/api/v1/admin/config/validate", strings.NewReader(body))
+	unauthorized.Header.Set("Content-Type", "application/json")
+	unauthorized.Header.Set("Origin", "http://example.test")
+	unauthorized.Header.Set("X-HomeMonitor-Request", "1")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, unauthorized)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated mutation returned %d", w.Code)
+	}
+
+	csrf := httptest.NewRequest(http.MethodPost, "/api/v1/admin/config/validate", strings.NewReader(body))
+	csrf.Header.Set("Content-Type", "application/json")
+	csrf.Header.Set("Authorization", "Bearer "+testAdminToken())
+	csrf.Header.Set("X-HomeMonitor-Request", "1")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, csrf)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("mutation without matching Origin returned %d", w.Code)
+	}
+
+	valid := httptest.NewRequest(http.MethodPost, "/api/v1/admin/config/validate", strings.NewReader(body))
+	valid.Host = "example.test"
+	valid.Header.Set("Content-Type", "application/json")
+	valid.Header.Set("Authorization", "Bearer "+testAdminToken())
+	valid.Header.Set("Origin", "http://example.test")
+	valid.Header.Set("X-HomeMonitor-Request", "1")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, valid)
+	if w.Code != http.StatusOK || service.calls != 1 || !strings.Contains(w.Body.String(), `"validated"`) {
+		t.Fatalf("authorized validation failed: status=%d calls=%d body=%s", w.Code, service.calls, w.Body.String())
+	}
+}
+
+func TestAdminConfigurationRejectsTrailingJSON(t *testing.T) {
+	handler := Handler{Admin: &fakeAdmin{}, AdminToken: testAdminToken()}.Routes()
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/admin/config/validate", strings.NewReader(`{"yaml":"collectors: []"} {}`))
+	request.Host = "example.test"
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+testAdminToken())
+	request.Header.Set("Origin", "http://example.test")
+	request.Header.Set("X-HomeMonitor-Request", "1")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, request)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON returned %d", w.Code)
+	}
+}
+
+func TestAdminSaveRequiresVersionAndReportsConcurrentChange(t *testing.T) {
+	service := &fakeAdmin{saveErr: ErrConfigConflict}
+	handler := Handler{Admin: service, AdminToken: testAdminToken()}.Routes()
+	body := `{"yaml":"collectors: []","version":"` + strings.Repeat("a", 64) + `"}`
+	request := httptest.NewRequest(http.MethodPut, "/api/v1/admin/config", strings.NewReader(body))
+	request.Host = "example.test"
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+testAdminToken())
+	request.Header.Set("Origin", "http://example.test")
+	request.Header.Set("X-HomeMonitor-Request", "1")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, request)
+	if w.Code != http.StatusConflict || service.version != strings.Repeat("a", 64) {
+		t.Fatalf("stale config save status=%d version=%q body=%s", w.Code, service.version, w.Body.String())
+	}
+}
+
 func (f *coverageQuery) QueryRange(_ context.Context, q string, from, to time.Time, step time.Duration) ([]byte, error) {
 	f.mu.Lock()
 	f.queries = append(f.queries, q)

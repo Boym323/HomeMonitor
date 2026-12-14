@@ -115,6 +115,25 @@ func TestTryReloadRulesReturnsWhenProcessorIsBusy(t *testing.T) {
 	}
 }
 
+func TestTryReloadRulesWithKeepsOldRulesWhenCommitFails(t *testing.T) {
+	rule := Rule{ID: "hot", Metric: "temperature_celsius", Unit: "C", Direction: Above, Threshold: 70, Severity: Warning, Consecutive: 1, RecoveryConsecutive: 1}
+	p, err := New([]Rule{rule}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitErr := errors.New("synthetic atomic file failure")
+	if err := p.TryReloadRulesWith(nil, func() error { return commitErr }); !errors.Is(err, commitErr) {
+		t.Fatalf("commit error=%v want %v", err, commitErr)
+	}
+	now := time.Now()
+	if _, err := p.Evaluate("boiler", sample(now, 80), nil, now, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Active()) != 1 {
+		t.Fatal("failed commit changed the active alert rules")
+	}
+}
+
 type failingJournal struct{}
 
 func (failingJournal) Read() ([]Event, error) { return nil, nil }

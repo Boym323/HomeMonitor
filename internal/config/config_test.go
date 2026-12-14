@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestLoadValidatedInventory(t *testing.T) {
@@ -14,6 +16,31 @@ func TestLoadValidatedInventory(t *testing.T) {
 	}
 	if len(got.Collectors) != 1 || time.Duration(got.Collectors[0].Interval) != 30*time.Second {
 		t.Fatalf("unexpected inventory: %+v", got)
+	}
+}
+
+func TestDurationYAMLRoundTripKeepsHumanReadableUnits(t *testing.T) {
+	input := "collectors:\n  - id: self-process\n    module: self\n    target: home-monitor\n    interval: 30s\n    timeout: 5s\n"
+	inventory, err := Load(strings.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := yaml.Marshal(inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "interval: 30s") || !strings.Contains(string(data), "timeout: 5s") {
+		t.Fatalf("duration serialization lost units: %s", data)
+	}
+	if _, err := Load(strings.NewReader(string(data))); err != nil {
+		t.Fatalf("serialized inventory did not reload: %v", err)
+	}
+}
+
+func TestSelfCollectorCannotBeDisabled(t *testing.T) {
+	input := "collectors:\n  - id: self-process\n    module: self\n    target: home-monitor\n    enabled: false\n    interval: 30s\n    timeout: 5s\n"
+	if _, err := Load(strings.NewReader(input)); err == nil {
+		t.Fatal("accepted disabled self-process collector")
 	}
 }
 

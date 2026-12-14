@@ -5,6 +5,9 @@ outside the public repository. The public example in `configs/` uses only
 synthetic identifiers. Unknown keys, duplicate IDs, more than 512 tasks,
 intervals outside 5 seconds to 24 hours, or a timeout longer than its interval
 are rejected.
+Collectors are enabled by default; ``enabled: false`` pauses an external
+collector until the next validated reload. The self-process collector is always
+enabled.
 
 The engine exposes a duplicate-safe module registry and bounded worker pool.
 Each collection gets a context timeout. A task cannot overlap itself; queue
@@ -37,6 +40,28 @@ been configured or tested. GPSD uses a fixed TCP endpoint and bounded JSON-line
 reads; it exports fix mode, used satellite count, and HDOP only. It does not
 collect position coordinates. The loopback configuration in the example is a
 placeholder; no hardware receiver is configured or tested.
+
+HTTP, GPSD, and SNMP network targets must be listed in the machine-specific
+``HOMEMONITOR_ALLOWED_TARGET_CIDRS`` setting. Every DNS answer must be inside
+an allowed range; the resolved address is checked again and pinned for each
+connection. Broad ranges are rejected. Loopback and link-local targets are
+blocked; loopback requires the explicit development-only
+``HOMEMONITOR_ALLOW_LOOPBACK_TARGETS=true`` override and a matching CIDR.
+Without an allowlist, network collectors fail closed. Keep these ranges narrow
+and outside the public repository. Chrony socket endpoints are restricted below
+``/run/chrony``.
+
+Web administration is disabled unless ``HOMEMONITOR_ADMIN_TOKEN`` is set in
+the API service environment to at least 32 characters. Keep it in a protected
+environment file and enter it into the browser only when editing. The editor
+holds the token in memory and never persists it. The API delegates configuration
+operations to the poller over its permission-restricted Unix socket; the poller
+validates a candidate, prepares a mode-0600 file, and commits it atomically at a
+scheduler reload boundary. The writable inventory belongs under the poller's
+private ``StateDirectory`` (``/var/lib/homemonitor``), because atomic replacement
+needs directory write access. Collector credentials remain in poller environment
+variables and inventories contain only their environment variable names.
+
 HTTP JSON uses a dedicated transport with environment proxy lookup disabled,
 one connection per origin, bounded connect/TLS/request timeouts, and redirects
 rejected. Configured URLs therefore connect directly; any required proxy must

@@ -22,6 +22,7 @@ import (
 
 	"github.com/Boym323/HomeMonitor/internal/config"
 	"github.com/Boym323/HomeMonitor/internal/series"
+	"github.com/Boym323/HomeMonitor/internal/targetpolicy"
 	xhtml "golang.org/x/net/html"
 )
 
@@ -47,6 +48,7 @@ type Source struct {
 type Collector struct {
 	Sources map[string]Source
 	HTTP    *http.Client
+	Policy  *targetpolicy.Policy
 	Now     func() time.Time
 }
 
@@ -62,7 +64,17 @@ func FromInventory(entries []config.Collector) (*Collector, error) {
 		}
 		sources[entry.Target] = Source{Format: entry.Module, URL: entry.Endpoint, TokenEnv: entry.TokenEnv, Fields: fields}
 	}
-	return New(sources)
+	collector, err := New(sources)
+	if err != nil {
+		return nil, err
+	}
+	policy, err := targetpolicy.FromEnvironment()
+	if err != nil {
+		return nil, err
+	}
+	collector.Policy = policy
+	collector.HTTP = newHTTPClient(policy)
+	return collector, nil
 }
 
 func New(sources map[string]Source) (*Collector, error) {
@@ -125,11 +137,15 @@ func New(sources map[string]Source) (*Collector, error) {
 			}
 		}
 	}
-	return &Collector{Sources: sources, HTTP: newHTTPClient(), Now: time.Now}, nil
+	return &Collector{Sources: sources, HTTP: newHTTPClient(nil), Now: time.Now}, nil
 }
 
-func newHTTPClient() *http.Client {
-	transport := &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext, TLSHandshakeTimeout: 10 * time.Second, MaxConnsPerHost: 1, MaxIdleConnsPerHost: 1}
+func newHTTPClient(policy *targetpolicy.Policy) *http.Client {
+	dial := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	if policy != nil {
+		dial = policy.DialContext
+	}
+	transport := &http.Transport{Proxy: nil, DialContext: dial, TLSHandshakeTimeout: 10 * time.Second, MaxConnsPerHost: 1, MaxIdleConnsPerHost: 1}
 	return &http.Client{Timeout: 10 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
@@ -156,7 +172,7 @@ func (c *Collector) Collect(ctx context.Context, target string) ([]series.Sample
 	}
 	client := c.HTTP
 	if client == nil {
-		client = newHTTPClient()
+		client = newHTTPClient(c.Policy)
 	}
 	resp, err := client.Do(req)
 	if err != nil {

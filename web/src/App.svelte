@@ -1,210 +1,205 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import uPlot from 'uplot';
-  import 'uplot/dist/uPlot.min.css';
-  import { prepareChart, type GraphSeries } from './graph-data';
-  import { graphHTTPError } from './graph-error';
+  import MetricGraph from './components/MetricGraph.svelte';
+  import ConfigurationManager from './components/ConfigurationManager.svelte';
+  import { getJSON, type RuntimeStatus, type Incident, type MetricInfo } from './api';
+  import type { GraphSeries } from './graph-data';
 
-  type QueryResponse = { status: string; data?: { result?: GraphSeries[] }; error?: string };
-  type DeviceStatus = { state: 'unknown' | 'available' | 'degraded' | 'unavailable' };
-  type StatusResponse = { devices?: Record<string, DeviceStatus> };
+  type Page = 'overview' | 'devices' | 'collectors' | 'graphs' | 'incidents' | 'settings';
+  const nav: { id: Page; label: string; icon: string }[] = [
+    { id: 'overview', label: 'Přehled', icon: '⌂' }, { id: 'devices', label: 'Zařízení', icon: '▦' },
+    { id: 'collectors', label: 'Kolektory', icon: '◉' }, { id: 'graphs', label: 'Grafy', icon: '⌁' },
+    { id: 'incidents', label: 'Incidenty', icon: '⚑' }, { id: 'settings', label: 'Nastavení', icon: '⚙' },
+  ];
+  const weekdayLabel = new Intl.DateTimeFormat('cs-CZ', { weekday: 'long' }).format(new Date()).toLocaleUpperCase('cs-CZ');
+  let page: Page = 'overview';
+  let status: RuntimeStatus | null = null;
+  let metrics: MetricInfo[] = [];
+  let incidents: Incident[] = [];
+  let statusError = '';
+  let dataWarning = '';
+  let databaseReady: boolean | null = null;
+  let loading = true;
+  let theme: 'light' | 'dark' = 'light';
+  let search = '';
+  let selectedDevice = '';
+  let selectedMetric = '';
+  let period = 'day';
+  let customFrom = '';
+  let customTo = '';
+  let graphRows: GraphSeries[] = [];
+  let graphLoading = false;
+  let graphError = '';
+  let graphUnit = '';
+  let graphKind: MetricInfo['kind'] = 'gauge';
+  let filterState = 'all';
+  let chartRequest: AbortController | undefined;
 
-  let metric = 'homemonitor_go_goroutines';
-  let device = 'home-monitor';
-  let kind: 'gauge' | 'counter' | 'state' = 'gauge';
-  let period = '24h';
-  let chartHost: HTMLDivElement;
-  let chart: uPlot | undefined;
-  let loading = false;
-  let error = '';
-  let deviceState: DeviceStatus['state'] = 'unknown';
-  let seriesLabel = '';
-  let controller: AbortController | undefined;
-  let resizeObserver: ResizeObserver | undefined;
-  let statusTimer: ReturnType<typeof setInterval> | undefined;
+  $: devices = Object.entries(status?.devices ?? {}).map(([id, value]) => ({ id, ...value }));
+  $: filteredDevices = devices.filter((d) => (d.id.toLowerCase().includes(search.toLowerCase())) && (filterState === 'all' || d.state === filterState));
+  $: collectorEntries = Object.entries(status?.collectors ?? {});
+  $: deviceMetrics = metrics.filter((m) => m.device === selectedDevice);
+  $: activeIncidents = (status?.incidents ?? []).filter((i) => !i.resolved_at && i.state !== 'resolved');
+  $: selectedInfo = metrics.find((m) => m.name === selectedMetric && m.device === selectedDevice);
 
-  async function loadDeviceStatus() {
-    const target = device.trim();
+  function setTheme(value: 'light' | 'dark') {
+    theme = value;
+    document.documentElement.dataset.theme = value;
+    localStorage.setItem('homemonitor-theme', value);
+  }
+  function stateName(state: string) { return ({ available: 'Dostupné', degraded: 'Varování', unavailable: 'Nedostupné', unknown: 'Čeká na data' } as Record<string, string>)[state] ?? state; }
+  function stateClass(state: string) { return ({ available: 'good', degraded: 'warn', unavailable: 'bad', unknown: 'quiet' } as Record<string, string>)[state] ?? 'quiet'; }
+  function dateLabel(raw?: string | null) { if (!raw) return 'Zatím bez záznamu'; const date = new Date(raw); return Number.isNaN(date.valueOf()) ? '—' : new Intl.DateTimeFormat('cs-CZ', { dateStyle: 'medium', timeStyle: 'short' }).format(date); }
+  function interval() {
+    const end = new Date();
+    if (period === 'custom') return { from: new Date(customFrom), to: new Date(customTo) };
+    const durations: Record<string, number> = { day: 86400000, week: 7 * 86400000, month: 30 * 86400000, year: 365 * 86400000 };
+    return { from: new Date(end.getTime() - durations[period]), to: end };
+  }
+  function changeMetric(value: string) {
+    selectedMetric = value;
+    const info = metrics.find((m) => m.name === value && m.device === selectedDevice);
+    if (info) { graphUnit = info.unit; graphKind = info.kind; }
+  }
+  async function refresh() {
+    loading = true; statusError = ''; dataWarning = '';
     try {
-      const response = await fetch('/api/v1/status', { headers: { Accept: 'application/json' } });
-      if (!response.ok) throw new Error('status unavailable');
-      const body = await response.json() as StatusResponse;
-      if (target === device.trim()) deviceState = body.devices?.[target]?.state ?? 'unknown';
-    } catch {
-      if (target === device.trim()) deviceState = 'unknown';
-    }
-  }
-
-  function deviceStateLabel(state: DeviceStatus['state']) {
-    return ({ unknown: 'neznámý', available: 'dostupný', degraded: 'degradovaný', unavailable: 'nedostupný' })[state];
-  }
-
-  function destroyChart() {
-    chart?.destroy();
-    chart = undefined;
-  }
-
-  async function loadMetrics() {
-    void loadDeviceStatus();
-    controller?.abort();
-    if (!device.trim()) {
-      error = 'Pro zobrazení zadejte identifikátor jednoho zařízení.';
-      loading = false;
-      return;
-    }
-    controller = new AbortController();
-    const requestController = controller;
-    loading = true;
-    error = '';
-    try {
-      const end = new Date();
-      const start = new Date(end.getTime() - Number(period.slice(0, -1)) * (period.endsWith('d') ? 86_400_000 : 3_600_000));
-      const params = new URLSearchParams({ metric, from: start.toISOString(), to: end.toISOString(), width: String(Math.max(2, Math.min(1500, Math.floor((chartHost?.clientWidth ?? 900) / 2)))) });
-      params.set('device', device.trim());
-      params.set('kind', kind);
-      const response = await fetch(`/api/v1/metrics?${params}`, { signal: controller.signal, headers: { Accept: 'application/json' } });
-      if (!response.ok) throw graphHTTPError(response.status, await response.text());
-      const body = await response.json() as QueryResponse;
-      const rows = body.data?.result ?? [];
-      const prepared = prepareChart(rows);
-      if (!prepared.hasSamples) {
-        destroyChart();
-        seriesLabel = '';
-        error = 'Pro zvolené období nejsou k dispozici žádné vzorky.';
-        return;
+      const [statusResult, catalogResult, historyResult] = await Promise.allSettled([
+        getJSON<RuntimeStatus>('/api/v1/status'),
+        getJSON<{ metrics: MetricInfo[] }>('/api/v1/catalog'),
+        getJSON<{ incidents: Incident[] }>('/api/v1/incidents?limit=100'),
+      ]);
+      const readinessResult = await Promise.resolve(fetch('/api/v1/readyz').then((response) => response.ok)).then(
+        (value) => ({ status: 'fulfilled' as const, value }),
+        () => ({ status: 'rejected' as const, reason: new Error('readiness unavailable') }),
+      );
+      if (statusResult.status === 'rejected') throw statusResult.reason;
+      const nextStatus = statusResult.value;
+      status = nextStatus;
+      databaseReady = readinessResult.status === 'fulfilled' && readinessResult.value;
+      metrics = catalogResult.status === 'fulfilled' ? catalogResult.value.metrics ?? [] : [];
+      incidents = historyResult.status === 'fulfilled' ? (historyResult.value.incidents ?? []).map((entry: any) => entry.incident ? { ...entry.incident, history_action: entry.action, history_at: entry.at } : entry) : [];
+      if (catalogResult.status === 'rejected' || historyResult.status === 'rejected') dataWarning = 'Část metrik nebo historie není dostupná.';
+      if (!selectedDevice || !nextStatus.devices?.[selectedDevice]) selectedDevice = Object.keys(nextStatus.devices ?? {})[0] ?? metrics[0]?.device ?? '';
+      if (!selectedMetric || !metrics.some((m) => m.name === selectedMetric && m.device === selectedDevice)) {
+        const first = metrics.find((m) => m.device === selectedDevice) ?? metrics[0];
+        selectedMetric = first?.name ?? ''; if (first) { graphUnit = first.unit; graphKind = first.kind; }
       }
-      const { x, datasets } = prepared;
-      const first = rows.find((row) => row.avg?.some(([, value]) => value !== null && value !== 'NaN'));
-      const unit = first?.metric.homemonitor_unit;
-      seriesLabel = datasets.map((dataset) => dataset.label).join(' · ');
-      destroyChart();
-      const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-      const axisStroke = dark ? '#b6c4ce' : '#627586';
-      const gridStroke = dark ? '#354654' : '#dfe6ec';
-      const colors = ['#1677c8', '#8b5cf6', '#0f9d83', '#dc5a87', '#b7791f', '#3c7f3f'];
-      const chartSeries = kind === 'gauge'
-        ? [{}, ...datasets.flatMap((dataset, index) => {
-            const color = colors[index % colors.length];
-            return [
-              { label: `${dataset.label} · průměr`, stroke: color, width: 2, points: { show: false } },
-              { label: `${dataset.label} · minimum`, stroke: color, width: 1, dash: [4, 3], points: { show: false } },
-              { label: `${dataset.label} · maximum`, stroke: color, width: 1, dash: [1, 2], points: { show: false } },
-            ];
-          })]
-        : [{}, ...datasets.map((dataset, index) => ({
-            label: `${dataset.label} · ${kind === 'counter' ? 'přírůstek / interval' : 'stav / poslední hodnota'}`,
-            stroke: colors[index % colors.length], width: 2, points: { show: false },
-            ...(kind === 'state' ? { paths: uPlot.paths.stepped?.({ align: 1 }) } : {}),
-          }))];
-      const chartData: uPlot.AlignedData = [x, ...datasets.flatMap((dataset) => kind === 'gauge' ? [dataset.avg, dataset.min, dataset.max] : [dataset.avg])];
-      chart = new uPlot({
-        width: Math.max(320, chartHost.clientWidth),
-        height: 300,
-        scales: { x: { time: true } },
-        series: chartSeries,
-        axes: [
-          { stroke: axisStroke, grid: { stroke: gridStroke, width: 1 } },
-          { label: unit ? `Hodnota (${unit})` : 'Hodnota', labelSize: 32, stroke: axisStroke, grid: { stroke: gridStroke, width: 1 } },
-        ],
-        cursor: { drag: { x: true, y: false, setScale: true } },
-        legend: { show: true },
-      }, chartData, chartHost);
-    } catch (cause) {
-      if (cause instanceof DOMException && cause.name === 'AbortError') return;
-      error = cause instanceof Error ? cause.message : 'Metriky se nepodařilo načíst.';
-    } finally {
-      if (controller === requestController) loading = false;
-    }
+    } catch (error) { statusError = error instanceof Error ? error.message : 'Data se nepodařilo načíst.'; }
+    finally { loading = false; }
   }
-
+  async function loadGraph() {
+    chartRequest?.abort();
+    if (!selectedDevice || !selectedMetric) { graphRows = []; graphError = ''; return; }
+    const { from, to } = interval();
+    if (Number.isNaN(from.valueOf()) || Number.isNaN(to.valueOf()) || to <= from) { graphError = 'Zadejte platný vlastní časový rozsah.'; graphRows = []; return; }
+    const controller = new AbortController(); chartRequest = controller;
+    graphLoading = true; graphError = '';
+    try {
+      const query = new URLSearchParams({ metric: selectedMetric, device: selectedDevice, from: from.toISOString(), to: to.toISOString(), width: '1000', kind: graphKind });
+      const response = await fetch(`/api/v1/metrics?${query}`, { signal: controller.signal, headers: { Accept: 'application/json' } });
+      if (!response.ok) throw new Error(response.status === 400 ? await response.text() : response.status === 503 ? 'Databáze právě není dostupná.' : `Graf se nepodařilo načíst (HTTP ${response.status}).`);
+      const body = await response.json() as { data?: { result?: GraphSeries[] } };
+      graphRows = body.data?.result ?? [];
+    } catch (error) { if (!(error instanceof DOMException && error.name === 'AbortError')) graphError = error instanceof Error ? error.message : 'Graf se nepodařilo načíst.'; }
+    finally { if (chartRequest === controller) graphLoading = false; }
+  }
+  function navigate(next: Page) { page = next; if (next === 'graphs') void loadGraph(); }
+  function selectDevice(device: string) { selectedDevice = device; const first = metrics.find((m) => m.device === device); selectedMetric = first?.name ?? ''; if (first) { graphUnit = first.unit; graphKind = first.kind; } }
   onMount(() => {
-    resizeObserver = new ResizeObserver(() => {
-      if (chart && chartHost) chart.setSize({ width: Math.max(320, chartHost.clientWidth), height: 300 });
-    });
-    if (chartHost) resizeObserver.observe(chartHost);
-    void loadMetrics();
-    void loadDeviceStatus();
-    statusTimer = setInterval(() => { void loadDeviceStatus(); }, 30_000);
-    return () => { controller?.abort(); resizeObserver?.disconnect(); if (statusTimer) clearInterval(statusTimer); destroyChart(); };
+    const savedTheme = localStorage.getItem('homemonitor-theme');
+    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    setTheme(savedTheme === 'dark' || (!savedTheme && prefersDark) ? 'dark' : 'light');
+    void refresh();
+    const timer = setInterval(() => void refresh(), 30000);
+    return () => { clearInterval(timer); chartRequest?.abort(); };
   });
 </script>
 
 <svelte:head>
-  <title>HomeMonitor – přehled metrik</title>
-  <meta name="description" content="Vývojový přehled časových řad HomeMonitoru." />
+  <title>HomeMonitor · Monitoring</title>
+  <meta name="description" content="Přehled dostupnosti zařízení, metrik a incidentů HomeMonitoru." />
 </svelte:head>
 
-<main>
-  <header>
-    <div>
-      <p class="eyebrow">DEV · 0.1.0</p>
-      <h1>HomeMonitor</h1>
-      <p class="intro">Přehled časových řad a stavu sběru</p>
-    </div>
-    <span class="status"><span aria-hidden="true"></span> Vývojový pilot</span>
-  </header>
+<div class="layout">
+  <aside class="sidebar">
+    <a class="brand" href="#overview" onclick={() => navigate('overview')} aria-label="HomeMonitor – přehled"><span class="brand-mark">H</span><span>home<span class="brand-light">monitor</span><small>MONITORING 0.1.0</small></span></a>
+    <p class="nav-caption">PRACOVNÍ PROSTOR</p>
+    <nav aria-label="Hlavní navigace">
+      {#each nav as item}<button class:chosen={page === item.id} onclick={() => navigate(item.id)}><span class="nav-icon">{item.icon}</span>{item.label}{#if item.id === 'incidents' && activeIncidents.length}<span class="nav-count">{activeIncidents.length}</span>{/if}</button>{/each}
+    </nav>
+    <div class="sidebar-bottom"><div class="live-state"><span class="pulse" class:offline={!!statusError}></span><div><b>{statusError ? 'Spojení přerušeno' : 'Systém běží'}</b><small>{loading ? 'Načítám stav…' : `${devices.length} zařízení · ${metrics.length} metrik`}</small></div></div><div class="version">HomeMonitor <span>v0.1.0</span></div></div>
+  </aside>
 
-  <section class="panel" aria-labelledby="chart-title">
-    <form on:submit|preventDefault={loadMetrics}>
-      <label>Metrika
-        <input bind:value={metric} maxlength="128" pattern="[A-Za-z_:][A-Za-z0-9_:]*" required aria-label="Název metriky" />
-      </label>
-      <label>Zařízení
-        <input bind:value={device} maxlength="128" pattern="[A-Za-z0-9_.:-]+" required aria-label="Identifikátor zařízení" />
-      </label>
-      <label>Období
-        <select bind:value={period} aria-label="Časové období">
-          <option value="24h">24 hodin</option>
-          <option value="7d">7 dní</option>
-          <option value="30d">30 dní</option>
-          <option value="365d">1 rok</option>
-        </select>
-      </label>
-      <label>Typ hodnoty
-        <select bind:value={kind} aria-label="Typ hodnoty">
-          <option value="gauge">Průběžná hodnota</option>
-          <option value="counter">Čítač – přírůstek</option>
-          <option value="state">Stav – poslední hodnota</option>
-        </select>
-      </label>
-      <button type="submit" disabled={loading}>{loading ? 'Načítám…' : 'Zobrazit'}</button>
-    </form>
-    <div class="chart-heading">
-      <div><h2 id="chart-title">{metric}</h2><p>{seriesLabel || 'Časový průběh hodnoty'}</p><p class="device-state">Stav zařízení {device}: {deviceStateLabel(deviceState)}</p></div>
-      <span class="range">{period === '24h' ? 'Posledních 24 hodin' : period === '7d' ? 'Posledních 7 dní' : period === '30d' ? 'Posledních 30 dní' : 'Poslední rok'}</span>
-    </div>
-    <div class="chart" bind:this={chartHost} role="img" aria-label={kind === 'counter' ? 'Přírůstek čítače v každém intervalu' : kind === 'state' ? 'Poslední stavová hodnota v každém intervalu' : 'Časový graf průměru, minima a maxima'}></div>
-    {#if error}<p class="message" role="status">{error}</p>{/if}
-  </section>
-  <footer>{kind === 'counter' ? 'Čítač zobrazuje reset-aware přírůstek v každém intervalu.' : kind === 'state' ? 'Stav zobrazuje poslední hodnotu v intervalu.' : 'Graf zobrazuje průměr, minimum a maximum.'} Chybějící vzorky zůstávají mezerou. Data se načítají z lokální instance VictoriaMetrics.</footer>
-</main>
+  <main class="main">
+    <header class="topbar"><div class="breadcrumb">HomeMonitor <span>/</span> {nav.find((n) => n.id === page)?.label}</div><div class="top-actions"><span class="synced">{statusError ? 'Data nedostupná' : databaseReady === false ? 'Databáze nedostupná' : status?.data_source === 'synthetic' ? 'Syntetická data' : 'Živá data'}<i class:offline={!!statusError || databaseReady === false}></i></span><button class="icon-button" onclick={() => void refresh()} aria-label="Obnovit data" title="Obnovit">↻</button><button class="icon-button theme-toggle" onclick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} aria-label={theme === 'dark' ? 'Zapnout světlý režim' : 'Zapnout tmavý režim'}>{theme === 'dark' ? '☼' : '◐'}</button></div></header>
+
+    {#if statusError}<div class="banner error-banner" role="alert"><strong>Nelze načíst data systému</strong><span>{statusError}</span><button onclick={() => void refresh()}>Zkusit znovu</button></div>{/if}
+    {#if dataWarning}<div class="banner error-banner" role="status">{dataWarning}</div>{/if}
+
+    {#if page === 'overview'}
+      <section class="page-head"><div><p class="eyebrow">{weekdayLabel} · MONITORING</p><h1>Přehled systému</h1><p class="subtitle">Aktuální stav sběru a monitorovaných zařízení.</p></div><button class="primary" onclick={() => navigate('graphs')}>⌁&nbsp; Zobrazit grafy</button></section>
+      <section class="stat-grid">
+        <article class="stat-card"><span class="stat-icon blue">▦</span><div><p>Zařízení</p><strong>{devices.length}</strong><small>{devices.filter((d) => d.state === 'available').length} dostupných</small></div><span class="stat-tail">↗</span></article>
+        <article class="stat-card"><span class="stat-icon green">◉</span><div><p>Kolektory</p><strong>{collectorEntries.length}</strong><small>{collectorEntries.filter(([, s]) => s.running).length} právě sbírá</small></div><span class="stat-tail">↗</span></article>
+        <article class="stat-card"><span class="stat-icon orange">⚑</span><div><p>Aktivní incidenty</p><strong>{activeIncidents.length}</strong><small>{activeIncidents.filter((i) => i.severity === 'critical').length} kritických</small></div><span class="stat-tail">↗</span></article>
+        <article class="stat-card"><span class="stat-icon purple">⌁</span><div><p>Dostupné metriky</p><strong>{metrics.length}</strong><small>z posledního roku</small></div><span class="stat-tail">↗</span></article>
+      </section>
+      <section class="content-grid">
+        <article class="card wide"><div class="section-title"><div><h2>Zařízení</h2><p>Poslední známý stav monitoringu</p></div><button class="text-button" onclick={() => navigate('devices')}>Všechna zařízení&nbsp; →</button></div>
+          {#if loading && devices.length === 0}<div class="empty">Načítám zařízení…</div>{:else if devices.length === 0}<div class="empty"><span>▦</span><b>Zatím tu nejsou žádná zařízení</b><small>Stav se zobrazí po prvním běhu kolektoru.</small></div>{:else}<div class="device-list">{#each devices.slice(0, 6) as device}<button class="device-row" onclick={() => { selectDevice(device.id); navigate('devices'); }}><span class="device-avatar">{device.id.slice(0,1).toUpperCase()}</span><span class="device-main"><b>{device.id}</b><small>{device.collectors} kolektor{device.collectors === 1 ? '' : 'y'}</small></span><span class="state-pill" class:good={device.state === 'available'} class:warn={device.state === 'degraded'} class:bad={device.state === 'unavailable'}><i></i>{stateName(device.state)}</span><span class="row-time">{dateLabel(device.last_success)}</span><span class="chevron">›</span></button>{/each}</div>{/if}
+        </article>
+        <article class="card"><div class="section-title"><div><h2>Incidenty</h2><p>Aktuálně vyžadují pozornost</p></div><button class="text-button" onclick={() => navigate('incidents')}>Historie&nbsp; →</button></div>
+          {#if activeIncidents.length === 0}<div class="calm"><span>✓</span><b>Vše v pořádku</b><small>Žádné aktivní incidenty</small></div>{:else}<div class="incident-list">{#each activeIncidents.slice(0, 5) as incident}<div class="incident-row"><span class="severity-dot" class:critical={incident.severity === 'critical'}></span><div><b>{incident.metric || incident.rule_id || 'Výpadek kolektoru'}</b><small>{incident.device || incident.collector || '—'} · {dateLabel(incident.started_at)}</small></div><span class="severity-label">{incident.severity === 'critical' ? 'Kritické' : 'Varování'}</span></div>{/each}</div>{/if}
+        </article>
+        <article class="card"><div class="section-title"><div><h2>Fronta metrik</h2><p>Předání do VictoriaMetrics</p></div><span class="state-pill" class:good={!status?.metric_queue?.delivery_error && !status?.metric_queue?.uncertain}><i></i>{status?.metric_queue?.uncertain ? 'Nejistý stav' : status?.metric_queue?.delivery_error ? 'Chyba' : 'V pořádku'}</span></div><div class="queue-summary"><div><b>{status?.metric_queue?.pending_batches ?? '—'}</b><small>čekajících dávek</small></div><div><b>{formatBytes(status?.metric_queue?.pending_bytes)}</b><small>obsazená fronta</small></div><div><b>{status?.metric_queue?.retries ?? 0}</b><small>opakovaných pokusů</small></div></div></article>
+        <article class="card"><div class="section-title"><div><h2>Poslední sběr</h2><p>Průběh aktivních kolektorů</p></div><button class="text-button" onclick={() => navigate('collectors')}>Detail&nbsp; →</button></div>{#if collectorEntries.length === 0}<div class="empty">Zatím bez běhu kolektoru.</div>{:else}<div class="collector-list">{#each collectorEntries.slice(0, 4) as [id, run]}<div class="collector-row"><span class="collector-mark" class:good={!run.collector_error} class:bad={run.collector_error}>{run.collector_error ? '!' : '✓'}</span><div><b>{id}</b><small>{run.sample_count} vzorků · {dateLabel(run.last_run)}</small></div><span class="collector-result">{run.collector_error ? 'Chyba' : run.running ? 'Probíhá' : 'OK'}</span></div>{/each}</div>{/if}</article>
+      </section>
+
+    {:else if page === 'devices'}
+      <section class="page-head"><div><p class="eyebrow">INVENTÁŘ</p><h1>Zařízení</h1><p class="subtitle">Dostupnost zařízení podle výsledků jejich kolektorů.</p></div><button class="primary" onclick={() => navigate('settings')}>Spravovat zařízení</button></section>
+      <section class="card"><div class="toolbar"><label class="search">⌕<input bind:value={search} placeholder="Hledat zařízení…" aria-label="Hledat zařízení" /></label><label class="filter-label">Stav<select bind:value={filterState}><option value="all">Všechny stavy</option><option value="available">Dostupné</option><option value="degraded">Varování</option><option value="unavailable">Nedostupné</option><option value="unknown">Čeká na data</option></select></label><span class="result-count">{filteredDevices.length} zařízení</span></div>
+        {#if filteredDevices.length === 0}<div class="empty"><span>⌕</span><b>{devices.length ? 'Nic jsme nenašli' : 'Zatím tu nejsou žádná zařízení'}</b><small>{devices.length ? 'Zkuste upravit hledání nebo filtr.' : 'Zařízení se objeví automaticky po přidání kolektoru do konfigurace.'}</small></div>{:else}<div class="table-wrap"><table><thead><tr><th>ZAŘÍZENÍ</th><th>STAV</th><th>KOLEKTORY</th><th>POSLEDNÍ ÚSPĚCH</th><th></th></tr></thead><tbody>{#each filteredDevices as d}<tr><td><button class="device-link" onclick={() => selectDevice(d.id)}><span class="device-avatar">{d.id.slice(0,1).toUpperCase()}</span><b>{d.id}</b></button></td><td><span class="state-pill" class:good={d.state === 'available'} class:warn={d.state === 'degraded'} class:bad={d.state === 'unavailable'}><i></i>{stateName(d.state)}</span></td><td>{d.collectors}</td><td>{dateLabel(d.last_success)}</td><td><button class="text-button" onclick={() => { selectDevice(d.id); navigate('graphs'); }}>Metriky&nbsp; →</button></td></tr>{/each}</tbody></table></div>{/if}
+      </section>
+      {#if selectedDevice}<section class="card detail-card"><div class="section-title"><div><p class="eyebrow">DETAIL ZAŘÍZENÍ</p><h2>{selectedDevice}</h2></div><span class="state-pill" class:good={status?.devices?.[selectedDevice]?.state === 'available'}><i></i>{stateName(status?.devices?.[selectedDevice]?.state ?? 'unknown')}</span></div><div class="metric-chips">{#each deviceMetrics as m}<button class="metric-chip" onclick={() => { changeMetric(m.name); navigate('graphs'); }}><b>{m.name}</b><strong>{m.last_value === null || m.last_value === undefined ? m.last_sample_at ? 'Bez čerstvé hodnoty' : 'Zatím bez vzorku' : `${m.last_value} ${m.unit}`}</strong><small>{m.kind} · {m.last_value !== null && m.last_value !== undefined ? `naposledy ${dateLabel(m.last_at)}` : m.last_sample_at ? `poslední vzorek ${dateLabel(m.last_sample_at)}` : 'zatím bez zaznamenaného vzorku'}</small></button>{/each}{#if deviceMetrics.length === 0}<p class="muted">Pro toto zařízení zatím nejsou dostupné metriky.</p>{/if}</div></section>{/if}
+
+    {:else if page === 'collectors'}
+      <section class="page-head"><div><p class="eyebrow">SBĚR DAT</p><h1>Kolektory</h1><p class="subtitle">Běhy, intervaly a diagnostika sběru.</p></div><div class="top-actions"><span class="state-pill" class:good={collectorEntries.length > 0}><i></i>{collectorEntries.length ? 'Monitoring aktivní' : 'Bez aktivních kolektorů'}</span><button class="primary" onclick={() => navigate('settings')}>Spravovat kolektory</button></div></section>
+      <section class="card">{#if collectorEntries.length === 0}<div class="empty"><span>◉</span><b>Žádné aktivní kolektory</b><small>Kolektory a jejich intervaly se definují v externím inventáři.</small></div>{:else}<div class="table-wrap"><table><thead><tr><th>KOLEKTOR</th><th>STAV</th><th>POSLEDNÍ BĚH</th><th>VZORKY</th><th>CHYBY</th><th>ZPOŽDĚNÍ FRONTY</th></tr></thead><tbody>{#each collectorEntries as [id, run]}<tr><td><b>{id}</b></td><td><span class="state-pill" class:good={!run.collector_error} class:bad={run.collector_error}><i></i>{run.running ? 'Probíhá' : run.collector_error ? 'Chyba sběru' : run.storage_error ? 'Chyba úložiště' : 'V pořádku'}</span></td><td>{dateLabel(run.last_run)}</td><td>{run.sample_count}</td><td>{run.failures}</td><td>{run.queue_lag_ms ?? 0} ms</td></tr>{/each}</tbody></table></div>{/if}</section>
+      <section class="info-grid"><article class="card"><h3>Fronta</h3><p>{status?.metric_queue?.pending_batches ?? '—'} dávek čeká na doručení. Kapacita {formatBytes(status?.metric_queue?.capacity_bytes)}.</p></article><article class="card"><h3>Incidentní deník</h3><p>{status?.incident_journal_error ? 'Zápis incidentů hlásí chybu.' : 'Trvalý deník incidentů je dostupný.'}</p></article></section>
+
+    {:else if page === 'graphs'}
+      <section class="page-head"><div><p class="eyebrow">ČASOVÉ ŘADY</p><h1>Grafy metrik</h1><p class="subtitle">Prozkoumejte historii, změňte období a přibližte vybraný úsek tažením v grafu.</p></div></section>
+      <section class="card chart-card"><div class="graph-controls"><label>Zařízení<select bind:value={selectedDevice} onchange={() => { const first = metrics.find((m) => m.device === selectedDevice); if (first) changeMetric(first.name); }}><option value="" disabled>Vyberte zařízení</option>{#each [...new Set(metrics.map((m) => m.device))] as device}<option value={device}>{device}</option>{/each}</select></label><label>Metrika<select bind:value={selectedMetric} onchange={() => changeMetric(selectedMetric)}><option value="" disabled>Vyberte metriku</option>{#each metrics.filter((m) => m.device === selectedDevice) as m}<option value={m.name}>{m.name} · {m.unit}</option>{/each}</select></label><label>Období<select bind:value={period}><option value="day">Den</option><option value="week">Týden</option><option value="month">Měsíc</option><option value="year">Rok</option><option value="custom">Vlastní rozsah</option></select></label><button class="primary" onclick={() => void loadGraph()} disabled={graphLoading || !selectedMetric}>{graphLoading ? 'Načítám…' : 'Zobrazit graf'}</button></div>
+        {#if period === 'custom'}<div class="custom-range"><label>Od<input type="datetime-local" bind:value={customFrom} /></label><label>Do<input type="datetime-local" bind:value={customTo} /></label></div>{/if}
+        <div class="chart-title"><div><h2>{selectedMetric || 'Vyberte metriku'}</h2><p>{selectedDevice || '—'} · {graphUnit || 'bez jednotky'} · {graphKind === 'gauge' ? 'průběžná hodnota' : graphKind === 'counter' ? 'čítač' : 'stav'}</p></div><span class="range-label">{period === 'day' ? 'Posledních 24 hodin' : period === 'week' ? 'Posledních 7 dní' : period === 'month' ? 'Posledních 30 dní' : period === 'year' ? 'Posledních 365 dní' : 'Vlastní rozsah'}</span></div>
+        <MetricGraph rows={graphRows} kind={graphKind} unit={graphUnit} loading={graphLoading} error={graphError} />
+        <p class="graph-footnote">{graphKind === 'gauge' ? 'Křivky ukazují průměr, minimum a maximum pozorovaných vzorků.' : graphKind === 'counter' ? 'Zobrazuje reset-aware přírůstek v každém intervalu.' : 'Stav se zobrazuje jako poslední pozorovaná hodnota.'} Mezery v datech nejsou nahrazeny nulou. Aktuální i historická data pocházejí z VictoriaMetrics.</p>
+      </section>
+
+    {:else if page === 'incidents'}
+      <section class="page-head"><div><p class="eyebrow">UDÁLOSTI</p><h1>Incidenty a alerty</h1><p class="subtitle">Aktivní události a historie vyhodnocení pravidel.</p></div><span class="state-pill" class:good={activeIncidents.length === 0} class:bad={activeIncidents.length > 0}><i></i>{activeIncidents.length ? `${activeIncidents.length} aktivních` : 'Bez aktivních incidentů'}</span></section>
+      <section class="card"><div class="section-title"><div><h2>Aktivní incidenty</h2><p>Stav, který ještě nebyl vyřešen</p></div></div>{#if activeIncidents.length === 0}<div class="calm"><span>✓</span><b>Žádné aktivní incidenty</b><small>Nové výpadky nebo překročení limitů se objeví zde.</small></div>{:else}<div class="table-wrap"><table><thead><tr><th>ZÁVAŽNOST</th><th>ZAŘÍZENÍ</th><th>METRIKA / KOLEKTOR</th><th>OD</th><th>HODNOTA</th></tr></thead><tbody>{#each activeIncidents as item}<tr><td><span class="severity-label">{item.severity === 'critical' ? 'Kritická' : 'Varování'}</span></td><td>{item.device || item.collector || '—'}</td><td><b>{item.metric || item.rule_id || 'Výpadek sběru'}</b></td><td>{dateLabel(item.started_at)}</td><td>{item.value ?? '—'} {item.unit ?? ''}</td></tr>{/each}</tbody></table></div>{/if}</section>
+      <section class="card"><div class="section-title"><div><h2>Historie</h2><p>Posledních {incidents.length} záznamů</p></div></div>{#if incidents.length === 0}<div class="empty">Zatím nejsou zaznamenané incidenty.</div>{:else}<div class="table-wrap"><table><thead><tr><th>STAV</th><th>ZÁVAŽNOST</th><th>ZAŘÍZENÍ</th><th>UDÁLOST</th><th>ZAČÁTEK</th><th>VYŘEŠENO</th></tr></thead><tbody>{#each incidents as item}<tr><td><span class="history-state" class:resolved={!!item.resolved_at}>{item.resolved_at ? 'Vyřešeno' : 'Aktivní'}</span></td><td>{item.severity === 'critical' ? 'Kritická' : 'Varování'}</td><td>{item.device || item.collector || '—'}</td><td>{item.metric || item.rule_id || 'Výpadek sběru'}</td><td>{dateLabel(item.started_at)}</td><td>{dateLabel(item.resolved_at)}</td></tr>{/each}</tbody></table></div>{/if}</section>
+
+    {:else}
+      <section class="page-head"><div><p class="eyebrow">SYSTÉM</p><h1>Nastavení a diagnostika</h1><p class="subtitle">Zdraví služeb, úložiště, fronty a běhu kolektorů.</p></div><span class="version-tag">Verze {status?.system?.version ?? '—'}</span></section>
+      <div class="settings-grid"><article class="card setting-card"><span class="stat-icon green">●</span><div><small>API</small><h2>{statusError ? 'Nedostupné' : 'Připojeno'}</h2><p>Rozhraní HomeMonitoru a stavový endpoint.</p></div></article><article class="card setting-card"><span class="stat-icon blue">▤</span><div><small>VICTORIAMETRICS</small><h2>{databaseReady === null ? 'Ověřuji…' : databaseReady ? 'Připraveno' : 'Nedostupná'}</h2><p>{databaseReady ? 'Databáze časových řad odpovídá.' : 'Readiness dotaz na VictoriaMetrics.'}</p></div></article><article class="card setting-card"><span class="stat-icon purple">▱</span><div><small>PERSISTENTNÍ FRONTA</small><h2>{status?.metric_queue?.uncertain ? 'Nejistý stav' : status?.metric_queue?.delivery_error ? 'Chyba doručení' : 'V provozu'}</h2><p>{status?.metric_queue?.pending_batches ?? '—'} dávek · {formatBytes(status?.metric_queue?.pending_bytes)} z {formatBytes(status?.metric_queue?.capacity_bytes)}</p></div></article><article class="card setting-card"><span class="stat-icon orange">⚑</span><div><small>INCIDENTNÍ DENÍK</small><h2>{status?.incident_journal_error ? 'Chyba zápisu' : 'V pořádku'}</h2><p>{incidents.length} záznamů v dostupné historii.</p></div></article><article class="card setting-card"><span class="stat-icon blue">⌁</span><div><small>PROCESNÍ PROSTŘEDKY</small><h2>{status?.system?.cpu_percent === undefined ? 'Měřím…' : `${status.system.cpu_percent.toFixed(2)} % CPU`}</h2><p>{formatBytes(status?.system?.resident_bytes)} RSS · {formatBytes(status?.system?.heap_alloc_bytes)} heap · {status?.system?.goroutines ?? '—'} goroutin</p></div></article><article class="card setting-card"><span class="stat-icon green">▤</span><div><small>VOLNÉ MÍSTO DATA</small><h2>{formatBytes(status?.system?.data_directory_free_bytes)}</h2><p>{status?.system?.data_directory_free_bytes === undefined ? 'Kapacita není dostupná z API procesu.' : status.system.data_directory_free_bytes < 2 * 1024 ** 3 ? 'Pod doporučeným minimem 2 GiB.' : `Celkem ${formatBytes(status.system.data_directory_total_bytes)} · limit 2 GiB splněn.`}</p></div></article></div>
+      <section class="card"><div class="section-title"><div><h2>Diagnostika sběru</h2><p>Nejnovější stav každého kolektoru</p></div></div>{#if collectorEntries.length}<div class="table-wrap"><table><thead><tr><th>KOLEKTOR</th><th>CHYBY</th><th>ZMEŠKANÉ BĚHY</th><th>FRONTA PLNÁ</th><th>ÚLOŽIŠTĚ</th></tr></thead><tbody>{#each collectorEntries as [id, run]}<tr><td>{id}</td><td>{run.failures}</td><td>{run.missed_runs}</td><td>{run.queue_saturated}</td><td>{run.storage_error ? 'Chyba' : 'V pořádku'}</td></tr>{/each}</tbody></table></div>{:else}<div class="empty">Zatím nejsou dostupné diagnostické údaje.</div>{/if}</section>
+      <ConfigurationManager />
+    {/if}
+    <footer>HomeMonitor 0.1.0 <span>•</span> Chybějící vzorky zůstávají prázdné, nikdy nejsou vydávány za nulu.</footer>
+  </main>
+</div>
+
+<script lang="ts" context="module">
+  function formatBytes(value?: number) { if (value === undefined) return '—'; if (value < 1024) return `${value} B`; if (value < 1048576) return `${(value / 1024).toFixed(1)} KiB`; return `${(value / 1048576).toFixed(1)} MiB`; }
+</script>
 
 <style>
-  :global(*) { box-sizing: border-box; }
-  :global(body) { margin: 0; min-width: 20rem; min-height: 100vh; color: #17212b; background: #f3f6f9; font: 1rem/1.5 system-ui, sans-serif; }
-  main { max-width: 76rem; margin: 0 auto; padding: 2rem clamp(1rem, 4vw, 3rem); }
-  header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin: 1rem 0 2rem; }
-  h1 { margin: 0; font-size: clamp(1.7rem, 4vw, 2.4rem); letter-spacing: -.03em; }
-  .eyebrow { margin: 0; color: #587085; font-size: .75rem; font-weight: 700; letter-spacing: .12em; }
-  .intro { margin: .25rem 0 0; color: #526576; }
-  .status { white-space: nowrap; border: 1px solid #c9d8e4; border-radius: 2rem; padding: .45rem .8rem; color: #33566d; background: #fff; font-size: .85rem; }
-  .status span { display: inline-block; width: .55rem; height: .55rem; margin-right: .4rem; border-radius: 50%; background: #4a9a69; }
-  .panel { padding: clamp(1rem, 3vw, 1.6rem); border: 1px solid #dfe6ec; border-radius: 1rem; background: #fff; box-shadow: 0 .4rem 1.5rem #2436470a; }
-  form { display: grid; grid-template-columns: minmax(11rem, 1.4fr) minmax(9rem, 1fr) minmax(8rem, .7fr) minmax(10rem, 1fr) auto; align-items: end; gap: .8rem; }
-  label { display: grid; gap: .35rem; color: #445869; font-size: .82rem; font-weight: 600; }
-  input, select, button { min-height: 2.7rem; border: 1px solid #c8d3dd; border-radius: .5rem; padding: .55rem .7rem; background: #fff; color: #17212b; font: inherit; }
-  button { border-color: #176ead; color: #fff; background: #176ead; font-weight: 650; cursor: pointer; }
-  button:disabled { opacity: .65; cursor: wait; }
-  :focus-visible { outline: 3px solid #72b8ee; outline-offset: 2px; }
-  .chart-heading { display: flex; justify-content: space-between; align-items: start; gap: 1rem; margin: 2rem 0 .5rem; }
-  h2 { margin: 0; font-size: 1.15rem; }
-  .chart-heading p, .range { margin: .2rem 0 0; color: #627586; font-size: .85rem; }
-  .device-state { font-weight: 600; }
-  .range { white-space: nowrap; }
-  .chart { min-height: 18rem; width: 100%; }
-  .message { color: #8a421e; padding: .7rem; border-radius: .5rem; background: #fff5e9; }
-  footer { padding: 1.2rem .2rem; color: #627586; font-size: .82rem; }
-  @media (max-width: 760px) { form { grid-template-columns: 1fr 1fr; } header { align-items: start; } .chart-heading { display: block; } .range { display: block; margin-top: .5rem; } }
-  @media (max-width: 440px) { form { grid-template-columns: 1fr; } .status { font-size: .75rem; } }
-  @media (prefers-color-scheme: dark) { :global(body) { color: #e8edf2; background: #111a22; } .panel, .status { color: #e8edf2; background: #1b2833; border-color: #354654; } .intro, .chart-heading p, .range, footer, label { color: #b6c4ce; } input, select { color: #e8edf2; background: #111a22; border-color: #526575; } }
+  :global(*){box-sizing:border-box} :global(body){margin:0;min-width:320px;background:var(--bg);color:var(--text);font:14px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;--bg:#f4f6fa;--surface:#fff;--surface-2:#f8f9fc;--text:#202b3c;--muted:#7d899a;--border:#e7eaf0;--accent:#3978f6;--accent-soft:#edf3ff;--green:#14966f;--green-soft:#e8f7f1;--warning:#cb8123;--warning-soft:#fff5e5;--red:#d54c5f;--red-soft:#fff0f1;--purple:#8c62ce;--shadow:0 2px 8px #1a2a3d08} :global(html[data-theme="dark"] body){--bg:#101722;--surface:#17212e;--surface-2:#1d2938;--text:#e6edf5;--muted:#9aabba;--border:#293747;--accent:#73a0ff;--accent-soft:#1e3155;--green:#65d6a5;--green-soft:#183b34;--warning:#f2bd6d;--warning-soft:#3c3020;--red:#ff8793;--red-soft:#3e252c;--purple:#bc98f5;--shadow:0 2px 10px #0003}
+  button,input,select{font:inherit;color:inherit}button{cursor:pointer}.layout{min-height:100vh}.sidebar{position:fixed;inset:0 auto 0 0;width:242px;background:var(--surface);border-right:1px solid var(--border);padding:25px 16px 18px;display:flex;flex-direction:column;z-index:3}.brand{display:flex;align-items:center;gap:11px;text-decoration:none;color:var(--text);font-size:17px;font-weight:750;letter-spacing:-.4px;padding:0 8px}.brand-mark{display:grid;place-items:center;width:34px;height:34px;background:#3978f6;color:white;border-radius:11px;font-size:19px;font-weight:800;box-shadow:0 4px 10px #3978f633}.brand-light{font-weight:500;color:var(--muted)}.brand small{display:block;color:var(--muted);font-size:9px;letter-spacing:1.35px;font-weight:700;margin-top:1px}.nav-caption{font-size:9px;letter-spacing:1.2px;font-weight:750;color:#9aa5b3;margin:40px 10px 10px}.sidebar nav{display:grid;gap:4px}.sidebar nav button{border:0;background:transparent;text-align:left;display:flex;align-items:center;gap:12px;padding:10px 11px;border-radius:8px;color:var(--muted);font-weight:550;font-size:13px}.sidebar nav button:hover{background:var(--surface-2);color:var(--text)}.sidebar nav button.chosen{color:var(--accent);background:var(--accent-soft);font-weight:700}.nav-icon{font-size:17px;width:19px;text-align:center}.nav-count{margin-left:auto;border-radius:12px;background:var(--red-soft);color:var(--red);font-size:10px;padding:1px 6px}.sidebar-bottom{margin-top:auto}.live-state{display:flex;gap:10px;align-items:center;border:1px solid var(--border);padding:11px 10px;border-radius:9px}.live-state b,.live-state small{display:block}.live-state b{font-size:11px}.live-state small{font-size:10px;color:var(--muted)}.pulse{width:8px;height:8px;border-radius:50%;background:#20b880;box-shadow:0 0 0 4px var(--green-soft);flex:none}.pulse.offline{background:var(--red);box-shadow:0 0 0 4px var(--red-soft)}.version{font-size:10px;color:var(--muted);padding:14px 5px 0}.version span{float:right}.main{margin-left:242px;max-width:1600px;padding:0 38px 28px}.topbar{height:63px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--border);margin-bottom:29px}.breadcrumb{font-size:12px;color:var(--muted)}.breadcrumb span{margin:0 9px;color:#c4cbd4}.top-actions{display:flex;align-items:center;gap:9px}.synced{font-size:11px;color:var(--muted);margin-right:5px}.synced i,.state-pill i{display:inline-block;width:6px;height:6px;border-radius:50%;background:#22ae7d;margin-left:6px}.synced i.offline{background:var(--red)}.icon-button{width:31px;height:31px;border:1px solid var(--border);border-radius:8px;background:var(--surface);font-size:16px;color:var(--muted)}.icon-button:hover{color:var(--accent);border-color:var(--accent)}.page-head{display:flex;align-items:center;justify-content:space-between;margin:0 0 21px;gap:15px}.eyebrow{margin:0 0 5px;color:var(--accent);font-size:9px;letter-spacing:1.2px;font-weight:800}.page-head h1{font-size:24px;line-height:1.2;letter-spacing:-.5px;margin:0;font-weight:730}.subtitle{margin:6px 0 0;color:var(--muted);font-size:12px}.primary{background:#3978f6;border:1px solid #3978f6;color:white;border-radius:7px;padding:9px 14px;font-weight:650;font-size:11px;box-shadow:0 3px 8px #3978f626}.primary:hover{background:#2666e7}.primary:disabled{opacity:.55}.stat-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:13px;margin-bottom:16px}.stat-card{position:relative;display:flex;align-items:center;gap:12px;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:16px 15px;box-shadow:var(--shadow)}.stat-icon{display:grid;place-items:center;flex:none;width:36px;height:36px;border-radius:10px;font-size:16px}.stat-icon.blue{color:var(--accent);background:var(--accent-soft)}.stat-icon.green{color:var(--green);background:var(--green-soft)}.stat-icon.orange{color:var(--warning);background:var(--warning-soft)}.stat-icon.purple{color:var(--purple);background:#f4effb}.stat-card p{margin:0;color:var(--muted);font-size:10px}.stat-card strong{display:block;font-size:22px;line-height:1.2;margin:1px 0}.stat-card small{font-size:10px;color:var(--muted)}.stat-tail{margin-left:auto;align-self:start;color:#aab5c2}.content-grid{display:grid;grid-template-columns:1.2fr 1fr;gap:14px}.card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:17px 18px;margin-bottom:14px;box-shadow:var(--shadow);min-width:0}.card.wide{grid-row:span 2}.section-title{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}.section-title h2,.chart-title h2{margin:0;font-size:13px;font-weight:720;letter-spacing:-.1px}.section-title p,.chart-title p{margin:2px 0 0;color:var(--muted);font-size:10px}.text-button{border:0;background:transparent;color:var(--accent);font-size:10px;font-weight:650;padding:4px 0;white-space:nowrap}.text-button:hover{text-decoration:underline}.device-list,.collector-list,.incident-list{display:grid}.device-row{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:none;border:0;border-top:1px solid var(--border);padding:11px 1px}.device-row:hover{background:var(--surface-2)}.device-avatar{display:grid;place-items:center;flex:none;width:32px;height:32px;border-radius:9px;background:var(--accent-soft);color:var(--accent);font-size:12px;font-weight:750}.device-main{min-width:100px;flex:1}.device-main b,.device-main small,.incident-row b,.incident-row small,.collector-row b,.collector-row small{display:block}.device-main b,.incident-row b,.collector-row b{font-size:11px}.device-main small,.incident-row small,.collector-row small{color:var(--muted);font-size:9px;margin-top:1px}.state-pill{display:inline-flex;align-items:center;white-space:nowrap;border-radius:20px;padding:3px 8px;background:var(--surface-2);color:var(--muted);font-size:9px;font-weight:650}.state-pill i{margin:0 5px 0 0;background:#9aa5b3}.state-pill.good{background:var(--green-soft);color:var(--green)}.state-pill.good i{background:var(--green)}.state-pill.warn{background:var(--warning-soft);color:var(--warning)}.state-pill.warn i{background:var(--warning)}.state-pill.bad{background:var(--red-soft);color:var(--red)}.state-pill.bad i{background:var(--red)}.row-time{font-size:9px;color:var(--muted);white-space:nowrap}.chevron{color:#aab5c2;font-size:18px}.incident-row,.collector-row{display:flex;align-items:center;gap:9px;padding:9px 0;border-top:1px solid var(--border)}.incident-row>div,.collector-row>div{flex:1;min-width:0}.severity-dot{width:7px;height:7px;background:var(--warning);border-radius:50%;align-self:start;margin:5px 2px}.severity-dot.critical{background:var(--red)}.severity-label{font-size:9px;font-weight:650;color:var(--warning);white-space:nowrap}.collector-mark{width:20px;height:20px;border-radius:7px;display:grid;place-items:center;font-size:10px}.collector-mark.good{color:var(--green);background:var(--green-soft)}.collector-mark.bad{color:var(--red);background:var(--red-soft)}.collector-result{color:var(--green);font-size:9px}.queue-summary{display:grid;grid-template-columns:repeat(3,1fr);padding-top:7px}.queue-summary div{border-right:1px solid var(--border);padding-left:12px}.queue-summary div:first-child{padding-left:0}.queue-summary div:last-child{border:0}.queue-summary b,.queue-summary small{display:block}.queue-summary b{font-size:16px}.queue-summary small{font-size:9px;color:var(--muted)}.empty,.calm{min-height:115px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:5px;color:var(--muted);font-size:11px}.empty>span,.calm>span{font-size:23px;color:var(--accent)}.empty b,.calm b{color:var(--text);font-size:11px}.empty small,.calm small{font-size:10px}.calm>span{display:grid;place-items:center;width:36px;height:36px;background:var(--green-soft);color:var(--green);border-radius:50%;font-size:19px}.toolbar{display:flex;align-items:center;gap:10px;margin-bottom:14px}.search{display:flex;align-items:center;gap:7px;border:1px solid var(--border);border-radius:7px;padding:0 9px;min-width:190px;height:34px;color:var(--muted);font-size:17px}.search input{border:0;outline:0;background:transparent;width:100%;font-size:11px}.filter-label,.graph-controls label,.custom-range label{display:grid;gap:4px;color:var(--muted);font-size:9px;font-weight:650}.filter-label select,.graph-controls select,.custom-range input{height:34px;border:1px solid var(--border);border-radius:7px;background:var(--surface);padding:0 9px;font-size:10px;min-width:130px}.result-count{margin-left:auto;color:var(--muted);font-size:10px}.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap}th{text-align:left;color:#99a5b3;font-size:8px;letter-spacing:.7px;font-weight:750;padding:9px 10px;border-bottom:1px solid var(--border)}td{padding:10px;border-bottom:1px solid var(--border);font-size:10px;color:var(--muted)}tr:last-child td{border-bottom:0}td b{color:var(--text);font-weight:650}.device-link{display:flex;align-items:center;gap:8px;background:none;border:0;padding:0}.device-link b{font-size:10px}.detail-card{margin-top:14px}.metric-chips{display:flex;gap:8px;flex-wrap:wrap}.metric-chip{display:grid;text-align:left;gap:3px;background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:9px 11px}.metric-chip:hover{border-color:var(--accent)}.metric-chip b{font-size:10px}.metric-chip small{font-size:9px;color:var(--muted)}.info-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.info-grid h3{margin:0;font-size:11px}.info-grid p{color:var(--muted);font-size:10px;margin-bottom:0}.chart-card{padding:19px}.graph-controls{display:flex;align-items:end;gap:11px;padding-bottom:15px;border-bottom:1px solid var(--border);flex-wrap:wrap}.graph-controls label{flex:1;min-width:145px}.graph-controls select{width:100%}.custom-range{display:flex;gap:10px;padding:12px 0}.custom-range input{min-width:185px}.chart-title{display:flex;align-items:start;justify-content:space-between;margin:18px 0 5px}.range-label{font-size:9px;color:var(--muted);padding:5px 8px;border-radius:6px;background:var(--surface-2)}.graph-footnote{font-size:10px;color:var(--muted);padding:10px 0 0;border-top:1px solid var(--border)}.settings-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:13px}.setting-card{display:flex;align-items:center;gap:12px}.setting-card small{color:var(--muted);font-size:8px;letter-spacing:.7px;font-weight:750}.setting-card h2{margin:1px 0;font-size:13px}.setting-card p{margin:0;color:var(--muted);font-size:10px}.version-tag{color:var(--muted);font-size:10px}.banner{display:flex;align-items:center;gap:11px;padding:11px 13px;border-radius:8px;margin:-13px 0 19px;font-size:11px}.error-banner{background:var(--red-soft);color:var(--red)}.error-banner span{flex:1}.error-banner button{background:transparent;color:inherit;border:1px solid currentColor;border-radius:5px;padding:4px 8px;font-size:10px}footer{margin-top:22px;color:var(--muted);font-size:9px;text-align:center}footer span{padding:0 5px}
+  @media(max-width:1100px){.main{padding:0 24px 24px}.sidebar{width:210px}.main{margin-left:210px}.stat-grid{grid-template-columns:repeat(2,1fr)}.content-grid{grid-template-columns:1fr 1fr}.row-time{display:none}}
+  @media(max-width:760px){.sidebar{position:static;width:auto;height:auto;padding:10px 13px;border-right:0;border-bottom:1px solid var(--border);display:block}.brand{padding:0}.brand-mark{width:30px;height:30px}.nav-caption,.sidebar-bottom{display:none}.sidebar nav{display:flex;overflow:auto;gap:3px;margin-top:10px}.sidebar nav button{white-space:nowrap;padding:7px 9px;font-size:10px;gap:6px}.nav-icon{font-size:14px;width:auto}.main{margin:0;padding:0 14px 20px}.topbar{height:47px;margin-bottom:20px}.breadcrumb{font-size:10px}.synced{display:inline;font-size:9px;margin-right:0}.page-head{align-items:flex-start}.page-head h1{font-size:21px}.subtitle{max-width:34rem}.stat-grid{gap:8px}.stat-card{padding:11px 9px;gap:8px}.stat-icon{width:30px;height:30px}.stat-card strong{font-size:19px}.stat-card p,.stat-card small{font-size:9px}.content-grid{grid-template-columns:1fr;gap:0}.card.wide{grid-row:auto}.card{padding:14px;margin-bottom:10px}.row-time{display:none}.device-row{gap:8px}.info-grid,.settings-grid{grid-template-columns:1fr}.toolbar{flex-wrap:wrap}.search{flex:1}.chart-card{padding:13px}.graph-controls label{min-width:calc(50% - 8px)}.graph-controls .primary{flex:1}.custom-range{flex-wrap:wrap}.chart-title{gap:8px}.range-label{font-size:8px}.banner{align-items:flex-start;flex-wrap:wrap}.banner span{flex-basis:100%;order:3}.banner button{margin-left:auto}}
+  @media(max-width:390px){.stat-grid{grid-template-columns:1fr 1fr}.state-pill{font-size:8px;padding:3px 6px}.page-head .primary{padding:8px;font-size:9px}.graph-controls label{min-width:100%}.device-avatar{width:28px;height:28px}.device-main{min-width:70px}}
 </style>
