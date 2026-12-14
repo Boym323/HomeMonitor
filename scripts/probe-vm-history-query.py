@@ -9,8 +9,10 @@ import math
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.parse import urlencode
@@ -118,28 +120,36 @@ def make_history(start_day: int, end_day: int, end_seconds: int, *, devices: int
         raise ValueError("history fixture dimensions must be positive and series count even")
     gauge_count = series_per_device // 2
     lines: list[bytes] = []
-    for device_index in range(devices):
-        device = f"synthetic-{device_index:02d}"
-        for series in range(series_per_device):
-            kind = "gauge" if series < gauge_count else "counter"
-            metric_index = series if kind == "gauge" else series - gauge_count
-            metric = f"hm_history_{kind}_{'total_' if kind == 'counter' else ''}{metric_index:03d}"
-            labels = f'device="{device}",homemonitor_kind="{kind}",homemonitor_unit="units"'
-            for day in range(start_day - 1, end_day):
-                if day == end_day - 1:
-                    continue
-                timestamp = day * 86400 + 12 * 3600
-                day_index = day - start_day + 1
+    # Emit samples in timestamp order. Inserting a complete series at a time
+    # repeatedly backfills older timestamps and makes VictoriaMetrics reset
+    # its rollup cache while historical data is being loaded.
+    for day in range(start_day - 1, end_day - 1):
+        timestamp = day * 86400 + 12 * 3600
+        day_index = day - start_day + 1
+        for device_index in range(devices):
+            device = f"synthetic-{device_index:02d}"
+            for series in range(series_per_device):
+                kind = "gauge" if series < gauge_count else "counter"
+                metric_index = series if kind == "gauge" else series - gauge_count
+                metric = f"hm_history_{kind}_{'total_' if kind == 'counter' else ''}{metric_index:03d}"
+                labels = f'device="{device}",homemonitor_kind="{kind}",homemonitor_unit="units"'
                 value = (metric_index + day_index) % 101 if kind == "gauge" else day_index * day_samples
                 lines.append(f"{metric}{{{labels}}} {value} {timestamp * 1000}\n".encode())
                 if len(lines) >= batch_samples:
                     yield b"".join(lines)
                     lines.clear()
-            current_midnight = (end_day - 1) * 86400
-            for minute in range(day_samples):
-                timestamp = current_midnight + minute * 60
-                if timestamp > end_seconds:
-                    break
+    current_midnight = (end_day - 1) * 86400
+    for minute in range(day_samples):
+        timestamp = current_midnight + minute * 60
+        if timestamp > end_seconds:
+            break
+        for device_index in range(devices):
+            device = f"synthetic-{device_index:02d}"
+            for series in range(series_per_device):
+                kind = "gauge" if series < gauge_count else "counter"
+                metric_index = series if kind == "gauge" else series - gauge_count
+                metric = f"hm_history_{kind}_{'total_' if kind == 'counter' else ''}{metric_index:03d}"
+                labels = f'device="{device}",homemonitor_kind="{kind}",homemonitor_unit="units"'
                 value = (metric_index + minute) % 101 if kind == "gauge" else (DAILY_HISTORY_DAYS * day_samples) + minute
                 lines.append(f"{metric}{{{labels}}} {value} {timestamp * 1000}\n".encode())
                 if len(lines) >= batch_samples:
@@ -216,10 +226,12 @@ def run(args) -> dict:
         vm_args = [str(vm_binary), f"-storageDataPath={data_dir}", f"-httpListenAddr=127.0.0.1:{vm_port}",
                    "-retentionPeriod=2y", "-memory.allowedPercent=10", "-search.maxMemoryPerQuery=64MiB",
                    "-search.maxResponseSeries=200", "-search.maxPointsPerTimeseries=1500",
-                   "-search.maxConcurrentRequests=4", "-search.latencyOffset=30s", "-search.disableCache"]
+                   "-search.maxConcurrentRequests=4", "-search.latencyOffset=30s", "-search.disableCache",
+                   "-search.disableAutoCacheReset"]
         log_file = (work / "vm.log").open("wb")
         vm = subprocess.Popen(vm_args, stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True)
         api = None
+        api_log = None
         try:
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
@@ -241,14 +253,19 @@ def run(args) -> dict:
             metric = "hm_history_gauge_000"
             device = "synthetic-00"
             sample_count = 0
+            batch_count = 0
             for payload in make_history(start_day, end_day, end_seconds):
                 free_bytes(root)
                 request_bytes(vm_url + "/api/v1/import/prometheus", payload, "text/plain; version=0.0.4")
                 sample_count += payload.count(b"\n")
+                batch_count += 1
+                if batch_count % 100 == 0:
+                    print(f"history batches={batch_count} samples={sample_count} free_bytes={free_bytes(root)}", file=sys.stderr, flush=True)
             expected_samples = ACTIVE_SERIES * (DAILY_HISTORY_DAYS + DAY_SAMPLES)
             if sample_count != expected_samples:
                 raise ValueError(f"fixture generated {sample_count} samples; expected {expected_samples}")
             series_summary = verify_active_series(vm_url)
+            print(f"active series verified={series_summary['series']}", file=sys.stderr, flush=True)
 
             binary = work / "homemonitor"
             build = subprocess.run(["go", "build", "-o", str(binary), "./cmd/homemonitor"], cwd=repo,
@@ -300,6 +317,7 @@ def run(args) -> dict:
                     summary = validate_graph(last, QUERY_SERIES, minimum_points)
                     if iteration == REPETITIONS - 1:
                         summaries[name] = summary
+                print(f"query profile completed={name}", file=sys.stderr, flush=True)
 
             return {
                 "status": "pass", "synthetic": True, "stream_aggregation": False,
@@ -329,10 +347,16 @@ def run(args) -> dict:
         finally:
             stop(api)
             stop(vm)
+            if api_log is not None:
+                api_log.close()
             log_file.close()
 
 
 def main() -> None:
+    def handle_sigterm(signum, _frame):
+        raise TimeoutError(f"probe received signal {signum}")
+
+    signal.signal(signal.SIGTERM, handle_sigterm)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vm-binary", default="/usr/local/bin/victoria-metrics-prod")
     parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[1]))

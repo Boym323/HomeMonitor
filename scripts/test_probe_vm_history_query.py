@@ -29,6 +29,8 @@ class HistoryFixtureTest(unittest.TestCase):
                                                        batch_samples=17)
                  for line in batch.decode().splitlines()]
         self.assertEqual(len(lines), devices * series_per_device * (PROBE.DAILY_HISTORY_DAYS + day_samples))
+        timestamps_in_write_order = [int(line.rsplit(" ", 1)[1]) for line in lines]
+        self.assertEqual(timestamps_in_write_order, sorted(timestamps_in_write_order))
         groups = {}
         for line in lines:
             metric_labels = line.split(" ", 1)[0]
@@ -60,6 +62,11 @@ class HistoryFixtureTest(unittest.TestCase):
         with patch.object(PROBE, "request_bytes", return_value=response):
             with self.assertRaisesRegex(ValueError, "active-series mismatch"):
                 PROBE.verify_active_series("http://127.0.0.1:8428")
+
+    def test_victoria_metrics_historical_backfill_flags_disable_cache_and_auto_reset(self):
+        source = SCRIPT.read_text()
+        self.assertIn('"-search.disableCache"', source)
+        self.assertIn('"-search.disableAutoCacheReset"', source)
 
     def test_graph_validation_requires_each_stat_to_have_aligned_points(self):
         rows = []
