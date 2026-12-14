@@ -117,3 +117,21 @@ test('configuration management keeps the token in memory and validates, tests, a
   await page.getByRole('button', { name: 'Uložit a reloadovat' }).click();
   await expect(page.getByRole('status')).toContainText('atomicky načtena pollerem');
 });
+
+test('initial catalog finishes before the readiness query uses storage capacity', async ({ page }) => {
+  await page.unroute('**/api/v1/catalog');
+  await page.unroute('**/api/v1/readyz');
+  let catalogFinished = false;
+  await page.route('**/api/v1/catalog', async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await route.fulfill({ json: { metrics: fixture.metrics, truncated: false } });
+    catalogFinished = true;
+  });
+  await page.route('**/api/v1/readyz', async (route) => {
+    expect(catalogFinished).toBe(true);
+    await route.fulfill({ status: 200, body: 'ready\n' });
+  });
+  await page.goto('/');
+  await page.getByRole('navigation', { name: 'Hlavní navigace' }).getByRole('button', { name: /Grafy/ }).click();
+  await expect(page.getByLabel('Metrika')).toHaveValue('synthetic_temperature_celsius');
+});

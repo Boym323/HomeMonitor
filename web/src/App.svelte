@@ -64,12 +64,15 @@
   async function refresh() {
     loading = true; statusError = ''; dataWarning = '';
     try {
-      const [statusResult, catalogResult, historyResult, readinessResult] = await Promise.allSettled([
+      const [statusResult, catalogResult, historyResult] = await Promise.allSettled([
         getJSON<RuntimeStatus>('/api/v1/status'),
         getJSON<{ metrics: MetricInfo[] }>('/api/v1/catalog'),
         getJSON<{ incidents: Incident[] }>('/api/v1/incidents?limit=100'),
-        fetch('/api/v1/readyz').then((response) => response.ok),
       ]);
+      const readinessResult = await Promise.resolve(fetch('/api/v1/readyz').then((response) => response.ok)).then(
+        (value) => ({ status: 'fulfilled' as const, value }),
+        () => ({ status: 'rejected' as const, reason: new Error('readiness unavailable') }),
+      );
       if (statusResult.status === 'rejected') throw statusResult.reason;
       const nextStatus = statusResult.value;
       status = nextStatus;
