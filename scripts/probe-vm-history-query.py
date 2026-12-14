@@ -28,9 +28,11 @@ DAILY_HISTORY_DAYS = 365
 DAY_SAMPLES = 1440
 DAY_GRAPH_POINTS = 24 * 60 // 5 + 1
 IMPORT_BATCH_SAMPLES = 20000
-REPETITIONS = 15
+REPETITIONS = 30
 MAX_RESPONSE_BYTES = 8 << 20
 QUERY_SERIES = 1
+DAY_P95_TARGET_SECONDS = 0.2
+YEAR_P95_TARGET_SECONDS = 0.3
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -88,6 +90,13 @@ def find_go_binary() -> str:
 def percentile(values: list[float], p: float) -> float:
     ordered = sorted(values)
     return ordered[min(len(ordered) - 1, math.ceil(len(ordered) * p) - 1)]
+
+
+def summarize_latencies(values: list[float]) -> dict:
+    ordered = sorted(values)
+    return {"p50_seconds": ordered[len(ordered) // 2], "p95_seconds": percentile(values, 0.95),
+            "max_seconds": ordered[-1], "requests": len(values), "p95_method": "nearest_rank",
+            "latency_seconds": values}
 
 
 def stop(process: subprocess.Popen | None) -> None:
@@ -324,18 +333,27 @@ def run(args) -> dict:
             for name, (start, stop_at, width, minimum_points) in queries.items():
                 params = urlencode({"metric": metric, "device": device, "from": start.isoformat().replace("+00:00", "Z"),
                                     "to": stop_at.isoformat().replace("+00:00", "Z"), "width": str(width), "kind": "gauge"})
-                last = None
                 for iteration in range(REPETITIONS):
                     before = time.perf_counter()
-                    last = request_bytes(api_url + "/api/v1/metrics?" + params)
-                    latencies[name].append(time.perf_counter() - before)
-                    summary = validate_graph(last, QUERY_SERIES, minimum_points)
+                    response = request_bytes(api_url + "/api/v1/metrics?" + params)
+                    elapsed = time.perf_counter() - before
+                    latencies[name].append(elapsed)
+                    summary = validate_graph(response, QUERY_SERIES, minimum_points)
                     if iteration == REPETITIONS - 1:
                         summaries[name] = summary
                 print(f"query profile completed={name}", file=sys.stderr, flush=True)
 
+            query_summaries = {name: {**summarize_latencies(values), **summaries[name]}
+                               for name, values in latencies.items()}
+            latency_acceptance = {
+                "day_p95_target_seconds": DAY_P95_TARGET_SECONDS,
+                "day_p95_pass": query_summaries["day"]["p95_seconds"] <= DAY_P95_TARGET_SECONDS,
+                "year_p95_target_seconds": YEAR_P95_TARGET_SECONDS,
+                "year_p95_pass": query_summaries["year"]["p95_seconds"] <= YEAR_P95_TARGET_SECONDS,
+            }
             return {
-                "status": "pass", "synthetic": True, "stream_aggregation": False,
+                "status": "pass", "latency_acceptance": latency_acceptance,
+                "synthetic": True, "stream_aggregation": False,
                 "workload": {"devices": DEVICES, "series": ACTIVE_SERIES, "samples": sample_count,
                              "verified_stored_series": series_summary,
                              "series_per_device": SERIES_PER_DEVICE,
@@ -347,9 +365,7 @@ def run(args) -> dict:
                              "expected_latest_day_samples_per_second": ACTIVE_SERIES / 60,
                              "year_points_per_series_minimum": DAILY_HISTORY_DAYS,
                              "repetitions_per_query": REPETITIONS},
-                "queries": {name: {"p50_seconds": sorted(values)[len(values)//2],
-                                    "p95_seconds": percentile(values, 0.95), "requests": len(values),
-                                    **summaries[name]} for name, values in latencies.items()},
+                "queries": query_summaries,
                 "environment": {"victoria_metrics_version": version, "victoria_metrics_sha256": digest(vm_binary),
                                 "homemonitor_commit": revision, "homemonitor_sha256": hm_hash,
                                 "homemonitor_build_metadata": hm_version.strip(),

@@ -85,6 +85,15 @@ class HistoryFixtureTest(unittest.TestCase):
         self.assertIn('[go_binary, "build", "-p", "2",', source)
         self.assertIn('go_env.setdefault("HOME", str(Path.home()))', source)
 
+    def test_latency_summary_retains_each_request_and_uses_nearest_rank_p95(self):
+        durations = [float(value) for value in range(1, 31)]
+        summary = PROBE.summarize_latencies(durations)
+        self.assertEqual(summary["requests"], 30)
+        self.assertEqual(summary["p95_method"], "nearest_rank")
+        self.assertEqual(summary["p95_seconds"], 29.0)
+        self.assertEqual(summary["max_seconds"], 30.0)
+        self.assertEqual(summary["latency_seconds"], durations)
+
     def test_graph_validation_requires_each_stat_to_have_aligned_points(self):
         rows = []
         for series in range(TEST_SERIES):
