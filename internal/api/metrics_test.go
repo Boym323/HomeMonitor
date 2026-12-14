@@ -59,6 +59,53 @@ type coverageQuery struct {
 	queries []string
 }
 
+type catalogQuery struct{ rows []map[string]string }
+
+func (c catalogQuery) QueryRange(context.Context, string, time.Time, time.Time, time.Duration) ([]byte, error) {
+	return []byte(`{"status":"success","data":{"resultType":"matrix","result":[]}}`), nil
+}
+func (c catalogQuery) Series(context.Context, time.Time, time.Time) ([]map[string]string, error) {
+	return c.rows, nil
+}
+func (c catalogQuery) CurrentSamples(context.Context, time.Time) ([]byte, error) {
+	return []byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"temperature_celsius","device":"room-1"},"value":[1790000000,"21.5"]}]}}`), nil
+}
+
+func TestCatalogReturnsOnlyValidatedMetricMetadata(t *testing.T) {
+	h := Handler{Store: catalogQuery{rows: []map[string]string{
+		{"__name__": "temperature_celsius", "device": "room-1", "homemonitor_unit": "celsius", "homemonitor_kind": "gauge", "community": "must-not-leak"},
+		{"__name__": "bad metric", "device": "room-1", "homemonitor_unit": "celsius", "homemonitor_kind": "gauge"},
+		{"__name__": "temperature_celsius", "device": "room-1", "homemonitor_unit": "celsius", "homemonitor_kind": "gauge"},
+		{"__name__": "temperature_celsius", "device": "room-1", "homemonitor_unit": "celsius", "homemonitor_kind": "unknown"},
+	}}}
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/catalog", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("catalog failed: %d %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "must-not-leak") || strings.Contains(w.Body.String(), "community") {
+		t.Fatalf("unexpected labels leaked: %s", w.Body.String())
+	}
+	var got struct {
+		Metrics []catalogMetric `json:"metrics"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Metrics) != 1 || got.Metrics[0].Name != "temperature_celsius" || got.Metrics[0].LastValue == nil || *got.Metrics[0].LastValue != 21.5 || got.Metrics[0].LastAt == "" {
+		t.Fatalf("unexpected catalog: %+v", got.Metrics)
+	}
+}
+
+func TestCatalogRejectsQueryParameters(t *testing.T) {
+	h := Handler{Store: catalogQuery{}}
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/catalog?selector=up", nil))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("got %d, want 400", w.Code)
+	}
+}
+
 func (f *coverageQuery) QueryRange(_ context.Context, q string, from, to time.Time, step time.Duration) ([]byte, error) {
 	f.mu.Lock()
 	f.queries = append(f.queries, q)

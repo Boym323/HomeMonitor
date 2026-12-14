@@ -20,6 +20,13 @@ type Querier interface {
 	QueryRange(ctx context.Context, query string, start, end time.Time, step time.Duration) ([]byte, error)
 }
 
+type SeriesCatalog interface {
+	Series(ctx context.Context, start, end time.Time) ([]map[string]string, error)
+}
+type CurrentSamples interface {
+	CurrentSamples(ctx context.Context, at time.Time) ([]byte, error)
+}
+
 type RuntimeStatus struct {
 	Collectors           any  `json:"collectors"`
 	Devices              any  `json:"devices"`
@@ -154,7 +161,110 @@ func (h Handler) Routes() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"incidents": items})
 	})
 	mux.HandleFunc("GET /api/v1/metrics", h.metrics)
+	mux.HandleFunc("GET /api/v1/catalog", h.catalog)
 	return securityHeaders(mux)
+}
+
+type catalogMetric struct {
+	Name      string   `json:"name"`
+	Device    string   `json:"device"`
+	Unit      string   `json:"unit"`
+	Kind      string   `json:"kind"`
+	LastValue *float64 `json:"last_value"`
+	LastAt    string   `json:"last_at,omitempty"`
+}
+
+func (h Handler) catalog(w http.ResponseWriter, r *http.Request) {
+	if len(r.URL.Query()) != 0 {
+		http.Error(w, "catalog does not accept query parameters", http.StatusBadRequest)
+		return
+	}
+	store, ok := h.Store.(SeriesCatalog)
+	if !ok {
+		http.Error(w, "metric catalog unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	now := time.Now()
+	if h.Now != nil {
+		now = h.Now()
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	select {
+	case h.querySem <- struct{}{}:
+		defer func() { <-h.querySem }()
+	default:
+		http.Error(w, "query capacity reached", http.StatusTooManyRequests)
+		return
+	}
+	rows, err := store.Series(ctx, now.Add(-366*24*time.Hour), now)
+	if err != nil {
+		http.Error(w, "metric catalog unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	latest := make(map[string]struct {
+		value float64
+		at    string
+	})
+	if current, ok := h.Store.(CurrentSamples); ok {
+		if data, queryErr := current.CurrentSamples(ctx, now); queryErr == nil {
+			var vector struct {
+				Status string `json:"status"`
+				Data   struct {
+					Result []struct {
+						Metric map[string]string `json:"metric"`
+						Value  []json.RawMessage `json:"value"`
+					} `json:"result"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(data, &vector) == nil && vector.Status == "success" {
+				for _, row := range vector.Data.Result {
+					if len(row.Value) != 2 {
+						continue
+					}
+					var ts float64
+					if json.Unmarshal(row.Value[0], &ts) != nil {
+						continue
+					}
+					value, ok := graphPointNumber(row.Value[1])
+					if !ok {
+						continue
+					}
+					latest[row.Metric["__name__"]+"\x00"+row.Metric["device"]] = struct {
+						value float64
+						at    string
+					}{value, time.Unix(int64(ts), int64((ts-float64(int64(ts)))*1e9)).UTC().Format(time.RFC3339)}
+				}
+			}
+		}
+	}
+	seen := make(map[catalogMetric]struct{}, len(rows))
+	items := make([]catalogMetric, 0, len(rows))
+	for _, labels := range rows {
+		item := catalogMetric{Name: labels["__name__"], Device: labels["device"], Unit: labels["homemonitor_unit"], Kind: labels["homemonitor_kind"]}
+		if !metricName.MatchString(item.Name) || !deviceName.MatchString(item.Device) || len(item.Unit) < 1 || len(item.Unit) > 32 || (item.Kind != "gauge" && item.Kind != "counter" && item.Kind != "state") {
+			continue
+		}
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		if value, ok := latest[item.Name+"\x00"+item.Device]; ok {
+			item.LastValue = &value.value
+			item.LastAt = value.at
+		}
+		items = append(items, item)
+		if len(items) >= 2000 {
+			break
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Device != items[j].Device {
+			return items[i].Device < items[j].Device
+		}
+		return items[i].Name < items[j].Name
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"metrics": items, "truncated": len(rows) >= 2000})
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

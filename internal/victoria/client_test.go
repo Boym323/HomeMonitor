@@ -56,3 +56,20 @@ func TestQueryRangeRejectsUnboundedRequests(t *testing.T) {
 		t.Fatal("expected excessive range error")
 	}
 }
+
+func TestSeriesUsesBoundedHomemonitorSelector(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/series" || r.URL.Query().Get("match[]") != `{homemonitor_unit!=""}` {
+			t.Errorf("unexpected series request: %s", r.URL.String())
+		}
+		_, _ = io.WriteString(w, `{"status":"success","data":[{"__name__":"test_metric","device":"synthetic","homemonitor_unit":"count","homemonitor_kind":"gauge","secret":"hidden"}]}`)
+	}))
+	defer server.Close()
+	rows, err := (Client{BaseURL: server.URL}).Series(context.Background(), time.Now().Add(-time.Hour), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0]["secret"] != "hidden" {
+		t.Fatalf("unexpected rows: %#v", rows)
+	}
+}

@@ -4,7 +4,7 @@ HomeMonitor is a lightweight monitoring platform for infrastructure and other ti
 
 ## Current state
 
-Commit `2697fd1` closes the architecture comparison and records candidate A for the functional DEV pilot: HomeMonitor's bounded persistent queue writes raw samples to VictoriaMetrics Community single-node. Synthetic correctness, resource and recovery gates passed for the documented scope. This is not a production deployment or release. A 48-hour pilot with selected read-only infrastructure sources remains to be run; long-term retention sizing and physical host I/O remain open. See [architecture and project state](docs/architecture.md), [benchmark preparation](docs/benchmark-preparation.md), and [DEV deployment and pilot procedure](docs/dev-deployment.md).
+Architecture A is selected: modular Go pull collectors send raw measurements through HomeMonitor's bounded persistent queue to VictoriaMetrics Community single-node. The Svelte client builds into static assets and provides overview, device and collector status, metric catalog and graphs, incident history, and runtime diagnostics. The current connected development source is the self-process collector; the client does not present example fixtures as live data. The browser API is read only; device and collector management through the UI is not part of the current implementation. This is not a production deployment or public release. See [architecture and project state](docs/architecture.md), [API contract](docs/api.md), [benchmark preparation](docs/benchmark-preparation.md), and [development deployment](docs/dev-deployment.md).
 
 ## Requirements and development
 

@@ -5,6 +5,15 @@ names and device filters, never caller supplied PromQL. The service and
 VictoriaMetrics URLs are validated as loopback HTTP origins; remote binding
 requires a separately designed authentication boundary.
 
+## `GET /api/v1/catalog`
+
+Returns up to 2,000 distinct metric/device pairs seen in the last 366 days.
+Each row contains only `name`, `device`, `unit`, and `kind`; arbitrary labels
+from VictoriaMetrics are not exposed. `last_value` and `last_at` are included
+when the instant query finds a fresh sample. A missing current value is
+reported as `null`; historical presence does not imply current availability.
+The endpoint accepts no query parameters and uses a fixed selector.
+
 ## `GET /api/v1/metrics`
 
 Required query parameters:
@@ -70,6 +79,12 @@ returns for axis labeling; older series may not have unit metadata.
   a collector outage incident. The active state is in memory; history survives
   restart only when `HOMEMONITOR_DATA_DIR` is configured for the incident journal.
 - Static client files are served from `web/dist` or `HOMEMONITOR_WEB_DIR`.
+
+The Svelte client provides overview, device and collector status, graph, incident,
+and diagnostic views. Device and collector configuration remains in the external
+owner-readable inventory. The current API is read only; authenticated web
+configuration changes, connection tests, and monitoring activation controls are
+not implemented in this version.
 
 When the poller has the persistent metric queue configured, `/api/v1/status`
 also includes `metric_queue` with pending batch/byte counts, queue capacity,
