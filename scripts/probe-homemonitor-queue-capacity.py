@@ -264,7 +264,12 @@ def run(args) -> dict:
         if initial_status["pending_bytes"] >= initial_status["capacity_bytes"]:
             raise RuntimeError("queue pending bytes exceeded its declared capacity")
         if saturation_report["samples_collected"] - retained_samples != initial_status["dropped_batches"] * SAMPLES_PER_BATCH:
-            raise RuntimeError("saturation fixture/drop accounting does not reconcile")
+            attempted = saturation_report["samples_collected"]
+            expected_dropped = attempted - retained_samples
+            measured_dropped = initial_status["dropped_batches"] * SAMPLES_PER_BATCH
+            raise RuntimeError(f"saturation fixture/drop accounting does not reconcile: attempted={attempted}, "
+                               f"retained={retained_samples}, expected_dropped={expected_dropped}, "
+                               f"reported_dropped={measured_dropped}, dropped_batches={initial_status['dropped_batches']}")
         per_device_samples = {}
         for (metric, device), item in expected.items():
             per_device_samples[device] = per_device_samples.get(device, 0) + len(item["points"])
