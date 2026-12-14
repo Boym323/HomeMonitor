@@ -168,8 +168,9 @@ func runAll() {
 	defer cancelRun()
 	schedulerDone := make(chan error, 1)
 	queueDone := make(chan error, 1)
+	schedulerStarted := make(chan struct{})
 	go func() {
-		err := scheduler.Run(runCtx)
+		err := runSchedulerAfterQueueDrain(runCtx, metricQueue, scheduler, schedulerStarted)
 		schedulerDone <- err
 		if err != nil {
 			log.Printf("collector scheduler stopped: %v", err)
@@ -184,7 +185,7 @@ func runAll() {
 	}()
 	workerFailure, workersDone := superviseWorkers(runCtx, schedulerDone, queueDone)
 	if configPath != "" {
-		go watchConfigFromVersion(runCtx, configPath, 2*time.Second, configVersion, func() error {
+		go watchConfigAfterSchedulerStart(runCtx, schedulerStarted, configPath, configVersion, func() error {
 			return reloadPollerConfig(runCtx, configPath, scheduler, alertProcessor)
 		})
 	}
@@ -230,7 +231,7 @@ func runAll() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	workerErr := waitForStopOrWorkerFailure(stop, workerFailure)
-	shutdownErr := shutdownAfterQuiesce(scheduler, func() error {
+	shutdownErr := shutdownAfterQueueDrain(scheduler, schedulerStarted, func() error {
 		return shutdownService(server, cancelRun, workersDone, 10*time.Second)
 	})
 	if shutdownErr != nil {
@@ -259,6 +260,7 @@ func runSeparated(mode string) {
 	var scheduler *engine.Scheduler
 	var alertProcessor *alerts.Processor
 	var schedulerDone chan error
+	var schedulerStarted chan struct{}
 	var workersDone <-chan error
 	var metricQueue *metricqueue.Queue
 	var cancelRun context.CancelFunc
@@ -282,8 +284,9 @@ func runSeparated(mode string) {
 		cancelRun = cancel
 		schedulerDone = make(chan error, 1)
 		queueDone := make(chan error, 1)
+		schedulerStarted = make(chan struct{})
 		go func() {
-			err := scheduler.Run(runCtx)
+			err := runSchedulerAfterQueueDrain(runCtx, metricQueue, scheduler, schedulerStarted)
 			schedulerDone <- err
 			if err != nil {
 				log.Printf("collector scheduler stopped: %v", err)
@@ -298,7 +301,7 @@ func runSeparated(mode string) {
 		}()
 		configPath := os.Getenv("HOMEMONITOR_CONFIG")
 		if configPath != "" {
-			go watchConfigFromVersion(runCtx, configPath, 2*time.Second, configVersion, func() error {
+			go watchConfigAfterSchedulerStart(runCtx, schedulerStarted, configPath, configVersion, func() error {
 				return reloadPollerConfig(runCtx, configPath, scheduler, alertProcessor)
 			})
 		}
@@ -362,7 +365,7 @@ func runSeparated(mode string) {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	workerErr := waitForStopOrWorkerFailure(stop, workerFailure)
-	shutdownErr := shutdownAfterQuiesce(scheduler, func() error {
+	shutdownErr := shutdownAfterQueueDrain(scheduler, schedulerStarted, func() error {
 		return shutdownProcesses(server, controlServer, cancelRun, workersDone, 10*time.Second)
 	})
 	if shutdownErr != nil {
@@ -449,6 +452,66 @@ func quiesceScheduler(scheduler *engine.Scheduler) error {
 		return fmt.Errorf("scheduler quiesce failed; planned handoff is not checkpointed: %w", err)
 	}
 	return nil
+}
+
+func runSchedulerAfterQueueDrain(ctx context.Context, queue *metricqueue.Queue, scheduler *engine.Scheduler, started chan<- struct{}) error {
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for status := queue.Status(); status.PendingBatches > 0 || status.Uncertain; status = queue.Status() {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	runDone := make(chan error, 1)
+	go func() { runDone <- scheduler.Run(ctx) }()
+	for {
+		select {
+		case err := <-runDone:
+			return err
+		default:
+		}
+		if scheduler.IsRunning() {
+			close(started)
+			return <-runDone
+		}
+		select {
+		case err := <-runDone:
+			return err
+		case <-ctx.Done():
+			return <-runDone
+		case <-ticker.C:
+		}
+	}
+}
+
+func watchConfigAfterSchedulerStart(ctx context.Context, started <-chan struct{}, path string, version [32]byte, reload func() error) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-started:
+	}
+	watchConfigFromVersion(ctx, path, 2*time.Second, version, reload)
+}
+
+func shutdownAfterQueueDrain(scheduler *engine.Scheduler, started <-chan struct{}, shutdown func() error) error {
+	if scheduler == nil {
+		return shutdown()
+	}
+	select {
+	case <-started:
+		return shutdownAfterQuiesce(scheduler, shutdown)
+	default:
+		if scheduler.IsRunning() {
+			return shutdownAfterQuiesce(scheduler, shutdown)
+		}
+		// No collection has started, so the prior checkpoint is already authoritative.
+		return shutdown()
+	}
 }
 
 func shutdownAfterQuiesce(scheduler *engine.Scheduler, shutdown func() error) error {

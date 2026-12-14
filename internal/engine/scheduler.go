@@ -90,6 +90,13 @@ type Scheduler struct {
 	runDone    chan struct{}
 }
 
+// IsRunning reports whether Run has acquired the scheduler lifecycle lock.
+func (s *Scheduler) IsRunning() bool {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	return s.runDone != nil
+}
+
 type result struct {
 	id           string
 	generation   uint64

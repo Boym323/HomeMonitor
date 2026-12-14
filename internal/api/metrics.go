@@ -195,7 +195,7 @@ func rollupInterval(step time.Duration) string {
 }
 
 func rollupMetricName(metric, interval, output string) string {
-	return metric + ":" + interval + "_by_device_homemonitor_unit_" + output
+	return metric + ":" + interval + "_by_device_homemonitor_kind_homemonitor_unit_" + output
 }
 
 func aggregatedGraphQueries(selector func(string) string, metric, kind, interval string, step time.Duration) map[string]string {
@@ -313,6 +313,83 @@ func hasCompleteRollupCoverage(series map[string]*graphSeries, from, to time.Tim
 		}
 	}
 	return found
+}
+
+func graphValuesMatchRaw(rollups, raw map[string]*graphSeries, from, to time.Time, step time.Duration, kind string) bool {
+	if step <= 0 || len(rollups) == 0 || len(rollups) != len(raw) {
+		return false
+	}
+	statistics := []func(*graphSeries) [][]json.RawMessage{func(item *graphSeries) [][]json.RawMessage { return item.Avg }}
+	if kind != "counter" {
+		statistics = append([]func(*graphSeries) [][]json.RawMessage{
+			func(item *graphSeries) [][]json.RawMessage { return item.Min },
+			func(item *graphSeries) [][]json.RawMessage { return item.Max },
+		}, statistics...)
+	}
+	for key, rollup := range rollups {
+		original := raw[key]
+		if original == nil {
+			return false
+		}
+		for _, values := range statistics {
+			rollupPoints := alignGraphPoints(values(rollup), from, to, step)
+			rawPoints := alignGraphPoints(values(original), from, to, step)
+			for index := range rollupPoints {
+				if index >= len(rawPoints) {
+					return false
+				}
+				rolled, rolledOK := graphPointNumber(rollupPoints[index][1])
+				source, sourceOK := graphPointNumber(rawPoints[index][1])
+				if !rolledOK || !sourceOK ||
+					math.IsNaN(rolled) || math.IsInf(rolled, 0) || math.IsNaN(source) || math.IsInf(source, 0) {
+					return false
+				}
+				if math.Abs(rolled-source) > 1e-9*math.Max(1, math.Max(math.Abs(rolled), math.Abs(source))) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func rollupSeriesHaveRawSamples(rollups, raw map[string]*graphSeries) bool {
+	for key := range rollups {
+		item := raw[key]
+		if item == nil {
+			return false
+		}
+		hasSample := false
+		for _, point := range item.Avg {
+			if len(point) < 2 {
+				continue
+			}
+			if _, ok := graphPointNumber(point[1]); ok {
+				hasSample = true
+				break
+			}
+		}
+		if !hasSample {
+			return false
+		}
+	}
+	return len(rollups) > 0
+}
+
+func graphPointNumber(value json.RawMessage) (float64, bool) {
+	if strings.TrimSpace(string(value)) == "null" {
+		return 0, false
+	}
+	var number float64
+	if json.Unmarshal(value, &number) == nil {
+		return number, true
+	}
+	var text string
+	if json.Unmarshal(value, &text) != nil {
+		return 0, false
+	}
+	number, err := strconv.ParseFloat(text, 64)
+	return number, err == nil
 }
 
 func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
@@ -470,9 +547,24 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "storage query failed", http.StatusBadGateway)
 		return
 	}
+	hadRollupResults := kind != "state" && to.Sub(from) >= 10*time.Minute && len(combined) > 0
 	if kind != "state" && to.Sub(from) >= 10*time.Minute {
 		bucket := map[string]time.Duration{"5m": 5 * time.Minute, "1h": time.Hour, "24h": 24 * time.Hour}[rollupInterval(step)]
-		if !hasCompleteRollupCoverage(combined, queryFrom, queryTo, step, bucket, kind) {
+		rollupComplete := hasCompleteRollupCoverage(combined, queryFrom, queryTo, step, bucket, kind)
+		if rollupComplete {
+			raw, rawErr := fetch(rawGraphQueries(selector(metric), kind, step))
+			if rawErr != nil {
+				http.Error(w, "storage query failed", http.StatusBadGateway)
+				return
+			}
+			if hadRollupResults && !rollupSeriesHaveRawSamples(combined, raw) {
+				http.Error(w, "raw samples unavailable to verify retained rollups", http.StatusServiceUnavailable)
+				return
+			}
+			if !graphValuesMatchRaw(combined, raw, queryFrom, queryTo, step, kind) {
+				combined = raw
+			}
+		} else {
 			stepSeconds = (rangeNanos + stepDenominator - 1) / stepDenominator
 			step = time.Duration(stepSeconds) * time.Second
 			if step < time.Second {
@@ -488,6 +580,10 @@ func (h Handler) metrics(w http.ResponseWriter, r *http.Request) {
 			combined, err = fetch(rawGraphQueries(selector(metric), kind, step))
 			if err != nil {
 				http.Error(w, "storage query failed", http.StatusBadGateway)
+				return
+			}
+			if len(combined) == 0 && hadRollupResults {
+				http.Error(w, "raw samples unavailable to verify retained rollups", http.StatusServiceUnavailable)
 				return
 			}
 		}

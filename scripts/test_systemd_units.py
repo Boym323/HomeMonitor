@@ -62,6 +62,7 @@ class SystemdUnitTemplateTest(unittest.TestCase):
                 content = expected["path"].read_text()
                 for directive in HARDENING:
                     self.assertIn(directive, content)
+                self.assertIn("Slice=homemonitor.slice", content)
                 self.assertIn(f"User={expected['user']}", content)
                 self.assertIn(f"Group={expected.get('group', expected['user'])}", content)
                 if expected.get("state"):
@@ -97,6 +98,10 @@ class SystemdUnitTemplateTest(unittest.TestCase):
                 path.write_text(content)
                 unit_paths.append(str(path))
 
+            slice_path = temp_root / "homemonitor.slice"
+            slice_path.write_text((REPO / "deploy/homemonitor.slice.example").read_text())
+            unit_paths.append(str(slice_path))
+
             result = subprocess.run([analyzer, "verify", *unit_paths], text=True, capture_output=True, check=False)
             self.assertEqual(result.returncode, 0, f"systemd-analyze verify failed:\n{result.stdout}{result.stderr}")
 
@@ -114,6 +119,12 @@ class SystemdUnitTemplateTest(unittest.TestCase):
         self.assertIn("MemoryMax=512M", service)
         cache_budget_mib = 512 * 20 // 100
         self.assertLess(64 * 4 + cache_budget_mib, 512 * 3 // 4)
+
+    def test_monitoring_slice_enforces_combined_cpu_and_memory_budgets(self):
+        slice_content = (REPO / "deploy/homemonitor.slice.example").read_text()
+        self.assertIn("[Slice]", slice_content)
+        self.assertIn("CPUQuota=50%", slice_content)
+        self.assertIn("MemoryMax=512M", slice_content)
 
     def test_api_and_poller_units_have_independent_lifecycles(self):
         poller = (REPO / "deploy/homemonitor-poller.service.example").read_text()

@@ -4,7 +4,7 @@ HomeMonitor is a lightweight monitoring platform for infrastructure and other ti
 
 ## Current state
 
-The source snapshot on `main` is a development pilot, not an accepted production deployment. Components and integrations present in the repository have not necessarily passed operational acceptance. Architecture comparison is pending; VictoriaMetrics Community single-node is the preferred candidate. Long-term retention and runtime recovery behavior remain open. See [architecture and project state](docs/architecture.md) and [benchmark preparation](docs/benchmark-preparation.md).
+Commit `2697fd1` closes the architecture comparison and records candidate A for the functional DEV pilot: HomeMonitor's bounded persistent queue writes raw samples to VictoriaMetrics Community single-node. Synthetic correctness, resource and recovery gates passed for the documented scope. This is not a production deployment or release. A 48-hour pilot with selected read-only infrastructure sources remains to be run; long-term retention sizing and physical host I/O remain open. See [architecture and project state](docs/architecture.md), [benchmark preparation](docs/benchmark-preparation.md), and [DEV deployment and pilot procedure](docs/dev-deployment.md).
 
 ## Requirements and development
 

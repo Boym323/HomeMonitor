@@ -103,10 +103,10 @@ class UpdateReleaseTest(unittest.TestCase):
         manifest = {file.relative_to(release).as_posix(): hashlib.sha256(file.read_bytes()).hexdigest() for file in files}
         (release / "SHA256SUMS.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
 
-    def update(self, service="homemonitor.service"):
+    def update(self, service="homemonitor.service", timeout=0.01):
         return update_release(
             self.root, self.candidate, service,
-            "http://127.0.0.1:8080/healthz", "http://127.0.0.1:8080/api/v1/status", timeout=0.01,
+            "http://127.0.0.1:8080/healthz", "http://127.0.0.1:8080/api/v1/status", timeout=timeout,
             config_path="synthetic-config.yaml", data_dir=str(self.data_dir), minimum_free_bytes=0,
             runner=self.runner, health_check=self.health, status_check=self.status_check, candidate_check=self.candidate_check,
             checkpoint_check=self.checkpoint_check, collection_check=self.collection_check,
@@ -125,6 +125,26 @@ class UpdateReleaseTest(unittest.TestCase):
         self.status_check.assert_called_with("http://127.0.0.1:8080/api/v1/status")
         self.checkpoint_check.assert_called_once()
         self.collection_check.assert_called_once()
+
+    def test_candidate_systemd_restart_loop_triggers_prompt_rollback(self):
+        # The candidate process has exited but systemd is waiting to restart
+        # it. The updater should roll back without consuming its full timeout.
+        states = iter(("active", "inactive", "success", "activating", "exit-code"))
+
+        def systemd_value(_runner, _service, _property):
+            return next(states)
+
+        self.health.side_effect = (False, True)
+        self.status_check.side_effect = None
+        self.status_check.return_value = True
+        with patch.object(deploy_update, "_systemctl_value", side_effect=systemd_value):
+            with self.assertRaisesRegex(RuntimeError, "previous release was restored"):
+                self.update("homemonitor-api.service", timeout=1)
+
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        commands = [call.args[0][1] for call in self.runner.call_args_list]
+        self.assertIn("stop", commands)
+        self.assertEqual(commands.count("restart"), 1)
 
     def test_cli_default_readiness_budget_exceeds_common_poll_intervals(self):
         with patch.object(sys, "argv", [

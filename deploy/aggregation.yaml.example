@@ -1,33 +1,35 @@
-# Community vmsingle creates precomputed buckets at three resolutions.
-# Raw inputs are retained separately with -streamAggr.keepInput. All series use
-# the same global retention period; this is downsampling, not tiered retention.
+# Optional experiment only; not enabled by the raw-authoritative DEV pilot.
+# Validate full gauge/counter parity and bounded replay before enabling.
+# Community vmsingle creates precomputed buckets at three resolutions. Raw
+# inputs must also be retained. All series use the same global retention period;
+# this is downsampling, not tiered retention.
 - match: '{homemonitor_kind="gauge"}'
   interval: 5m
   enable_windows: true
-  by: [device, homemonitor_unit]
+  by: [device, homemonitor_kind, homemonitor_unit]
   outputs: [min, max, sum_samples, count_samples]
 - match: '{homemonitor_kind="gauge"}'
   interval: 1h
   enable_windows: true
-  by: [device, homemonitor_unit]
+  by: [device, homemonitor_kind, homemonitor_unit]
   outputs: [min, max, sum_samples, count_samples]
 - match: '{homemonitor_kind="gauge"}'
   interval: 24h
   enable_windows: true
-  by: [device, homemonitor_unit]
+  by: [device, homemonitor_kind, homemonitor_unit]
   outputs: [min, max, sum_samples, count_samples]
 - match: '{homemonitor_kind="counter"}'
   interval: 5m
   enable_windows: true
-  by: [device, homemonitor_unit]
+  by: [device, homemonitor_kind, homemonitor_unit]
   outputs: [increase_prometheus, count_samples]
 - match: '{homemonitor_kind="counter"}'
   interval: 1h
   enable_windows: true
-  by: [device, homemonitor_unit]
+  by: [device, homemonitor_kind, homemonitor_unit]
   outputs: [increase_prometheus, count_samples]
 - match: '{homemonitor_kind="counter"}'
   interval: 24h
   enable_windows: true
-  by: [device, homemonitor_unit]
+  by: [device, homemonitor_kind, homemonitor_unit]
   outputs: [increase_prometheus, count_samples]

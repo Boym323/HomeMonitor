@@ -1,0 +1,6 @@
+[Unit]
+Description=Combined HomeMonitor DEV resource budget
+
+[Slice]
+CPUQuota=50%
+MemoryMax=512M

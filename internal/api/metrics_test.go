@@ -6,15 +6,40 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
+func TestAggregationPreservesIdentityLabelsForAPISelectors(t *testing.T) {
+	data, err := os.ReadFile("../../deploy/aggregation.yaml.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rules []struct {
+		By []string `yaml:"by"`
+	}
+	if err := yaml.Unmarshal(data, &rules); err != nil {
+		t.Fatal(err)
+	}
+	if len(rules) != 6 {
+		t.Fatalf("got %d aggregation rules, want 6", len(rules))
+	}
+	for i, rule := range rules {
+		if want := []string{"device", "homemonitor_kind", "homemonitor_unit"}; !reflect.DeepEqual(rule.By, want) {
+			t.Errorf("aggregation rule %d groups by %v; want identity labels %v", i+1, rule.By, want)
+		}
+	}
+}
+
 func TestRollupMetricNameIncludesConfiguredIdentityLabels(t *testing.T) {
-	if got, want := rollupMetricName("temperature_celsius", "5m", "min"), "temperature_celsius:5m_by_device_homemonitor_unit_min"; got != want {
+	if got, want := rollupMetricName("temperature_celsius", "5m", "min"), "temperature_celsius:5m_by_device_homemonitor_kind_homemonitor_unit_min"; got != want {
 		t.Fatalf("unexpected grouped rollup name: got %q want %q", got, want)
 	}
 }
@@ -39,7 +64,7 @@ func (f *coverageQuery) QueryRange(_ context.Context, q string, from, to time.Ti
 	f.queries = append(f.queries, q)
 	f.mu.Unlock()
 	values := [][]any{{float64(to.Unix()), "7"}}
-	if strings.Contains(q, `__name__="temperature_celsius:5m_by_device_homemonitor_unit_`) {
+	if strings.Contains(q, `__name__="temperature_celsius:5m_by_device_homemonitor_kind_homemonitor_unit_`) {
 		values = [][]any{{float64(to.Add(-5 * time.Minute).Unix()), "5"}}
 	}
 	data, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{map[string]any{"metric": map[string]string{"device": "dev-1", "homemonitor_kind": "gauge"}, "values": values}}}})
@@ -133,17 +158,108 @@ func TestMetricsFallsBackWhenWideRollupHasOnlyOneSourceBucket(t *testing.T) {
 	}
 }
 
+type numericallyIncorrectRollupQuery struct {
+	queries []string
+}
+
+func (q *numericallyIncorrectRollupQuery) QueryRange(_ context.Context, query string, from, to time.Time, step time.Duration) ([]byte, error) {
+	q.queries = append(q.queries, query)
+	value := "0"
+	switch {
+	case strings.Contains(query, " - count_over_time("):
+		value = "0"
+	case strings.HasPrefix(query, "count_over_time("):
+		value = "1"
+	case strings.Contains(query, `__name__="temperature_celsius:5m_by_device_homemonitor_kind_homemonitor_unit_min"`):
+		value = "4"
+	case strings.Contains(query, `__name__="temperature_celsius:5m_by_device_homemonitor_kind_homemonitor_unit_max"`):
+		value = "6"
+	case strings.Contains(query, `__name__="temperature_celsius:5m_by_device_homemonitor_kind_homemonitor_unit_sum_samples"`):
+		value = "5"
+	case strings.HasPrefix(query, "min_over_time({__name__=\"temperature_celsius\""):
+		value = "1"
+	case strings.HasPrefix(query, "avg_over_time({__name__=\"temperature_celsius\""):
+		value = "3"
+	case strings.HasPrefix(query, "max_over_time({__name__=\"temperature_celsius\""):
+		value = "5"
+	}
+	points := make([][]any, 0, int(to.Sub(from)/step)+1)
+	for at := from; !at.After(to); at = at.Add(step) {
+		points = append(points, []any{float64(at.Unix()), value})
+	}
+	body, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{map[string]any{"metric": map[string]string{"device": "dev-1", "homemonitor_kind": "gauge"}, "values": points}}}})
+	return body, nil
+}
+
+func TestMetricsUsesRawValuesWhenCompleteRollupsAreNumericallyWrong(t *testing.T) {
+	store := &numericallyIncorrectRollupQuery{}
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	h := Handler{Store: store, Now: func() time.Time { return now }}
+	r := httptest.NewRequest("GET", "/api/v1/metrics?metric=temperature_celsius&device=dev-1&from="+now.Add(-time.Hour).Format(time.RFC3339)+"&to="+now.Format(time.RFC3339)+"&width=20", nil)
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("request failed: %d %s", w.Code, w.Body.String())
+	}
+	var response graphResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Data.Result) != 1 {
+		t.Fatalf("expected one raw series, got %+v", response.Data.Result)
+	}
+	series := response.Data.Result[0]
+	for _, check := range []struct {
+		name   string
+		points [][]json.RawMessage
+		want   float64
+	}{{"min", series.Min, 1}, {"avg", series.Avg, 3}, {"max", series.Max, 5}} {
+		got, ok := 0.0, false
+		if len(check.points) > 0 {
+			got, ok = graphPointNumber(check.points[len(check.points)-1][1])
+		}
+		if !ok || got != check.want {
+			t.Errorf("response %s did not use raw fallback: got %v want %v", check.name, check.points, check.want)
+		}
+	}
+	foundRaw := false
+	for _, query := range store.queries {
+		if strings.HasPrefix(query, "min_over_time({__name__=\"temperature_celsius\"") {
+			foundRaw = true
+		}
+	}
+	if !foundRaw {
+		t.Fatalf("numeric rollup mismatch did not cause a raw query: %v", store.queries)
+	}
+}
+
+func TestRollupsRequireRawSamplesForEverySeries(t *testing.T) {
+	rollups := map[string]*graphSeries{
+		"series": {Avg: [][]json.RawMessage{{json.RawMessage("1767265200"), json.RawMessage(`"999"`)}}},
+	}
+	raw := map[string]*graphSeries{
+		"series": {Avg: [][]json.RawMessage{{json.RawMessage("1767265200"), json.RawMessage("null")}}},
+	}
+	if rollupSeriesHaveRawSamples(rollups, raw) {
+		t.Fatal("an all-null raw series was accepted as sufficient to verify a retained rollup")
+	}
+	raw["series"].Avg[0][1] = json.RawMessage(`"7"`)
+	if !rollupSeriesHaveRawSamples(rollups, raw) {
+		t.Fatal("a raw series with a numeric value was rejected")
+	}
+}
+
 type missingInteriorRollupQuery struct{ rawFallback bool }
 
 func (q *missingInteriorRollupQuery) QueryRange(_ context.Context, query string, from, to time.Time, step time.Duration) ([]byte, error) {
 	if strings.HasPrefix(query, "min_over_time({__name__=\"temperature_celsius\",") {
 		q.rawFallback = true
 	}
-	name := "temperature_celsius:5m_by_device_homemonitor_unit_sum_samples"
+	name := "temperature_celsius:5m_by_device_homemonitor_kind_homemonitor_unit_sum_samples"
 	if strings.HasPrefix(query, "min_over_time") {
-		name = "temperature_celsius:5m_by_device_homemonitor_unit_min"
+		name = "temperature_celsius:5m_by_device_homemonitor_kind_homemonitor_unit_min"
 	} else if strings.HasPrefix(query, "max_over_time") {
-		name = "temperature_celsius:5m_by_device_homemonitor_unit_max"
+		name = "temperature_celsius:5m_by_device_homemonitor_kind_homemonitor_unit_max"
 	}
 	values := make([][]any, 0)
 	for i, at := 0, from; !at.After(to); i, at = i+1, at.Add(step) {
@@ -177,7 +293,7 @@ func (q *incompleteWindowQuery) QueryRange(_ context.Context, query string, from
 		q.rawFallback = true
 	}
 	value := "7"
-	if strings.HasPrefix(query, "count_over_time({__name__=\"temperature_celsius:5m_by_device_homemonitor_unit_count_samples\"") {
+	if strings.HasPrefix(query, "count_over_time({__name__=\"temperature_celsius:5m_by_device_homemonitor_kind_homemonitor_unit_count_samples\"") {
 		value = "1"
 	}
 	if strings.Contains(query, " - count_over_time(") {
@@ -203,6 +319,46 @@ func TestMetricsFallsBackWhenRawSamplesAreMissingFromExistingRollupWindow(t *tes
 	}
 }
 
+type unavailableRawAfterRollupQuery struct {
+	rollupQueries int
+	rawFallback   bool
+}
+
+func (q *unavailableRawAfterRollupQuery) QueryRange(_ context.Context, query string, from, to time.Time, step time.Duration) ([]byte, error) {
+	if strings.Contains(query, `{__name__="temperature_celsius",device=`) {
+		q.rawFallback = true
+		return []byte(`{"status":"success","data":{"resultType":"matrix","result":[]}}`), nil
+	}
+	q.rollupQueries++
+	value := "7"
+	if strings.HasPrefix(query, "count_over_time({__name__=\"temperature_celsius:5m_by_device_homemonitor_kind_homemonitor_unit_count_samples\"") {
+		value = "1"
+	} else if strings.Contains(query, " - count_over_time(") {
+		value = "1440" // retained count_samples cannot be compared to expired raw rows
+	}
+	points := make([][]any, 0)
+	for at := from; !at.After(to); at = at.Add(step) {
+		points = append(points, []any{float64(at.Unix()), value})
+	}
+	body, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{map[string]any{"metric": map[string]string{"device": "dev-1", "homemonitor_kind": "gauge"}, "values": points}}}})
+	return body, nil
+}
+
+func TestMetricsMarksUnverifiableRetainedRollupWhenRawFallbackIsEmpty(t *testing.T) {
+	store := &unavailableRawAfterRollupQuery{}
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	h := Handler{Store: store, Now: func() time.Time { return now }}
+	r := httptest.NewRequest("GET", "/api/v1/metrics?metric=temperature_celsius&device=dev-1&from="+now.Add(-time.Hour).Format(time.RFC3339)+"&to="+now.Format(time.RFC3339)+"&width=20", nil)
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "raw samples unavailable to verify retained rollups") {
+		t.Fatalf("unverifiable retained rollup was not reported explicitly: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if store.rollupQueries == 0 || !store.rawFallback {
+		t.Fatalf("expected rollup inspection followed by raw fallback: %+v", store)
+	}
+}
+
 type incompleteCounterWindowQuery struct{ rawFallback bool }
 
 func (q *incompleteCounterWindowQuery) QueryRange(_ context.Context, query string, from, to time.Time, step time.Duration) ([]byte, error) {
@@ -210,7 +366,7 @@ func (q *incompleteCounterWindowQuery) QueryRange(_ context.Context, query strin
 		q.rawFallback = true
 	}
 	value := "7"
-	if strings.HasPrefix(query, "count_over_time({__name__=\"network_bytes_total:5m_by_device_homemonitor_unit_increase_prometheus\"") {
+	if strings.HasPrefix(query, "count_over_time({__name__=\"network_bytes_total:5m_by_device_homemonitor_kind_homemonitor_unit_increase_prometheus\"") {
 		value = "1"
 	}
 	if strings.Contains(query, " - count_over_time(") {
@@ -272,12 +428,12 @@ func TestMetricsKeepsWideRangeStepsWithinStorageLimit(t *testing.T) {
 type splitRollupQuery struct{}
 
 func (splitRollupQuery) QueryRange(_ context.Context, q string, from, to time.Time, step time.Duration) ([]byte, error) {
-	name, value := "temperature_celsius:5m_by_device_homemonitor_unit_sum_samples", "5"
+	name, value := "temperature_celsius:5m_by_device_homemonitor_kind_homemonitor_unit_sum_samples", "5"
 	switch {
 	case strings.HasPrefix(q, "min_over_time"):
-		name, value = "temperature_celsius:5m_by_device_homemonitor_unit_min", "2"
+		name, value = "temperature_celsius:5m_by_device_homemonitor_kind_homemonitor_unit_min", "2"
 	case strings.HasPrefix(q, "max_over_time"):
-		name, value = "temperature_celsius:5m_by_device_homemonitor_unit_max", "8"
+		name, value = "temperature_celsius:5m_by_device_homemonitor_kind_homemonitor_unit_max", "8"
 	}
 	points := make([][]any, 0)
 	for i, at := 0, from; !at.After(to); i, at = i+1, at.Add(step) {
@@ -416,7 +572,7 @@ func TestMetricsBoundsAndBuildsSafeQuery(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Header().Get("Content-Type"), "application/json") {
 		t.Fatalf("unexpected response %d %q", w.Code, w.Body.String())
 	}
-	if store.CallCount() != 5 || store.step != 5*time.Minute {
+	if store.CallCount() != 8 || store.step != 5*time.Minute {
 		t.Fatalf("unexpected query: %+v", store)
 	}
 	store.mu.Lock()
@@ -429,7 +585,7 @@ func TestMetricsBoundsAndBuildsSafeQuery(t *testing.T) {
 	for stat, output := range map[string]string{"min_over_time": "min", "sum_over_time": "sum_samples", "max_over_time": "max"} {
 		found := false
 		for _, query := range queries {
-			if strings.HasPrefix(query, stat+"({__name__=\"temperature_celsius:5m_by_device_homemonitor_unit_"+output+"\",device=\"dev-1\",homemonitor_kind=\"gauge\"}[5m0s])") {
+			if strings.HasPrefix(query, stat+"({__name__=\"temperature_celsius:5m_by_device_homemonitor_kind_homemonitor_unit_"+output+"\",device=\"dev-1\",homemonitor_kind=\"gauge\"}[5m0s])") {
 				found = true
 			}
 		}
@@ -515,7 +671,7 @@ func TestCounterGraphUsesResetAwareIncrease(t *testing.T) {
 	r := httptest.NewRequest("GET", "/api/v1/metrics?metric=network_bytes_total&device=router&kind=counter&from="+now.Add(-time.Hour).Format(time.RFC3339)+"&to="+now.Format(time.RFC3339), nil)
 	w := httptest.NewRecorder()
 	h.Routes().ServeHTTP(w, r)
-	if w.Code != http.StatusOK || store.CallCount() != 3 {
+	if w.Code != http.StatusOK || store.CallCount() != 4 {
 		t.Fatalf("unexpected counter response %d (%d queries): %q", w.Code, store.CallCount(), w.Body.String())
 	}
 	store.mu.Lock()
@@ -524,10 +680,10 @@ func TestCounterGraphUsesResetAwareIncrease(t *testing.T) {
 	foundCounterDelta := false
 	foundSampleCompleteness := false
 	for _, query := range queries {
-		if strings.HasPrefix(query, "sum_over_time({__name__=\"network_bytes_total:5m_by_device_homemonitor_unit_increase_prometheus\",device=\"router\",homemonitor_kind=\"counter\"}[5m0s])") {
+		if strings.HasPrefix(query, "sum_over_time({__name__=\"network_bytes_total:5m_by_device_homemonitor_kind_homemonitor_unit_increase_prometheus\",device=\"router\",homemonitor_kind=\"counter\"}[5m0s])") {
 			foundCounterDelta = true
 		}
-		if strings.Contains(query, `network_bytes_total:5m_by_device_homemonitor_unit_count_samples`) && strings.Contains(query, `count_over_time({__name__="network_bytes_total"`) {
+		if strings.Contains(query, `network_bytes_total:5m_by_device_homemonitor_kind_homemonitor_unit_count_samples`) && strings.Contains(query, `count_over_time({__name__="network_bytes_total"`) {
 			foundSampleCompleteness = true
 		}
 	}
@@ -566,7 +722,7 @@ func TestAdaptiveRollupIntervalSelection(t *testing.T) {
 		}
 	}
 	queries := aggregatedGraphQueries(func(name string) string { return `{__name__="` + name + `"}` }, "network_bytes_total", "counter", "24h", 24*time.Hour)
-	if got := queries["avg"]; !strings.Contains(got, `network_bytes_total:24h_by_device_homemonitor_unit_increase_prometheus`) {
+	if got := queries["avg"]; !strings.Contains(got, `network_bytes_total:24h_by_device_homemonitor_kind_homemonitor_unit_increase_prometheus`) {
 		t.Fatalf("24-hour counter query does not use the daily aggregate: %s", got)
 	}
 }

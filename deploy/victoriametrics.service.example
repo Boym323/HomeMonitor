@@ -4,6 +4,7 @@ After=network.target
 
 [Service]
 Type=simple
+Slice=homemonitor.slice
 User=victoriametrics
 Group=victoriametrics
 EnvironmentFile=/etc/homemonitor/victoriametrics.env

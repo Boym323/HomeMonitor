@@ -18,24 +18,73 @@ Production execution needs neither Node.js nor npm. Copy the example units
 and environment files to the locations named in the units only after a local
 administrator review.
 
-For the VictoriaMetrics example unit, copy
-`deploy/aggregation.yaml.example` to `/etc/homemonitor/aggregation.yaml` as
-well as the matching example environment file. The file must be readable by
-the `victoriametrics` account and must not be writable by the HomeMonitor
-service account.
+The base DEV example stores raw samples only and does not require a stream
+aggregation configuration. `deploy/aggregation.yaml.example` is an optional
+experiment, not part of pilot acceptance; leave it disabled until complete
+gauge/counter parity and bounded replay behavior have been proven. If running
+that isolated experiment, keep its config readable by the `victoriametrics`
+account and unwritable by the HomeMonitor service account.
 
 The unit expects the `homemonitor` service account to exist and uses
 `StateDirectory=homemonitor` for `/var/lib/homemonitor`. It limits this process
 to 256 MiB and 50% CPU, binds to loopback by default, denies privilege gain,
 and only grants writes to its state directory. These are starting caps, not
 measured production sizing. VictoriaMetrics has a separate example unit and
-argument file. Its sample retention is one day for DEV only; set a deliberate
-retention period after capacity planning. It binds to loopback, uses its own
+argument file. Its retention is 15 days, matching the current DEV baseline;
+keep that value for the practical pilot. It binds to loopback, uses its own
 state directory, and has independent 512 MiB/50% CPU caps.
 Its example arguments also cap each query at 64 MiB with at most four
 concurrent searches. The resulting 256 MiB aggregate query budget is separate
 from the 20% cache allowance and leaves headroom under the service cgroup cap;
 this guard does not replace workload measurements.
+
+## 48-hour read-only DEV pilot
+
+Run the pilot only in the isolated DEV environment, after the proposed sources
+and credentials have been reviewed by their owners. Use the selected A path
+with the current 15-day VictoriaMetrics retention, the shared 512 MiB memory
+limit and a minimum 2 GiB free-space reserve. Keep source inventory, endpoint
+addresses, credentials, raw reports and operational exports in the protected
+operations documentation. Never reuse LibreNMS credentials or change its
+polling, storage or configuration.
+
+Before starting, record the deployed commit and binary hashes, service and
+VictoriaMetrics versions, retention setting, starting free disk, queue state,
+and the LibreNMS baseline for the same devices and metric intervals. Confirm
+that each credential is read-only and limited to the required endpoint and
+metrics. Configure only existing collectors; do not expose a loopback-only
+service or enable a new management interface for collection. If a documented
+read-only endpoint is not already reachable, defer that source.
+
+Collect for 48 hours at the existing 60-second comparison interval where the
+source supports it. Record cgroup CPU and memory at least once per minute,
+VictoriaMetrics data-path size and filesystem free space at least every five
+minutes, queue pending/dropped/retried counts, and each scheduled/observed
+collection. Keep missing or stale samples missing; do not fill with zero.
+Compare HomeMonitor with LibreNMS by device, metric, unit and time bucket.
+Account for differing scrape timestamps and aggregation semantics; preserve
+the original values and mark any unmatched or unavailable interval.
+
+Acceptance for this bounded pilot: the combined memory cgroup stays at or
+below 512 MiB; free disk never falls below 2 GiB; VictoriaMetrics remains
+within the configured 15-day retention; the queue drains without unexplained
+loss or duplicate samples; and metric identity, units, timestamps and values
+match the source and LibreNMS within documented sampling tolerance. Report
+CPU average and p95, peak RAM, database growth in bytes/hour and projected
+15-day use, missing/duplicate/stale counts, and comparison discrepancies.
+Stop collection and investigate if a hard resource floor is crossed or data
+correctness fails. Mark the result partial if a required counter or comparison
+is unavailable. This pilot does not repeat architecture benchmarks or close
+the historical A4 755-insert discrepancy; it does not establish long-term
+retention capacity or physical host writes.
+
+All HomeMonitor and VictoriaMetrics service templates join the shared
+`homemonitor.slice`. Install `deploy/homemonitor.slice.example` as
+`/etc/systemd/system/homemonitor.slice` before starting those services. The
+slice caps their combined CPU at 50% of one vCPU and combined memory at 512
+MiB; each service keeps its own lower memory cap and CPU ceiling. Any additional
+monitoring process included in the pilot must join this slice for the combined
+limits to apply.
 
 `python3 -m unittest discover -s scripts -p 'test_*.py'` checks both service
 templates with `systemd-analyze verify` against temporary copies and asserts
@@ -89,14 +138,18 @@ is rejected while the last accepted scheduler configuration remains active;
 restore a private regular file to resume updates. Alert-rule reload also uses a
 nonblocking processor lock: if incident journal work is in progress, that
 reload attempt is rejected and retried on the next watcher interval instead of
-making the scheduler wait on journal I/O. This behavior has unit/CI coverage,
-but its timing and filesystem behavior still need DEV runtime acceptance.
+making the scheduler wait on journal I/O. An opt-in transient-systemd runtime
+probe also verifies an atomic collector-inventory replacement, continued
+scheduled collection after an invalid replacement is rejected, and successful
+collection and queue delivery after the next valid replacement. The probe uses
+only a synthetic loopback source and sink; it does not exercise production
+inventory or notification endpoints.
 
 The split is an initial process boundary, not yet an update-continuity
-acceptance. Poller handoff, configuration reload, persistent metric queue,
-poller-lock contention, automated rollback, and runtime/systemd restart behavior
-still require their own runtime DEV acceptance before replacing the running
-combined unit.
+acceptance. Poller-mode handoff, poller-lock contention, and its combined update
+with the API still require runtime DEV acceptance before replacing the running
+combined unit. The existing transient tests separately cover persistent queue
+replay, automated rollback, and process restart behavior.
 Templates and sanitized environment examples are included in build artifacts;
 review and install them only in a separately approved DEV change.
 
@@ -199,11 +252,25 @@ needs attention. A private
 regular mode-0600 lock file prevents overlapping helper invocations; symlinked
 and group/world-accessible lock files are rejected. Service restarts call
 `/usr/bin/systemctl` directly and do not resolve the command through the
-caller's `PATH`.
+caller's `PATH`. While waiting for candidate readiness, the helper also checks
+systemd's `ActiveState` and `Result`. If `Restart=on-failure` is retrying a
+process that already exited, the helper begins rollback as soon as systemd
+reports the failed result instead of waiting out the entire health timeout.
 
-This operation is not run by the build, CI, or application. It has not been
-validated against the live DEV units; actual restart, timeout, rollback, poller
-handoff, queue replay, and metric continuity remain pending runtime acceptance.
+This operation is not run by the build, CI, or application. DEV acceptance on
+13 December 2026 bootstrapped the stable release layout, activated the tested
+commit, passed a guarded identical-build handoff, and restored the previous
+release after a deliberately unhealthy candidate. The same probe showed that
+waiting through systemd's repeated candidate restarts can outlast a collection
+interval; the helper now detects systemd's failed process result while it is
+restarting and begins rollback promptly. The unhealthy-candidate rollback was
+repeated successfully after that fix. The first deliberately slow failure
+probe recorded one missed run; the fast repeated rollback did not increase the
+counter. The missed run remains in status and is not reset. This demonstrates
+the combined-service handoff and rollback path on DEV, but does not prove schema
+migrations, long-running replay, or every split poller/API deployment scenario.
+Synthetic systemd integration tests cover the split-service paths separately.
+
 The manifest detects missing or changed release files; it is an integrity
 check, not a signature or provenance attestation. Config preflight checks
 syntax, bounds, and supported collector construction, not live credentials,
@@ -211,18 +278,22 @@ endpoint reachability, or systemd environment parsing. It does not create accoun
 install units, copy artifacts, change configuration, release software, or
 touch VictoriaMetrics data.
 
-`deploy/aggregation.yaml.example` configures 5-minute, 1-hour, and 1-day gauge
+`deploy/aggregation.yaml.example` is an optional, non-authoritative experiment
+that configures 5-minute, 1-hour, and 1-day gauge
 levels (`min`, `max`, `sum_samples`, `count_samples`) and reset-aware counter
-increases, grouped by device and unit so output identities survive aggregation.
-VictoriaMetrics appends `_by_device_homemonitor_unit` to each derived metric;
-the graph API queries this same label-group suffix.
+increases, grouped by device, kind, and unit so output identities survive
+aggregation. VictoriaMetrics appends
+`_by_device_homemonitor_kind_homemonitor_unit` to each derived metric; the graph
+API queries this same label-group suffix.
 No stream aggregation dedup interval is configured: the global 1ms setting
 caused excessive dedup flushes, and a per-rule interval collapsed distinct
 samples in the disposable check. Storage-level dedup remains enabled for exact
 raw timestamps. It does not provide exactly-once semantics to stream rollups.
 `-streamAggr.keepInput` retains raw samples as well. The Go writer adds bounded
-`homemonitor_kind` and `homemonitor_unit` labels. The graph API
-selects a level from the requested range and can fall back to raw samples.
+`homemonitor_kind` and `homemonitor_unit` labels. When this optional config is
+enabled, the graph API selects a level from the requested range and verifies it
+against raw samples, falling back to raw on incomplete coverage or numeric
+disagreement.
 Aggregation state is held in memory and is lost on VictoriaMetrics restart; a
 restart may leave an incomplete bucket or a counter delta gap. The raw series
 remain available.
@@ -230,9 +301,11 @@ All raw and derived series share the same Community retention setting, and the
 extra aggregate writes need a longer resource benchmark before accepting their
 storage cost.
 
-This uses Community single-node streaming aggregation for downsampling, not
-independent retention tiers. Upstream documents that one stream aggregation
-config may contain multiple rules and that Community has one global retention;
+This optional experiment uses Community single-node streaming aggregation for
+downsampling, not independent retention tiers. The base DEV pilot leaves it
+disabled and uses raw data with MetricsQL and the native query cache. Upstream
+documents that one stream aggregation config may contain multiple rules and
+that Community has one global retention;
 stream state is held in process memory and lost on restart: [aggregation configuration](https://docs.victoriametrics.com/victoriametrics/stream-aggregation/configuration/),
 [single-node retention](https://docs.victoriametrics.com/single-server-victoriametrics/#multiple-retentions).
 
@@ -266,10 +339,49 @@ Use a shorter interval and wait only with a separate throwaway instance whose
 config is adjusted to that interval. This check does not alter a production
 instance or prove long-term resource sizing.
 
-Remote CI does not currently run this acceptance harness. Its unit tests cover
+Remote CI does not currently run this optional harness. Unit tests cover
 argument safety, parsers, scheduling and configuration contracts, but do not
-start VictoriaMetrics. The runtime check remains blocked until its rollup and
-startup-window behavior are understood on an isolated disposable instance.
+start VictoriaMetrics. The baseline runtime check has passed on a disposable
+VictoriaMetrics v1.158.0 instance for a synthetic gauge, a counter reset, and
+the startup-window behavior. Separate probes found that samples replayed after
+a closed window do not repair that rollup; the API verifies retained values
+against raw data or returns unavailable when raw data has expired. Counter
+continuity across a known gap also depends on `staleness_interval`; see the
+counter-gap probe below. These findings do not establish full rollup
+correctness for A/B/C. Rollup correctness remains `PARTIAL` and outside the
+raw-only pilot acceptance gate.
+
+### Counter continuity across a bounded gap
+
+Use the isolated ten-second rules in
+`configs/benchmark/aggregation-staleness.yaml` to compare default staleness
+with an explicit 40-second `staleness_interval`. On a loopback-only disposable
+VictoriaMetrics instance, the probe sends counter values 100, 110, then 120
+after a 32-second gap. It expects the rule with extended staleness to retain
+the prior value and emit an increase of 10; the default rule demonstrates the
+loss of that delta after its state expires. The config must be loaded at VM
+startup. This validates only the selected bounded gap and does not imply that
+arbitrarily late replay can repair a closed window.
+
+```sh
+"$VICTORIA_METRICS_BIN" \
+  -storageDataPath=/var/tmp/hm-staleness-data \
+  -httpListenAddr=127.0.0.1:18429 \
+  -retentionPeriod=1d \
+  -streamAggr.config=configs/benchmark/aggregation-staleness.yaml \
+  -streamAggr.keepInput
+
+python3 scripts/probe-vm-counter-staleness.py \
+  --url http://127.0.0.1:18429 --confirm-disposable-vm
+```
+
+Set `VICTORIA_METRICS_BIN` to the absolute path of the pinned VictoriaMetrics
+binary before starting the disposable instance.
+
+The probe is not part of remote CI because it requires a live VictoriaMetrics
+process and takes about one minute. Select `staleness_interval` from the
+maximum tolerated sample gap, then retain raw data as the authoritative source
+and use API raw verification for rollups.
 
 ## Short six-rule rollup benchmark
 

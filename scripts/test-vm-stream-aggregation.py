@@ -81,7 +81,7 @@ def request(base: str, path: str, query: dict[str, str] | None = None, body: byt
         return data
 
 
-def parse_exported_points(data: bytes, device: str) -> list[tuple[int, float]]:
+def parse_exported_points(data: bytes, device: str, identity: dict[str, str] | None = None) -> list[tuple[int, float]]:
     points = []
     for line in data.splitlines():
         if not line:
@@ -89,6 +89,9 @@ def parse_exported_points(data: bytes, device: str) -> list[tuple[int, float]]:
         record = json.loads(line)
         if record.get("metric", {}).get("device") != device:
             continue
+        labels = record["metric"]
+        if identity and any(labels.get(name) != value for name, value in identity.items()):
+            raise ValueError(f"VictoriaMetrics changed rollup identity labels: {labels}")
         timestamps = record.get("timestamps")
         values = record.get("values")
         if not isinstance(timestamps, list) or not isinstance(values, list) or len(timestamps) != len(values):
@@ -136,13 +139,13 @@ def api_contains_max(base: str, metric: str, device: str, from_ms: int, to_ms: i
     return graph_contains_max(data, expected)
 
 
-def exported_points(base: str, metric: str, device: str) -> list[tuple[int, float]]:
+def exported_points(base: str, metric: str, device: str, identity: dict[str, str] | None = None) -> list[tuple[int, float]]:
     data = request(base, "/api/v1/export", {"match[]": metric, "extra_label": f"device={device}"})
-    return parse_exported_points(data, device)
+    return parse_exported_points(data, device, identity)
 
 
-def exported_values(base: str, metric: str, device: str) -> list[float]:
-    return [value for _, value in exported_points(base, metric, device)]
+def exported_values(base: str, metric: str, device: str, identity: dict[str, str] | None = None) -> list[float]:
+    return [value for _, value in exported_points(base, metric, device, identity)]
 
 
 def needs_dedup_wait(previous_timestamp: int | None, timestamp: int) -> bool:
@@ -208,6 +211,7 @@ def main() -> None:
     gauge = "homemonitor_test_gauge_" + suffix
     counter = "homemonitor_test_counter_total_" + suffix
     replay_metric = "homemonitor_test_replay_" + suffix
+    unit = "synthetic-unit"
 
     # Keep samples in the current or next fixed window. A fixed five-second
     # offset can cross into an already closed window for short CI intervals.
@@ -227,29 +231,36 @@ def main() -> None:
         previous_timestamp = last_timestamp_by_metric.get(metric)
         if needs_dedup_wait(previous_timestamp, timestamp):
             time.sleep(1.05)
-        line = f'{metric}{{device="{device}",homemonitor_kind="{kind}"}} {value} {timestamp}\n'
+        line = f'{metric}{{device="{device}",homemonitor_kind="{kind}",homemonitor_unit="{unit}"}} {value} {timestamp}\n'
         request(base, "/api/v1/import/prometheus", body=line.encode())
         last_timestamp_by_metric[metric] = timestamp
 
     # Test storage dedup on an unmatched raw series. Stream aggregation itself
     # has no exactly-once dedup guarantee, so retries are not mixed into rollups.
     replay_timestamp = base_timestamp + 7000
-    replay_line = f'{replay_metric}{{device="{device}",homemonitor_kind="replay"}} 42 {replay_timestamp}\n'.encode()
+    replay_line = f'{replay_metric}{{device="{device}",homemonitor_kind="replay",homemonitor_unit="{unit}"}} 42 {replay_timestamp}\n'.encode()
     request(base, "/api/v1/import/prometheus", body=replay_line)
     request(base, "/api/v1/import/prometheus", body=replay_line)
 
     outputs = {
-        "minimum": gauge + f":{args.interval}_by_device_min",
-        "maximum": gauge + f":{args.interval}_by_device_max",
-        "sum": gauge + f":{args.interval}_by_device_sum_samples",
-        "count": gauge + f":{args.interval}_by_device_count_samples",
-        "counter_delta": counter + f":{args.interval}_by_device_increase_prometheus",
+        "minimum": gauge + f":{args.interval}_by_device_homemonitor_kind_homemonitor_unit_min",
+        "maximum": gauge + f":{args.interval}_by_device_homemonitor_kind_homemonitor_unit_max",
+        "sum": gauge + f":{args.interval}_by_device_homemonitor_kind_homemonitor_unit_sum_samples",
+        "count": gauge + f":{args.interval}_by_device_homemonitor_kind_homemonitor_unit_count_samples",
+        "counter_delta": counter + f":{args.interval}_by_device_homemonitor_kind_homemonitor_unit_increase_prometheus",
     }
     expected = {"minimum": 5, "maximum": 20, "sum": 50, "count": 4, "counter_delta": 18}
+    expected_identity = {
+        "minimum": {"homemonitor_kind": "gauge", "homemonitor_unit": unit},
+        "maximum": {"homemonitor_kind": "gauge", "homemonitor_unit": unit},
+        "sum": {"homemonitor_kind": "gauge", "homemonitor_unit": unit},
+        "count": {"homemonitor_kind": "gauge", "homemonitor_unit": unit},
+        "counter_delta": {"homemonitor_kind": "counter", "homemonitor_unit": unit},
+    }
     deadline = time.monotonic() + args.wait_seconds
     observed = {}
     while time.monotonic() < deadline:
-        observed = {name: exported_values(base, metric, device) for name, metric in outputs.items()}
+        observed = {name: exported_values(base, metric, device, expected_identity[name]) for name, metric in outputs.items()}
         if all(observed[name] for name in outputs):
             break
         time.sleep(1)
@@ -259,8 +270,8 @@ def main() -> None:
         actual = sum(values) if name in ("sum", "count", "counter_delta") else (min(values) if name == "minimum" and values else max(values) if values else math.nan)
         if not close(actual, wanted):
             errors.append(f"{name}: expected {wanted}, got {values}")
-    raw_gauge = exported_points(base, gauge, device)
-    raw_counter = exported_points(base, counter, device)
+    raw_gauge = exported_points(base, gauge, device, {"homemonitor_kind": "gauge", "homemonitor_unit": unit})
+    raw_counter = exported_points(base, counter, device, {"homemonitor_kind": "counter", "homemonitor_unit": unit})
     expected_gauge = sorted([
         (base_timestamp, 10.0),
         (base_timestamp + 1500, 20.0), (base_timestamp + 3000, 5.0), (base_timestamp + 4500, 15.0),
@@ -272,7 +283,7 @@ def main() -> None:
     ])
     if sorted(raw_gauge) != expected_gauge or sorted(raw_counter) != expected_counter:
         errors.append(f"raw samples were not kept: gauge={raw_gauge} counter={raw_counter}")
-    raw_replay = exported_points(base, replay_metric, device)
+    raw_replay = exported_points(base, replay_metric, device, {"homemonitor_kind": "replay", "homemonitor_unit": unit})
     if raw_replay != [(replay_timestamp, 42.0)]:
         errors.append(f"storage did not deduplicate exact raw replay: {raw_replay}")
     if any(not observed[name] for name in outputs):
@@ -289,12 +300,12 @@ def main() -> None:
             now_ms = int(time.time() * 1000)
         baseline_timestamp = now_ms - 1
         late_timestamp = baseline_timestamp - 1
-        baseline_line = f'{late_metric}{{device="{device}",homemonitor_kind="gauge"}} 1 {baseline_timestamp}\n'
+        baseline_line = f'{late_metric}{{device="{device}",homemonitor_kind="gauge",homemonitor_unit="{unit}"}} 1 {baseline_timestamp}\n'
         request(base, "/api/v1/import/prometheus", body=baseline_line.encode())
         wait_until = late_sample_after_closed_window_ms(now_ms, interval_ms)
         while int(time.time() * 1000) < wait_until:
             time.sleep(min(0.25, max(0.01, (wait_until - int(time.time() * 1000)) / 1000)))
-        line = f'{late_metric}{{device="{device}",homemonitor_kind="gauge"}} 999 {late_timestamp}\n'
+        line = f'{late_metric}{{device="{device}",homemonitor_kind="gauge",homemonitor_unit="{unit}"}} 999 {late_timestamp}\n'
         request(base, "/api/v1/import/prometheus", body=line.encode())
         raw_deadline = time.monotonic() + args.wait_seconds
         raw_late = False
@@ -305,11 +316,11 @@ def main() -> None:
             time.sleep(1)
         if not raw_late:
             errors.append("late raw sample was not retained with its original timestamp")
-        late_rollup = late_metric + f":{args.interval}_count_samples"
+        late_rollup = late_metric + f":{args.interval}_by_device_homemonitor_kind_homemonitor_unit_count_samples"
         deadline = time.monotonic() + args.wait_seconds
         rolled_values = []
         while time.monotonic() < deadline:
-            rolled_values = exported_values(base, late_rollup, device)
+            rolled_values = exported_values(base, late_rollup, device, {"homemonitor_kind": "gauge", "homemonitor_unit": unit})
             if rolled_values:
                 break
             time.sleep(1)

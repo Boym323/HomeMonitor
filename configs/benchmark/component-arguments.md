@@ -1,6 +1,6 @@
 # Isolated benchmark component argument templates
 
-Argument examples only. Use binaries from the same verified VictoriaMetrics Community release. Replace paths with fresh directories after A4 has ended. Do not copy these commands to a live service or reuse any existing data path. These templates bind to loopback and use synthetic scrape targets.
+Argument examples only. Use binaries from the same verified VictoriaMetrics Community release. Replace paths with fresh directories after A4 has ended. Do not copy these commands to a live service or reuse any existing data path. These templates bind to loopback and use synthetic scrape targets. Stream aggregation below is an optional isolated experiment; the selected DEV pilot stores raw samples and leaves stream aggregation disabled.
 
 ## VictoriaMetrics with native scraping
 
@@ -16,6 +16,11 @@ victoria-metrics-prod \
 ```
 
 The retention is a short-test placeholder, not a long-term policy. Apply the same VictoriaMetrics version, retention, aggregation, deduplication, and query limits in every candidate.
+
+Both checked-in scrape configs explicitly set `honor_timestamps: true`, so a
+synthetic target's sample timestamps remain identical across native scraping
+and vmagent. vmagent otherwise uses local scrape timestamps by default; see the
+[v1.93.0 upstream release note](https://docs.victoriametrics.com/victoriametrics/changelog/changelog_2023/#v1-93-0).
 
 ## vmagent with a bounded persistent queue
 
