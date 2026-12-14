@@ -48,6 +48,12 @@ QUERY_TARGETS = {
     "day": (0.2, 289),
     "year": (0.3, 365),
 }
+QUERY_SCOPE = {
+    "series_per_request": 1,
+    "metric": "hm_bench_gauge_000",
+    "device": "synthetic-01",
+    "full_dashboard": False,
+}
 
 
 def load_script(name: str, filename: str):
@@ -720,6 +726,7 @@ def run(args) -> dict:
                             "historical_samples": sample_count, "historical_days": HISTORY_DAYS},
                 "parity": raw_summary,
                 "queries": query_summary,
+                "query_scope": QUERY_SCOPE,
                 "ingest_health": {"metrics": component_metrics, "pass": ingest_health_pass,
                                   "verified": ingest_health_verified},
                 "resources": {
@@ -748,7 +755,10 @@ def run(args) -> dict:
                     "free_bytes_before": disk_before, "free_bytes_after": free_after,
                     "minimum_free_bytes": MIN_FREE_BYTES,
                 },
-                "limitations": ["Physical host I/O is not observed; cgroup and VictoriaMetrics logical storage metrics are not a host write comparison."],
+                "limitations": [
+                    "Each main/day/year request selects one fixed gauge series; this is not full-dashboard latency.",
+                    "Physical host I/O is not observed; cgroup and VictoriaMetrics logical storage metrics are not a host write comparison.",
+                ],
             }
             if report_path:
                 temporary_report = report_path.with_suffix(report_path.suffix + ".tmp")

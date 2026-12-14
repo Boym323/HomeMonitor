@@ -42,6 +42,14 @@ class SystemdLimitTests(unittest.TestCase):
 
 
 class CandidateGraphValidationTests(unittest.TestCase):
+    def test_query_scope_identifies_single_series_not_full_dashboard(self):
+        self.assertEqual(probe.QUERY_SCOPE, {
+            "series_per_request": 1,
+            "metric": "hm_bench_gauge_000",
+            "device": "synthetic-01",
+            "full_dashboard": False,
+        })
+
     def response(self, count=289, value=42):
         points = [[index, value] for index in range(count)]
         return json.dumps({
