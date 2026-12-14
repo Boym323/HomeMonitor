@@ -111,6 +111,10 @@ def summarize_latencies(values: list[float]) -> dict:
             "latency_seconds": values}
 
 
+def all_latency_targets_pass(acceptance: dict[str, bool | float]) -> bool:
+    return all(acceptance.get(f"{name}_p95_pass") is True for name in ("main", "day", "year"))
+
+
 def parse_victoria_metric_samples(text: str, metric_name: str) -> list[tuple[str, float]]:
     samples = []
     pattern = re.compile(rf"^{re.escape(metric_name)}(?:\{{([^}}]*)\}})?\s+([-+0-9.eE]+)(?:\s+.*)?$")
@@ -253,7 +257,7 @@ def graph_query_profiles(start_day: int, end_day: int) -> dict[str, tuple[dateti
     }
 
 
-def validate_graph(body: bytes, expected_series: int, min_points: int) -> dict:
+def validate_graph(body: bytes, expected_series: int, min_points: int, *, max_value: float | None = None) -> dict:
     data = json.loads(body)
     rows = data.get("data", {}).get("result")
     if data.get("status") != "success" or not isinstance(rows, list) or len(rows) != expected_series:
@@ -267,7 +271,14 @@ def validate_graph(body: bytes, expected_series: int, min_points: int) -> dict:
             points = row.get(name)
             if not isinstance(points, list) or len(points) < min_points:
                 raise ValueError(f"graph {name} has fewer than {min_points} aligned points")
-            observed = sum(1 for point in points if isinstance(point, list) and len(point) == 2 and point[1] is not None)
+            observed = 0
+            for point in points:
+                if not isinstance(point, list) or len(point) != 2 or point[1] is None:
+                    continue
+                value = float(point[1])
+                if not math.isfinite(value) or (max_value is not None and value > max_value):
+                    raise ValueError(f"graph {name} contains a non-finite or out-of-range value")
+                observed += 1
             if observed < min_points:
                 raise ValueError(f"graph {name} has fewer than {min_points} non-null points for a series")
             stat_points[name] += observed
@@ -436,7 +447,8 @@ def run(args) -> dict:
                     response = request_bytes(api_url + "/api/v1/metrics?" + params)
                     elapsed = time.perf_counter() - before
                     latencies[name].append(elapsed)
-                    summary = validate_graph(response, QUERY_SERIES, minimum_points)
+                    summary = validate_graph(response, QUERY_SERIES, minimum_points,
+                                             max_value=100 if name == "year" else None)
                     if iteration == REPETITIONS - 1:
                         summaries[name] = summary
                 print(f"query profile completed={name}", file=sys.stderr, flush=True)
@@ -453,7 +465,8 @@ def run(args) -> dict:
             }
             storage = victoria_storage_stats(vm_url, data_dir)
             return {
-                "status": "pass", "latency_acceptance": latency_acceptance,
+                "status": "pass" if all_latency_targets_pass(latency_acceptance) else "partial",
+                "latency_acceptance": latency_acceptance,
                 "synthetic": True, "stream_aggregation": False,
                 "rollup_verification_fixture": "count-complete daily gauge rollups with forged 999 min/max/average; API must compare against raw",
                 "workload": {"devices": DEVICES, "series": ACTIVE_SERIES, "samples": sample_count,

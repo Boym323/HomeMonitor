@@ -17,6 +17,12 @@ TEST_SERIES = 4
 
 
 class HistoryFixtureTest(unittest.TestCase):
+    def test_acceptance_status_requires_all_three_latency_targets(self):
+        passing = {"main_p95_pass": True, "day_p95_pass": True, "year_p95_pass": True}
+        self.assertTrue(PROBE.all_latency_targets_pass(passing))
+        passing["year_p95_pass"] = False
+        self.assertFalse(PROBE.all_latency_targets_pass(passing))
+
     def test_rollup_cache_is_enabled_only_after_backfill_with_startup_reset(self):
         import_args = ["victoria-metrics", "-search.disableCache", "-retentionPeriod=2y"]
         self.assertEqual(PROBE.query_vm_args(import_args, False), import_args)
@@ -157,6 +163,14 @@ unrelated_metric 99
         body = json.dumps({"status": "success", "data": {"result": rows}}).encode()
         with self.assertRaisesRegex(ValueError, "non-null points"):
             PROBE.validate_graph(body, TEST_SERIES, 2)
+
+    def test_graph_validation_rejects_forged_complete_year_rollups(self):
+        row = {"metric": {"series": "synthetic"}, **{
+            stat: [[index, "999"] for index in range(2)] for stat in ("min", "avg", "max")
+        }}
+        body = json.dumps({"status": "success", "data": {"result": [row]}}).encode()
+        with self.assertRaisesRegex(ValueError, "out-of-range"):
+            PROBE.validate_graph(body, 1, 2, max_value=100)
 
 
 if __name__ == "__main__":
