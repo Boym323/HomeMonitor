@@ -30,13 +30,53 @@ The unit expects the `homemonitor` service account to exist and uses
 to 256 MiB and 50% CPU, binds to loopback by default, denies privilege gain,
 and only grants writes to its state directory. These are starting caps, not
 measured production sizing. VictoriaMetrics has a separate example unit and
-argument file. Its sample retention is one day for DEV only; set a deliberate
-retention period after capacity planning. It binds to loopback, uses its own
+argument file. Its retention is 15 days, matching the current DEV baseline;
+keep that value for the practical pilot. It binds to loopback, uses its own
 state directory, and has independent 512 MiB/50% CPU caps.
 Its example arguments also cap each query at 64 MiB with at most four
 concurrent searches. The resulting 256 MiB aggregate query budget is separate
 from the 20% cache allowance and leaves headroom under the service cgroup cap;
 this guard does not replace workload measurements.
+
+## 48-hour read-only DEV pilot
+
+Run the pilot only in the isolated DEV environment, after the proposed sources
+and credentials have been reviewed by their owners. Use the selected A path
+with the current 15-day VictoriaMetrics retention, the shared 512 MiB memory
+limit and a minimum 2 GiB free-space reserve. Keep source inventory, endpoint
+addresses, credentials, raw reports and operational exports in the protected
+operations documentation. Never reuse LibreNMS credentials or change its
+polling, storage or configuration.
+
+Before starting, record the deployed commit and binary hashes, service and
+VictoriaMetrics versions, retention setting, starting free disk, queue state,
+and the LibreNMS baseline for the same devices and metric intervals. Confirm
+that each credential is read-only and limited to the required endpoint and
+metrics. Configure only existing collectors; do not expose a loopback-only
+service or enable a new management interface for collection. If a documented
+read-only endpoint is not already reachable, defer that source.
+
+Collect for 48 hours at the existing 60-second comparison interval where the
+source supports it. Record cgroup CPU and memory at least once per minute,
+VictoriaMetrics data-path size and filesystem free space at least every five
+minutes, queue pending/dropped/retried counts, and each scheduled/observed
+collection. Keep missing or stale samples missing; do not fill with zero.
+Compare HomeMonitor with LibreNMS by device, metric, unit and time bucket.
+Account for differing scrape timestamps and aggregation semantics; preserve
+the original values and mark any unmatched or unavailable interval.
+
+Acceptance for this bounded pilot: the combined memory cgroup stays at or
+below 512 MiB; free disk never falls below 2 GiB; VictoriaMetrics remains
+within the configured 15-day retention; the queue drains without unexplained
+loss or duplicate samples; and metric identity, units, timestamps and values
+match the source and LibreNMS within documented sampling tolerance. Report
+CPU average and p95, peak RAM, database growth in bytes/hour and projected
+15-day use, missing/duplicate/stale counts, and comparison discrepancies.
+Stop collection and investigate if a hard resource floor is crossed or data
+correctness fails. Mark the result partial if a required counter or comparison
+is unavailable. This pilot does not repeat architecture benchmarks or close
+the historical A4 755-insert discrepancy; it does not establish long-term
+retention capacity or physical host writes.
 
 All HomeMonitor and VictoriaMetrics service templates join the shared
 `homemonitor.slice`. Install `deploy/homemonitor.slice.example` as
