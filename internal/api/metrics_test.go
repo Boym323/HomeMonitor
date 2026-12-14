@@ -158,6 +158,97 @@ func TestMetricsFallsBackWhenWideRollupHasOnlyOneSourceBucket(t *testing.T) {
 	}
 }
 
+type numericallyIncorrectRollupQuery struct {
+	queries []string
+}
+
+func (q *numericallyIncorrectRollupQuery) QueryRange(_ context.Context, query string, from, to time.Time, step time.Duration) ([]byte, error) {
+	q.queries = append(q.queries, query)
+	value := "0"
+	switch {
+	case strings.Contains(query, " - count_over_time("):
+		value = "0"
+	case strings.HasPrefix(query, "count_over_time("):
+		value = "1"
+	case strings.Contains(query, `__name__="temperature_celsius:5m_by_device_homemonitor_kind_homemonitor_unit_min"`):
+		value = "4"
+	case strings.Contains(query, `__name__="temperature_celsius:5m_by_device_homemonitor_kind_homemonitor_unit_max"`):
+		value = "6"
+	case strings.Contains(query, `__name__="temperature_celsius:5m_by_device_homemonitor_kind_homemonitor_unit_sum_samples"`):
+		value = "5"
+	case strings.HasPrefix(query, "min_over_time({__name__=\"temperature_celsius\""):
+		value = "1"
+	case strings.HasPrefix(query, "avg_over_time({__name__=\"temperature_celsius\""):
+		value = "3"
+	case strings.HasPrefix(query, "max_over_time({__name__=\"temperature_celsius\""):
+		value = "5"
+	}
+	points := make([][]any, 0, int(to.Sub(from)/step)+1)
+	for at := from; !at.After(to); at = at.Add(step) {
+		points = append(points, []any{float64(at.Unix()), value})
+	}
+	body, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{map[string]any{"metric": map[string]string{"device": "dev-1", "homemonitor_kind": "gauge"}, "values": points}}}})
+	return body, nil
+}
+
+func TestMetricsUsesRawValuesWhenCompleteRollupsAreNumericallyWrong(t *testing.T) {
+	store := &numericallyIncorrectRollupQuery{}
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	h := Handler{Store: store, Now: func() time.Time { return now }}
+	r := httptest.NewRequest("GET", "/api/v1/metrics?metric=temperature_celsius&device=dev-1&from="+now.Add(-time.Hour).Format(time.RFC3339)+"&to="+now.Format(time.RFC3339)+"&width=20", nil)
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("request failed: %d %s", w.Code, w.Body.String())
+	}
+	var response graphResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Data.Result) != 1 {
+		t.Fatalf("expected one raw series, got %+v", response.Data.Result)
+	}
+	series := response.Data.Result[0]
+	for _, check := range []struct {
+		name   string
+		points [][]json.RawMessage
+		want   float64
+	}{{"min", series.Min, 1}, {"avg", series.Avg, 3}, {"max", series.Max, 5}} {
+		got, ok := 0.0, false
+		if len(check.points) > 0 {
+			got, ok = graphPointNumber(check.points[len(check.points)-1][1])
+		}
+		if !ok || got != check.want {
+			t.Errorf("response %s did not use raw fallback: got %v want %v", check.name, check.points, check.want)
+		}
+	}
+	foundRaw := false
+	for _, query := range store.queries {
+		if strings.HasPrefix(query, "min_over_time({__name__=\"temperature_celsius\"") {
+			foundRaw = true
+		}
+	}
+	if !foundRaw {
+		t.Fatalf("numeric rollup mismatch did not cause a raw query: %v", store.queries)
+	}
+}
+
+func TestRollupsRequireRawSamplesForEverySeries(t *testing.T) {
+	rollups := map[string]*graphSeries{
+		"series": {Avg: [][]json.RawMessage{{json.RawMessage("1767265200"), json.RawMessage(`"999"`)}}},
+	}
+	raw := map[string]*graphSeries{
+		"series": {Avg: [][]json.RawMessage{{json.RawMessage("1767265200"), json.RawMessage("null")}}},
+	}
+	if rollupSeriesHaveRawSamples(rollups, raw) {
+		t.Fatal("an all-null raw series was accepted as sufficient to verify a retained rollup")
+	}
+	raw["series"].Avg[0][1] = json.RawMessage(`"7"`)
+	if !rollupSeriesHaveRawSamples(rollups, raw) {
+		t.Fatal("a raw series with a numeric value was rejected")
+	}
+}
+
 type missingInteriorRollupQuery struct{ rawFallback bool }
 
 func (q *missingInteriorRollupQuery) QueryRange(_ context.Context, query string, from, to time.Time, step time.Duration) ([]byte, error) {
@@ -481,7 +572,7 @@ func TestMetricsBoundsAndBuildsSafeQuery(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Header().Get("Content-Type"), "application/json") {
 		t.Fatalf("unexpected response %d %q", w.Code, w.Body.String())
 	}
-	if store.CallCount() != 5 || store.step != 5*time.Minute {
+	if store.CallCount() != 8 || store.step != 5*time.Minute {
 		t.Fatalf("unexpected query: %+v", store)
 	}
 	store.mu.Lock()
@@ -580,7 +671,7 @@ func TestCounterGraphUsesResetAwareIncrease(t *testing.T) {
 	r := httptest.NewRequest("GET", "/api/v1/metrics?metric=network_bytes_total&device=router&kind=counter&from="+now.Add(-time.Hour).Format(time.RFC3339)+"&to="+now.Format(time.RFC3339), nil)
 	w := httptest.NewRecorder()
 	h.Routes().ServeHTTP(w, r)
-	if w.Code != http.StatusOK || store.CallCount() != 3 {
+	if w.Code != http.StatusOK || store.CallCount() != 4 {
 		t.Fatalf("unexpected counter response %d (%d queries): %q", w.Code, store.CallCount(), w.Body.String())
 	}
 	store.mu.Lock()

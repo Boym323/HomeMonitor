@@ -63,11 +63,41 @@ class RawGraphValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "raw min values"):
             PROBE.validate_incomplete_rollup_fallback(graph_response(row))
 
+    def test_numeric_rollup_fallback_requires_every_raw_statistic(self):
+        values = [[0, str(value)] for value in (10, 20, 5)]
+        row = {"min": values, "avg": values, "max": values}
+        self.assertTrue(
+            PROBE.validate_incorrect_rollup_fallback(graph_response(row))["numerically_incorrect_complete_rollup_rejected"]
+        )
+        stale = {"min": [[0, "999"]], "avg": [[0, "999"]], "max": [[0, "999"]]}
+        with self.assertRaisesRegex(ValueError, "numerically incorrect complete rollup"):
+            PROBE.validate_incorrect_rollup_fallback(graph_response(stale))
+
+    def test_counter_rollup_fallback_checks_reset_aware_raw_increases(self):
+        row = {"avg": [[0, "18"], [1, "20"]]}
+        self.assertEqual(
+            PROBE.validate_incorrect_counter_rollup_fallback(graph_response(row)),
+            {"reset_aware_increases": [18, 20], "numerically_incorrect_complete_rollup_rejected": True},
+        )
+        with self.assertRaisesRegex(ValueError, "raw increase 18"):
+            PROBE.validate_incorrect_counter_rollup_fallback(graph_response({"avg": [[0, "999"]]}))
+
     def test_incomplete_rollup_fixture_includes_a_late_raw_maximum(self):
         exposition = PROBE.incomplete_rollup_exposition("synthetic_metric", "synthetic-device", "units", 1800)
         lines = exposition.decode().splitlines()
         self.assertTrue(any(line.startswith('synthetic_metric{') and " 999 " in line for line in lines))
         self.assertEqual(sum(":5m_by_device_homemonitor_kind_homemonitor_unit_count_samples{" in line for line in lines), 4)
+
+    def test_numerically_incorrect_rollup_fixture_is_complete_but_wrong(self):
+        exposition = PROBE.incorrect_rollup_exposition("synthetic_metric", "synthetic-device", "units", 1800)
+        lines = exposition.decode().splitlines()
+        self.assertEqual(sum(":5m_by_device_homemonitor_kind_homemonitor_unit_count_samples{" in line for line in lines), 3)
+        self.assertEqual(sum(" 999 " in line for line in lines), 9)
+
+    def test_counter_rollup_fixture_has_samples_and_deltas_for_eight_buckets(self):
+        lines = PROBE.incorrect_counter_rollup_exposition("synthetic_counter", "synthetic-device", "items", 1800).decode().splitlines()
+        self.assertEqual(sum("_increase_prometheus{" in line for line in lines), 8)
+        self.assertEqual(sum("_count_samples{" in line for line in lines), 8)
 
 
 if __name__ == "__main__":

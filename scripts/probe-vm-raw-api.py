@@ -126,6 +126,57 @@ def incomplete_rollup_exposition(metric: str, device: str, unit: str, start_seco
     return ("\n".join(lines) + "\n").encode()
 
 
+def incorrect_rollup_exposition(metric: str, device: str, unit: str, start_seconds: int) -> bytes:
+    labels = f'device="{device}",homemonitor_kind="gauge",homemonitor_unit="{unit}"'
+    lines = []
+    for offset in range(0, 10 * 60 + 1, 5 * 60):
+        timestamp = (start_seconds + offset) * 1000
+        for output in ("min", "max", "sum_samples"):
+            name = f"{metric}:5m_by_device_homemonitor_kind_homemonitor_unit_{output}"
+            lines.append(f'{name}{{{labels}}} 999 {timestamp}')
+        count = f"{metric}:5m_by_device_homemonitor_kind_homemonitor_unit_count_samples"
+        lines.append(f'{count}{{{labels}}} 1 {timestamp}')
+    return ("\n".join(lines) + "\n").encode()
+
+
+def incorrect_counter_rollup_exposition(metric: str, device: str, unit: str, start_seconds: int) -> bytes:
+    labels = f'device="{device}",homemonitor_kind="counter",homemonitor_unit="{unit}"'
+    lines = []
+    for offset in range(5 * 60, 40 * 60 + 1, 5 * 60):
+        timestamp = (start_seconds + offset) * 1000
+        delta = f"{metric}:5m_by_device_homemonitor_kind_homemonitor_unit_increase_prometheus"
+        count = f"{metric}:5m_by_device_homemonitor_kind_homemonitor_unit_count_samples"
+        lines.append(f'{delta}{{{labels}}} 999 {timestamp}')
+        lines.append(f'{count}{{{labels}}} 1 {timestamp}')
+    return ("\n".join(lines) + "\n").encode()
+
+
+def validate_incorrect_rollup_fallback(body: bytes) -> dict:
+    response = json.loads(body)
+    rows = response.get("data", {}).get("result")
+    if response.get("status") != "success" or not isinstance(rows, list) or len(rows) != 1:
+        raise ValueError("HomeMonitor numeric rollup check did not return exactly one series")
+    row = rows[0]
+    expected = {"min": [10, 20, 5], "avg": [10, 20, 5], "max": [10, 20, 5]}
+    for name, values in expected.items():
+        observed = non_null_values(row, name)
+        if any(not any(math.isclose(point, value, rel_tol=1e-9, abs_tol=1e-9) for point in observed) for value in values):
+            raise ValueError(f"numerically incorrect complete rollup was not replaced by raw {name} values: {observed}")
+    return {**expected, "numerically_incorrect_complete_rollup_rejected": True}
+
+
+def validate_incorrect_counter_rollup_fallback(body: bytes) -> dict:
+    response = json.loads(body)
+    rows = response.get("data", {}).get("result")
+    if response.get("status") != "success" or not isinstance(rows, list) or len(rows) != 1:
+        raise ValueError("HomeMonitor counter rollup check did not return exactly one series")
+    observed = non_null_values(rows[0], "avg")
+    for expected in (18, 20):
+        if not any(math.isclose(point, expected, rel_tol=1e-9, abs_tol=1e-9) for point in observed):
+            raise ValueError(f"numerically incorrect counter rollup was not replaced by raw increase {expected}: {observed}")
+    return {"reset_aware_increases": [18, 20], "numerically_incorrect_complete_rollup_rejected": True}
+
+
 def validate_incomplete_rollup_fallback(body: bytes) -> dict:
     response = json.loads(body)
     rows = response.get("data", {}).get("result")
@@ -211,6 +262,47 @@ def run(args) -> dict:
                         f"{value} {timestamp * 1000}\n"
                     )
             request_bytes(vm_url + "/api/v1/import/prometheus", "".join(exposition).encode(), "text/plain; version=0.0.4")
+            verification_metric = "hm_rollup_numeric_check_" + format(time.time_ns() & 0xFFFFFF, "06x")
+            verification_start = end_seconds - 10 * 60
+            verification_exposition = []
+            verification_labels = 'device="synthetic-rollup-numeric",homemonitor_kind="gauge",homemonitor_unit="units"'
+            for timestamp, value in zip(
+                (end_seconds - 11 * 60, end_seconds - 6 * 60, end_seconds - 60),
+                (10, 20, 5), strict=True,
+            ):
+                verification_exposition.append(f'{verification_metric}{{{verification_labels}}} {value} {timestamp * 1000}')
+            verification_exposition.extend(
+                incorrect_rollup_exposition(
+                    verification_metric, "synthetic-rollup-numeric", "units", verification_start,
+                ).decode().splitlines()
+            )
+            request_bytes(
+                vm_url + "/api/v1/import/prometheus",
+                ("\n".join(verification_exposition) + "\n").encode(),
+                "text/plain; version=0.0.4",
+            )
+            counter_verification_metric = "hm_counter_rollup_check_" + format(time.time_ns() & 0xFFFFFF, "06x")
+            counter_verification_device = "synthetic-counter-rollup"
+            counter_verification_start = end_seconds - 40 * 60
+            counter_verification_labels = f'device="{counter_verification_device}",homemonitor_kind="counter",homemonitor_unit="items"'
+            counter_verification_lines = []
+            for offset, value in zip(
+                range(60, 40 * 60, 5 * 60), (100, 110, 5, 8, 20, 30, 35, 40), strict=True,
+            ):
+                timestamp = (counter_verification_start + offset) * 1000
+                counter_verification_lines.append(
+                    f'{counter_verification_metric}{{{counter_verification_labels}}} {value} {timestamp}'
+                )
+            counter_verification_lines.extend(
+                incorrect_counter_rollup_exposition(
+                    counter_verification_metric, counter_verification_device, "items", counter_verification_start,
+                ).decode().splitlines()
+            )
+            request_bytes(
+                vm_url + "/api/v1/import/prometheus",
+                ("\n".join(counter_verification_lines) + "\n").encode(),
+                "text/plain; version=0.0.4",
+            )
             fallback_metric = "hm_rollup_fallback_" + format(time.time_ns() & 0xFFFFFF, "06x")
             fallback_device = "synthetic-rollup-fallback"
             request_bytes(
@@ -280,12 +372,41 @@ def run(args) -> dict:
             except ValueError as exc:
                 raise ValueError(f"{exc}; fallback range={fallback_from}..{fallback_to}") from exc
 
+            verification_from = datetime.fromtimestamp(verification_start, timezone.utc).isoformat().replace("+00:00", "Z")
+            verification_to = datetime.fromtimestamp(end_seconds, timezone.utc).isoformat().replace("+00:00", "Z")
+            verification_query = urlencode({
+                "metric": verification_metric, "device": "synthetic-rollup-numeric",
+                "from": verification_from, "to": verification_to, "width": "3", "kind": "gauge",
+            })
+            try:
+                numeric_rollup_fallback = validate_incorrect_rollup_fallback(
+                    request_bytes(api_url + "/api/v1/metrics?" + verification_query)
+                )
+            except ValueError as exc:
+                raise ValueError(f"numerically incorrect complete rollup verification failed; range={verification_from}..{verification_to}: {exc}") from exc
+
+            counter_verification_from = datetime.fromtimestamp(end_seconds - 20 * 60, timezone.utc).isoformat().replace("+00:00", "Z")
+            counter_verification_to = datetime.fromtimestamp(end_seconds, timezone.utc).isoformat().replace("+00:00", "Z")
+            counter_verification_query = urlencode({
+                "metric": counter_verification_metric, "device": counter_verification_device,
+                "from": counter_verification_from, "to": counter_verification_to,
+                "width": "2", "kind": "counter",
+            })
+            try:
+                counter_rollup_fallback = validate_incorrect_counter_rollup_fallback(
+                    request_bytes(api_url + "/api/v1/metrics?" + counter_verification_query)
+                )
+            except ValueError as exc:
+                raise ValueError(f"numerically incorrect complete counter rollup verification failed: {exc}") from exc
+
             return {
                 "status": "pass", "range": {"from": from_time, "to": to_time, "query_visibility_wait_seconds": 31},
                 "samples_per_series": 4, "series": 2, "sample_offsets_seconds": SAMPLE_OFFSETS_SECONDS,
                 "irregular_sampling": True, "leading_empty_window_preserved": True, "stream_aggregation": False,
                 "expected_api_results": results,
                 "incomplete_rollup_fallback": rollup_fallback,
+                "numeric_rollup_fallback": numeric_rollup_fallback,
+                "counter_rollup_fallback": counter_rollup_fallback,
                 "victoria_metrics": {"version": vm_version.stdout.strip(), "sha256": vm_sha},
                 "homemonitor": {"commit": source_commit.stdout.strip(), "binary_sha256": hm_sha,
                                 "build_metadata": hm_build.stdout.strip()},

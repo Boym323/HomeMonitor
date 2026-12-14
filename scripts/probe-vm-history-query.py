@@ -211,6 +211,20 @@ def make_history(start_day: int, end_day: int, end_seconds: int, *, devices: int
         yield b"".join(lines)
 
 
+def incorrect_daily_rollups(metric: str, device: str, unit: str, start_day: int, end_day: int,
+                            latest_day_samples: int) -> bytes:
+    """Create count-complete but numerically wrong daily rollups for one gauge series."""
+    labels = f'device="{device}",homemonitor_kind="gauge",homemonitor_unit="{unit}"'
+    lines = []
+    for day in range(start_day, end_day + 1):
+        timestamp = day * 86400 * 1000
+        count = latest_day_samples if day == end_day else 1
+        for output, value in (("min", 999), ("max", 999), ("sum_samples", 999 * count), ("count_samples", count)):
+            name = f"{metric}:24h_by_device_homemonitor_kind_homemonitor_unit_{output}"
+            lines.append(f'{name}{{{labels}}} {value} {timestamp}\n')
+    return "".join(lines).encode()
+
+
 def validate_graph(body: bytes, expected_series: int, min_points: int) -> dict:
     data = json.loads(body)
     rows = data.get("data", {}).get("result")
@@ -317,6 +331,11 @@ def run(args) -> dict:
             expected_samples = ACTIVE_SERIES * (DAILY_HISTORY_DAYS + DAY_SAMPLES)
             if sample_count != expected_samples:
                 raise ValueError(f"fixture generated {sample_count} samples; expected {expected_samples}")
+            rollup_fixture = incorrect_daily_rollups(
+                metric, device, "units", start_day, end_day, DAY_SAMPLES,
+            )
+            request_bytes(vm_url + "/api/v1/import/prometheus", rollup_fixture, "text/plain; version=0.0.4")
+            rollup_sample_count = rollup_fixture.count(b"\n")
             # Every series has minute samples in the latest complete day;
             # keep this inventory request within a single daily indexDB.
             series_summary = verify_active_series(vm_url, end_seconds - 86400, end_seconds)
@@ -361,7 +380,9 @@ def run(args) -> dict:
             day_start = datetime.fromtimestamp((end_day - 1) * 86400, timezone.utc)
             queries = {
                 "day": (day_start, end, DAY_SAMPLES + 1, DAY_GRAPH_POINTS),
-                "year": (year_start, end, DAILY_HISTORY_DAYS, DAILY_HISTORY_DAYS),
+                # 366 points yield an exact 24-hour step over 365 days and
+                # exercise the daily rollup path without partial-day buckets.
+                "year": (year_start, end, DAILY_HISTORY_DAYS + 1, DAILY_HISTORY_DAYS),
             }
             latencies: dict[str, list[float]] = {name: [] for name in queries}
             summaries = {}
@@ -390,7 +411,9 @@ def run(args) -> dict:
             return {
                 "status": "pass", "latency_acceptance": latency_acceptance,
                 "synthetic": True, "stream_aggregation": False,
+                "rollup_verification_fixture": "count-complete daily gauge rollups with forged 999 min/max/average; API must compare against raw",
                 "workload": {"devices": DEVICES, "series": ACTIVE_SERIES, "samples": sample_count,
+                             "additional_forged_rollup_samples": rollup_sample_count,
                              "verified_stored_series": series_summary,
                              "series_per_device": SERIES_PER_DEVICE,
                              "samples_per_series": DAILY_HISTORY_DAYS + DAY_SAMPLES,
