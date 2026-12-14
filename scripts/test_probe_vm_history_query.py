@@ -53,7 +53,7 @@ class HistoryFixtureTest(unittest.TestCase):
         ]
         response = json.dumps({"status": "success", "data": rows}).encode()
         with patch.object(PROBE, "request_bytes", return_value=response):
-            self.assertEqual(PROBE.verify_active_series("http://127.0.0.1:8428"), {
+            self.assertEqual(PROBE.verify_active_series("http://127.0.0.1:8428", 1000, 2000), {
                 "series": 9600, "devices": 24, "series_per_device": 400,
             })
 
@@ -61,7 +61,7 @@ class HistoryFixtureTest(unittest.TestCase):
         response = json.dumps({"status": "success", "data": []}).encode()
         with patch.object(PROBE, "request_bytes", return_value=response):
             with self.assertRaisesRegex(ValueError, "active-series mismatch"):
-                PROBE.verify_active_series("http://127.0.0.1:8428")
+                PROBE.verify_active_series("http://127.0.0.1:8428", 1000, 2000)
 
     def test_victoria_metrics_historical_backfill_flags_disable_cache_and_auto_reset(self):
         source = SCRIPT.read_text()

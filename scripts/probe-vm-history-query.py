@@ -182,9 +182,10 @@ def validate_graph(body: bytes, expected_series: int, min_points: int) -> dict:
     return {"series": len(rows), "non_null_points_by_stat": stat_points, "response_bytes": len(body)}
 
 
-def verify_active_series(vm_url: str) -> dict[str, int]:
+def verify_active_series(vm_url: str, start_seconds: int, end_seconds: int) -> dict[str, int]:
     selector = '{__name__=~"hm_history_.*"}'
-    body = request_bytes(vm_url + "/api/v1/series?" + urlencode({"match[]": selector}))
+    params = urlencode({"match[]": selector, "start": str(start_seconds), "end": str(end_seconds)})
+    body = request_bytes(vm_url + "/api/v1/series?" + params)
     result = json.loads(body)
     rows = result.get("data") if result.get("status") == "success" else None
     if not isinstance(rows, list):
@@ -264,7 +265,7 @@ def run(args) -> dict:
             expected_samples = ACTIVE_SERIES * (DAILY_HISTORY_DAYS + DAY_SAMPLES)
             if sample_count != expected_samples:
                 raise ValueError(f"fixture generated {sample_count} samples; expected {expected_samples}")
-            series_summary = verify_active_series(vm_url)
+            series_summary = verify_active_series(vm_url, (start_day - 1) * 86400, end_seconds)
             print(f"active series verified={series_summary['series']}", file=sys.stderr, flush=True)
 
             binary = work / "homemonitor"
