@@ -293,10 +293,49 @@ Use a shorter interval and wait only with a separate throwaway instance whose
 config is adjusted to that interval. This check does not alter a production
 instance or prove long-term resource sizing.
 
-Remote CI does not currently run this acceptance harness. Its unit tests cover
+Remote CI does not currently run this acceptance harness. Unit tests cover
 argument safety, parsers, scheduling and configuration contracts, but do not
-start VictoriaMetrics. The runtime check remains blocked until its rollup and
-startup-window behavior are understood on an isolated disposable instance.
+start VictoriaMetrics. The baseline runtime check has passed on a disposable
+VictoriaMetrics v1.158.0 instance for a synthetic gauge, a counter reset, and
+the startup-window behavior. Separate probes found that samples replayed after
+a closed window do not repair that rollup; the API must verify retained values
+against raw data or return unavailable when raw data has expired. Counter
+continuity across a known gap also depends on `staleness_interval`; see the
+counter-gap probe below. These findings do not establish full rollup
+correctness for A/B/C, so the stream-aggregation acceptance gate remains
+PARTIAL.
+
+### Counter continuity across a bounded gap
+
+Use the isolated ten-second rules in
+`configs/benchmark/aggregation-staleness.yaml` to compare default staleness
+with an explicit 40-second `staleness_interval`. On a loopback-only disposable
+VictoriaMetrics instance, the probe sends counter values 100, 110, then 120
+after a 32-second gap. It expects the rule with extended staleness to retain
+the prior value and emit an increase of 10; the default rule demonstrates the
+loss of that delta after its state expires. The config must be loaded at VM
+startup. This validates only the selected bounded gap and does not imply that
+arbitrarily late replay can repair a closed window.
+
+```sh
+"$VICTORIA_METRICS_BIN" \
+  -storageDataPath=/var/tmp/hm-staleness-data \
+  -httpListenAddr=127.0.0.1:18429 \
+  -retentionPeriod=1d \
+  -streamAggr.config=configs/benchmark/aggregation-staleness.yaml \
+  -streamAggr.keepInput
+
+python3 scripts/probe-vm-counter-staleness.py \
+  --url http://127.0.0.1:18429 --confirm-disposable-vm
+```
+
+Set `VICTORIA_METRICS_BIN` to the absolute path of the pinned VictoriaMetrics
+binary before starting the disposable instance.
+
+The probe is not part of remote CI because it requires a live VictoriaMetrics
+process and takes about one minute. Select `staleness_interval` from the
+maximum tolerated sample gap, then retain raw data as the authoritative source
+and use API raw verification for rollups.
 
 ## Short six-rule rollup benchmark
 

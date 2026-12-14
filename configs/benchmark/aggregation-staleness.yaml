@@ -1,0 +1,14 @@
+# Disposable regression fixture for counter continuity across a bounded gap.
+# Load only in an isolated VictoriaMetrics instance; do not merge into the
+# production-like 5m/1h/24h example without selecting an operational gap budget.
+- match: '{probe="default"}'
+  interval: 10s
+  enable_windows: true
+  by: [probe, run_id]
+  outputs: [increase_prometheus, count_samples]
+- match: '{probe="extended"}'
+  interval: 10s
+  staleness_interval: 40s
+  enable_windows: true
+  by: [probe, run_id]
+  outputs: [increase_prometheus, count_samples]
