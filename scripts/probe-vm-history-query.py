@@ -265,7 +265,9 @@ def run(args) -> dict:
             expected_samples = ACTIVE_SERIES * (DAILY_HISTORY_DAYS + DAY_SAMPLES)
             if sample_count != expected_samples:
                 raise ValueError(f"fixture generated {sample_count} samples; expected {expected_samples}")
-            series_summary = verify_active_series(vm_url, (start_day - 1) * 86400, end_seconds)
+            # Every series has minute samples in the latest complete day;
+            # keep this inventory request within a single daily indexDB.
+            series_summary = verify_active_series(vm_url, end_seconds - 86400, end_seconds)
             print(f"active series verified={series_summary['series']}", file=sys.stderr, flush=True)
 
             binary = work / "homemonitor"

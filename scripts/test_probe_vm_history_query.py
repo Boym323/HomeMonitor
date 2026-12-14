@@ -52,10 +52,12 @@ class HistoryFixtureTest(unittest.TestCase):
             for series in range(PROBE.SERIES_PER_DEVICE // 2)
         ]
         response = json.dumps({"status": "success", "data": rows}).encode()
-        with patch.object(PROBE, "request_bytes", return_value=response):
+        with patch.object(PROBE, "request_bytes", return_value=response) as request:
             self.assertEqual(PROBE.verify_active_series("http://127.0.0.1:8428", 1000, 2000), {
                 "series": 9600, "devices": 24, "series_per_device": 400,
             })
+        self.assertIn("start=1000", request.call_args.args[0])
+        self.assertIn("end=2000", request.call_args.args[0])
 
     def test_series_inventory_rejects_missing_device_series(self):
         response = json.dumps({"status": "success", "data": []}).encode()
