@@ -1690,6 +1690,34 @@ func TestPollerSIGTERMCheckpointsAndKeepsUndeliveredMetricBatch(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("poller did not begin delivering the persisted batch")
 	}
+	statusTransport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 250 * time.Millisecond}).DialContext(ctx, "unix", socket)
+	}}
+	statusClient := &http.Client{Transport: statusTransport, Timeout: time.Second}
+	defer statusTransport.CloseIdleConnections()
+	statusDeadline := time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(statusDeadline) {
+		response, statusErr := statusClient.Get("http://homemonitor/v1/status")
+		if statusErr != nil {
+			t.Fatalf("read poller startup status while replay is blocked: %v", statusErr)
+		}
+		var runtimeStatus struct {
+			Collectors  map[string]json.RawMessage `json:"collectors"`
+			MetricQueue struct {
+				PendingBatches int `json:"pending_batches"`
+			} `json:"metric_queue"`
+		}
+		decodeErr := json.NewDecoder(response.Body).Decode(&runtimeStatus)
+		_ = response.Body.Close()
+		if response.StatusCode != http.StatusOK || decodeErr != nil {
+			t.Fatalf("invalid poller startup status: code=%d decode=%v", response.StatusCode, decodeErr)
+		}
+		if len(runtimeStatus.Collectors) != 0 || runtimeStatus.MetricQueue.PendingBatches != 1 {
+			t.Fatalf("poller scheduled new collections before replay drained: collectors=%d queue=%+v",
+				len(runtimeStatus.Collectors), runtimeStatus.MetricQueue)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
