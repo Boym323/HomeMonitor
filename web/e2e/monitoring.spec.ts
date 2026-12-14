@@ -9,7 +9,7 @@ const fixture = {
     devices: { 'synthetic-lab': { state: 'available', collectors: 1, failed: 0, last_success: now }, 'synthetic-offline': { state: 'unavailable', collectors: 1, failed: 1 } },
     incidents: [{ id: 'synthetic-incident-1', rule_id: 'synthetic-high', device: 'synthetic-lab', metric: 'synthetic_temperature_celsius', unit: 'celsius', severity: 'warning', state: 'active', started_at: now, value: 31.5 }],
     metric_queue: { pending_batches: 2, pending_bytes: 4096, capacity_bytes: 67108864, retries: 1, dropped_batches: 0, delivery_error: false, uncertain: false },
-    system: { version: '0.1.0', cpu_percent: 0.7, heap_alloc_bytes: 10485760, heap_sys_bytes: 33554432, goroutines: 8, data_directory_free_bytes: 5368709120, data_directory_total_bytes: 10737418240 },
+    system: { version: '0.1.0', cpu_percent: 0.7, resident_bytes: 25165824, heap_alloc_bytes: 10485760, heap_sys_bytes: 33554432, goroutines: 8, data_directory_free_bytes: 5368709120, data_directory_total_bytes: 10737418240 },
     incident_journal_error: false,
   },
   metrics: [
@@ -104,6 +104,7 @@ test('theme switch is available and the page has no horizontal overflow on mobil
 test('configuration management keeps the token in memory and validates, tests, and saves', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('navigation', { name: 'Hlavní navigace' }).getByRole('button', { name: /Nastavení/ }).click();
+  await expect(page.getByText(/RSS/)).toBeVisible();
   await page.getByLabel('Administrační token').fill('synthetic-admin-token-0123456789abcdef');
   await page.getByRole('button', { name: 'Načíst konfiguraci' }).click();
   await expect(page.getByLabel('Inventář YAML')).toHaveValue(/synthetic-http/);

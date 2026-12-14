@@ -19,7 +19,7 @@ export type RuntimeStatus = {
   devices?: Record<string, DeviceState>;
   incidents?: Incident[];
   incident_journal_error?: boolean;
-  system?: { version?: string; cpu_percent?: number; heap_alloc_bytes?: number; heap_sys_bytes?: number; goroutines?: number; data_directory_free_bytes?: number; data_directory_total_bytes?: number };
+  system?: { version?: string; cpu_percent?: number; heap_alloc_bytes?: number; heap_sys_bytes?: number; resident_bytes?: number; goroutines?: number; data_directory_free_bytes?: number; data_directory_total_bytes?: number };
   metric_queue?: { pending_batches?: number; pending_bytes?: number; capacity_bytes?: number; oldest_batch_age_seconds?: number; retries?: number; dropped_batches?: number; last_success?: string; delivery_error?: boolean; uncertain?: boolean };
 };
 export type IncidentHistory = { incidents: Incident[] };

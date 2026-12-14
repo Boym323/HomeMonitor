@@ -112,6 +112,9 @@ returns for axis labeling; older series may not have unit metadata.
   have failed or the last usable sample is stale. Freshness uses the larger of
   five minutes or twice each collector's configured interval. Storage write
   failures are exposed separately and do not by themselves mark a device down.
+  The `system` object reports process CPU rate, resident memory where the OS
+  exposes it, Go heap and goroutine counts, and free/total capacity for the data
+  directory when available.
 - Collector outages are appended to incident history after two consecutive
   collection/validation failures and resolved after two consecutive successful
   collections. A storage write failure is tracked separately and does not open

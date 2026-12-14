@@ -1,12 +1,14 @@
 package main
 
 import (
+	"os"
 	"runtime"
 	runtimemetrics "runtime/metrics"
+	"strconv"
+	"strings"
 	"sync"
-	"time"
-
 	"syscall"
+	"time"
 )
 
 type systemSnapshot struct {
@@ -14,6 +16,7 @@ type systemSnapshot struct {
 	CPUPercent     *float64 `json:"cpu_percent,omitempty"`
 	HeapAllocBytes uint64   `json:"heap_alloc_bytes"`
 	HeapSysBytes   uint64   `json:"heap_sys_bytes"`
+	ResidentBytes  *uint64  `json:"resident_bytes,omitempty"`
 	Goroutines     int      `json:"goroutines"`
 	DiskFreeBytes  *uint64  `json:"data_directory_free_bytes,omitempty"`
 	DiskTotalBytes *uint64  `json:"data_directory_total_bytes,omitempty"`
@@ -33,7 +36,7 @@ func systemDiagnostics(dataDir string) systemSnapshot {
 	runtime.ReadMemStats(&memory)
 	snapshot := systemSnapshot{
 		Version: "0.1.0", HeapAllocBytes: memory.HeapAlloc,
-		HeapSysBytes: memory.HeapSys, Goroutines: runtime.NumGoroutine(),
+		HeapSysBytes: memory.HeapSys, ResidentBytes: processResidentBytes(), Goroutines: runtime.NumGoroutine(),
 	}
 	var samples = []runtimemetrics.Sample{{Name: "/cpu/classes/total:cpu-seconds"}}
 	runtimemetrics.Read(samples)
@@ -56,4 +59,21 @@ func systemDiagnostics(dataDir string) systemSnapshot {
 		}
 	}
 	return snapshot
+}
+
+func processResidentBytes() *uint64 {
+	data, err := os.ReadFile("/proc/self/statm")
+	if err != nil {
+		return nil
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) < 2 {
+		return nil
+	}
+	pages, err := strconv.ParseUint(fields[1], 10, 64)
+	if err != nil || pages == 0 {
+		return nil
+	}
+	resident := pages * uint64(os.Getpagesize())
+	return &resident
 }
