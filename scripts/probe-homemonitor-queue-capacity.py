@@ -72,6 +72,13 @@ def queue_expected(queue_dir: Path) -> tuple[dict, list[Path]]:
     return expected, files
 
 
+def cancelled_samples_at_stop(attempted: int, retained: int, dropped_batches: int) -> int:
+    unsubmitted = attempted - retained - dropped_batches * SAMPLES_PER_BATCH
+    if unsubmitted < 0 or unsubmitted > SAMPLES_PER_BATCH or unsubmitted % SAMPLES_PER_BATCH:
+        raise ValueError(f"saturation accounting does not reconcile to at most one in-flight batch: {unsubmitted}")
+    return unsubmitted
+
+
 def add_successful_restart_cycle(expected: dict, run_report: dict) -> int:
     statuses = run_report.get("scheduler_status", {})
     timestamps = run_report.get("first_collection_times_utc", {})
@@ -263,13 +270,11 @@ def run(args) -> dict:
             raise RuntimeError(f"queue cap/drop state is unexpected: {initial_status}")
         if initial_status["pending_bytes"] >= initial_status["capacity_bytes"]:
             raise RuntimeError("queue pending bytes exceeded its declared capacity")
-        if saturation_report["samples_collected"] - retained_samples != initial_status["dropped_batches"] * SAMPLES_PER_BATCH:
-            attempted = saturation_report["samples_collected"]
-            expected_dropped = attempted - retained_samples
-            measured_dropped = initial_status["dropped_batches"] * SAMPLES_PER_BATCH
-            raise RuntimeError(f"saturation fixture/drop accounting does not reconcile: attempted={attempted}, "
-                               f"retained={retained_samples}, expected_dropped={expected_dropped}, "
-                               f"reported_dropped={measured_dropped}, dropped_batches={initial_status['dropped_batches']}")
+        try:
+            cancelled_samples = cancelled_samples_at_stop(saturation_report["samples_collected"], retained_samples,
+                                                          initial_status["dropped_batches"])
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
         per_device_samples = {}
         for (metric, device), item in expected.items():
             per_device_samples[device] = per_device_samples.get(device, 0) + len(item["points"])
@@ -339,6 +344,7 @@ def run(args) -> dict:
                     "min_retained_samples_per_device": min(per_device_samples.values()),
                     "rejected_batches": initial_status["dropped_batches"],
                     "rejected_samples": initial_status["dropped_batches"] * SAMPLES_PER_BATCH,
+                    "in_flight_samples_at_test_stop": cancelled_samples,
                     "retry_count": initial_status["retries"], "delivery_error_visible": initial_status["last_delivery_error"],
                     "durability_uncertain": initial_status["uncertain"]},
                 "recovery": {"elapsed_seconds_including_one_scheduled_cycle": recovery_seconds,

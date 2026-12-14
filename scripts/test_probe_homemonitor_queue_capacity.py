@@ -16,6 +16,15 @@ SPEC.loader.exec_module(PROBE)
 
 
 class QueueCapacityProbeTest(unittest.TestCase):
+    def test_saturation_accounts_for_one_collection_cancelled_at_stop(self):
+        self.assertEqual(PROBE.cancelled_samples_at_stop(374400, 369600, 11), 400)
+        self.assertEqual(PROBE.cancelled_samples_at_stop(374000, 369600, 11), 0)
+
+    def test_saturation_rejects_unexplained_or_multiple_unsubmitted_batches(self):
+        for attempted, retained, dropped in ((374800, 369600, 11), (373600, 369600, 11)):
+            with self.subTest(attempted=attempted), self.assertRaisesRegex(ValueError, "does not reconcile"):
+                PROBE.cancelled_samples_at_stop(attempted, retained, dropped)
+
     def test_queue_expected_reads_exact_synthetic_records(self):
         sample = {"metric": "hm_bench_gauge_000", "unit": "ratio", "kind": "gauge",
                   "labels": {"collector": "http_json", "device": "synthetic-01"},
