@@ -704,7 +704,7 @@ class SystemdRuntimeTest(unittest.TestCase):
             self.fail("HOMEMONITOR_TEST_VM_OUTAGE_SECONDS must be an integer")
         if not 0 <= outage_seconds <= 300:
             self.fail("HOMEMONITOR_TEST_VM_OUTAGE_SECONDS must be between 0 and 300")
-        state = {"accept": False, "attempts": [], "successes": []}
+        state = {"accept": True, "attempts": [], "successes": []}
         state_lock = threading.Lock()
 
         class FakeVictoriaHandler(http.server.BaseHTTPRequestHandler):
@@ -848,12 +848,23 @@ class SystemdRuntimeTest(unittest.TestCase):
 
             try:
                 self.run_system("systemctl", "start", unit, timeout=35)
+                wait_for(
+                    lambda _attempts, successes: any(b"synthetic_queue_replay_value" in body for body in successes),
+                    "an initial synthetic metric batch before simulating the VictoriaMetrics outage",
+                )
+                with state_lock:
+                    state["accept"] = False
                 attempts, _ = wait_for(
                     lambda failed, _successes: any(b"synthetic_queue_replay_value" in body for body in failed),
                     "a synthetic metric batch while VictoriaMetrics is unavailable",
+                    timeout=60,
                 )
                 original_batch = next(body for body in attempts if b"synthetic_queue_replay_value" in body)
+                persist_deadline = time.monotonic() + 5
                 persisted_batches = list(queue_dir.glob("*.batch"))
+                while not persisted_batches and time.monotonic() < persist_deadline:
+                    time.sleep(0.05)
+                    persisted_batches = list(queue_dir.glob("*.batch"))
                 self.assertTrue(persisted_batches, "failed delivery was not persisted to the queue")
                 synthetic_batch_file = None
                 for batch_file in persisted_batches:
@@ -904,6 +915,15 @@ class SystemdRuntimeTest(unittest.TestCase):
                     lambda attempts, _successes: any(body in pre_restart_attempts for body in attempts[replay_start:]),
                     "a persisted batch to be retried after restart while VictoriaMetrics remains unavailable",
                 )
+                replay_status_deadline = time.monotonic() + 0.4
+                while time.monotonic() < replay_status_deadline:
+                    status = _poller_control_status(control_socket)
+                    self.assertEqual(status["collectors"], {}, "systemd poller started collectors before queue replay completed")
+                    self.assertGreaterEqual(
+                        status["metric_queue"]["pending_batches"], 1,
+                        "systemd poller lost its persisted backlog while delivery was blocked",
+                    )
+                    time.sleep(0.02)
                 with state_lock:
                     state["accept"] = True
                 _, successes = wait_for(
