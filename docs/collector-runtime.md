@@ -57,7 +57,9 @@ environment file and enter it into the browser only when editing. The editor
 holds the token in memory and never persists it. The API delegates configuration
 operations to the poller over its permission-restricted Unix socket; the poller
 validates a candidate, prepares a mode-0600 file, and commits it atomically at a
-scheduler reload boundary. Collector credentials remain in poller environment
+scheduler reload boundary. The writable inventory belongs under the poller's
+private ``StateDirectory`` (``/var/lib/homemonitor``), because atomic replacement
+needs directory write access. Collector credentials remain in poller environment
 variables and inventories contain only their environment variable names.
 
 HTTP JSON uses a dedicated transport with environment proxy lookup disabled,

@@ -242,6 +242,110 @@ class SystemdRuntimeTest(unittest.TestCase):
             time.sleep(0.1)
         self.fail("split API did not return status from the poller control socket")
 
+    def test_admin_config_save_works_in_hardened_service_state_directory(self):
+        try:
+            service_user = pwd.getpwnam("homemonitor")
+        except KeyError:
+            self.skipTest("the standard homemonitor service account is required")
+        service_group = grp.getgrgid(service_user.pw_gid)
+        with tempfile.TemporaryDirectory(prefix="homemonitor-admin-migration-", dir="/run") as temp:
+            root = Path(temp)
+            root.chmod(0o755)
+            legacy = root / "legacy-collectors.yaml"
+            initial = (
+                "collectors:\n"
+                "  - id: self-process\n"
+                "    module: self\n"
+                "    target: home-monitor\n"
+                "    interval: 30s\n"
+                "    timeout: 5s\n"
+            ).encode()
+            legacy.write_bytes(initial)
+            legacy.chmod(0o600)
+
+            state_name = f"homemonitor-admin-{uuid.uuid4().hex}"
+            state_dir = Path("/var/lib") / state_name
+            state_dir.mkdir(mode=0o700)
+            os.chown(state_dir, service_user.pw_uid, service_group.gr_gid)
+            config_path = state_dir / "collectors.yaml"
+            shutil.copyfile(legacy, config_path)
+            os.chown(config_path, service_user.pw_uid, service_group.gr_gid)
+            config_path.chmod(0o600)
+
+            binary = root / "homemonitor"
+            subprocess.run(["go", "build", "-o", str(binary), "./cmd/homemonitor"], cwd=REPO, check=True)
+            binary.chmod(0o755)
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                port = listener.getsockname()[1]
+            victoria_url, close_victoria = _start_synthetic_victoria_sink()
+            self.addCleanup(close_victoria)
+            token = "synthetic-systemd-admin-token-0123456789"
+            unit = f"homemonitor-admin-save-{uuid.uuid4().hex}.service"
+            command = [
+                "systemd-run", "--quiet", f"--unit={unit}", "--collect",
+                "--setenv=HOMEMONITOR_PROCESS_MODE=all",
+                f"--setenv=HOMEMONITOR_CONFIG={config_path}",
+                f"--setenv=HOMEMONITOR_DATA_DIR={state_dir}",
+                f"--setenv=HOMEMONITOR_VICTORIA_URL={victoria_url}",
+                f"--setenv=HOMEMONITOR_LISTEN_ADDR=127.0.0.1:{port}",
+                f"--setenv=HOMEMONITOR_ADMIN_TOKEN={token}",
+                "--property=Type=simple", f"--property=User={service_user.pw_name}",
+                f"--property=Group={service_group.gr_name}", "--property=Restart=no",
+                "--property=TimeoutStopSec=15s", f"--property=StateDirectory={state_name}",
+                "--property=StateDirectoryMode=0700", f"--property=ReadWritePaths={state_dir}",
+                "--property=MemoryMax=256M", "--property=CPUQuota=50%",
+                "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes",
+                "--property=PrivateDevices=yes", "--property=ProtectSystem=strict",
+                "--property=ProtectHome=yes", "--property=ProtectKernelTunables=yes",
+                "--property=ProtectKernelModules=yes", "--property=ProtectControlGroups=yes",
+                "--property=LockPersonality=yes", "--property=RestrictSUIDSGID=yes",
+                "--property=RestrictRealtime=yes", "--property=CapabilityBoundingSet=",
+                "--property=UMask=0077", str(binary),
+            ]
+            base_url = f"http://127.0.0.1:{port}"
+
+            def request(path, method="GET", body=None):
+                headers = {"Authorization": f"Bearer {token}"}
+                if body is not None:
+                    headers.update({
+                        "Content-Type": "application/json",
+                        "Origin": base_url,
+                        "X-HomeMonitor-Request": "1",
+                    })
+                req = urllib.request.Request(
+                    base_url + path,
+                    data=json.dumps(body).encode() if body is not None else None,
+                    headers=headers,
+                    method=method,
+                )
+                with urllib.request.urlopen(req, timeout=2) as response:
+                    self.assertEqual(response.status, 200)
+                    return json.loads(response.read())
+
+            try:
+                self.run_system(*command)
+                self.wait_ready(unit, base_url + "/healthz")
+                self.assertEqual(self.show(unit, "ProtectSystem"), "strict")
+                current = request("/api/v1/admin/config")
+                changed = current["yaml"].replace("interval: 30s", "interval: 60s")
+                self.assertNotEqual(changed, current["yaml"], "migration fixture inventory was not loaded")
+                original_inode = config_path.stat().st_ino
+                request("/api/v1/admin/config", method="PUT", body={"yaml": changed, "version": current["version"]})
+                saved = config_path.read_text(encoding="utf-8")
+                self.assertIn("interval: 1m0s", saved)
+                info = config_path.stat()
+                self.assertEqual(info.st_uid, service_user.pw_uid)
+                self.assertEqual(info.st_gid, service_group.gr_gid)
+                self.assertEqual(info.st_mode & 0o777, 0o600)
+                self.assertNotEqual(info.st_ino, original_inode, "configuration was not atomically replaced")
+                self.assertEqual(legacy.read_bytes(), initial, "legacy inventory was modified during migration")
+            finally:
+                self.run_system("systemctl", "stop", unit, check=False, capture_output=True, timeout=15)
+                self.run_system("systemctl", "reset-failed", unit, check=False, capture_output=True)
+                shutil.rmtree(state_dir, ignore_errors=True)
+                self.assertFalse(state_dir.exists(), "temporary migration StateDirectory was not cleaned")
+
     def test_update_helper_rolls_back_unhealthy_release_under_transient_systemd(self):
         with tempfile.TemporaryDirectory(prefix="homemonitor-update-runtime-", dir="/run") as temp:
             root = Path(temp)

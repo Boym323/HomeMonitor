@@ -37,6 +37,8 @@ permission-restricted poller control socket.
 - ``PUT /api/v1/admin/config`` stages a mode-0600 file, then atomically replaces
   the inventory at the scheduler reload boundary. Invalid config, active
   incidents, or a failed reload keep the last valid file and runtime config.
+  The inventory path must be inside the poller's writable state directory;
+  ``/etc`` remains read-only under the service's systemd sandbox.
 
 Only ``token_env`` and ``community_env`` references are accepted for collector
 credentials. HTTP URLs cannot contain user information or query values.

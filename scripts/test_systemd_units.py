@@ -142,6 +142,16 @@ class SystemdUnitTemplateTest(unittest.TestCase):
         self.assertNotIn("HOMEMONITOR_CONFIG", api)
         self.assertNotIn("HOMEMONITOR_DATA_DIR", api)
 
+    def test_writable_inventory_is_inside_the_private_state_directory(self):
+        for name in ("homemonitor.env.example", "homemonitor-poller.env.example"):
+            content = (REPO / "deploy" / name).read_text()
+            self.assertIn("HOMEMONITOR_CONFIG=/var/lib/homemonitor/collectors.yaml", content)
+            self.assertNotIn("HOMEMONITOR_CONFIG=/etc/", content)
+        for name in ("homemonitor.service.example", "homemonitor-poller.service.example"):
+            content = (REPO / "deploy" / name).read_text()
+            self.assertIn("StateDirectory=homemonitor", content)
+            self.assertIn("ReadWritePaths=/var/lib/homemonitor", content)
+
     def test_homemonitor_units_use_stable_release_link_and_graceful_stop_budget(self):
         for unit_name in ("homemonitor.service", "homemonitor-poller.service", "homemonitor-api.service"):
             content = UNITS[unit_name]["path"].read_text()
