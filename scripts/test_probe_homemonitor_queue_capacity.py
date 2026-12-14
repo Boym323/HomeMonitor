@@ -19,9 +19,11 @@ class QueueCapacityProbeTest(unittest.TestCase):
     def test_saturation_accounts_for_one_collection_cancelled_at_stop(self):
         self.assertEqual(PROBE.cancelled_samples_at_stop(374400, 369600, 11), 400)
         self.assertEqual(PROBE.cancelled_samples_at_stop(374000, 369600, 11), 0)
+        self.assertEqual(PROBE.cancelled_samples_at_stop(375200, 369600, 11), 1200)
 
-    def test_saturation_rejects_unexplained_or_multiple_unsubmitted_batches(self):
-        for attempted, retained, dropped in ((374800, 369600, 11), (373600, 369600, 11)):
+    def test_saturation_rejects_unexplained_or_excessive_unsubmitted_batches(self):
+        for attempted, retained, dropped in ((374200, 369600, 11), (373600, 369600, 11),
+                                             (384000, 369600, 11)):
             with self.subTest(attempted=attempted), self.assertRaisesRegex(ValueError, "does not reconcile"):
                 PROBE.cancelled_samples_at_stop(attempted, retained, dropped)
 

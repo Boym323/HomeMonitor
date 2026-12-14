@@ -74,8 +74,10 @@ def queue_expected(queue_dir: Path) -> tuple[dict, list[Path]]:
 
 def cancelled_samples_at_stop(attempted: int, retained: int, dropped_batches: int) -> int:
     unsubmitted = attempted - retained - dropped_batches * SAMPLES_PER_BATCH
-    if unsubmitted < 0 or unsubmitted > SAMPLES_PER_BATCH or unsubmitted % SAMPLES_PER_BATCH:
-        raise ValueError(f"saturation accounting does not reconcile to at most one in-flight batch: {unsubmitted}")
+    # Saturation is polled every 100ms while 24 scheduler workers may finish collections.
+    # Count these collection results separately from queue rejections; they were not durable writes.
+    if unsubmitted < 0 or unsubmitted > DEVICES * SAMPLES_PER_BATCH or unsubmitted % SAMPLES_PER_BATCH:
+        raise ValueError(f"saturation accounting does not reconcile within one concurrent device cycle: {unsubmitted}")
     return unsubmitted
 
 
@@ -344,7 +346,7 @@ def run(args) -> dict:
                     "min_retained_samples_per_device": min(per_device_samples.values()),
                     "rejected_batches": initial_status["dropped_batches"],
                     "rejected_samples": initial_status["dropped_batches"] * SAMPLES_PER_BATCH,
-                    "in_flight_samples_at_test_stop": cancelled_samples,
+                    "collected_not_enqueued_samples_at_test_stop": cancelled_samples,
                     "retry_count": initial_status["retries"], "delivery_error_visible": initial_status["last_delivery_error"],
                     "durability_uncertain": initial_status["uncertain"]},
                 "recovery": {"elapsed_seconds_including_one_scheduled_cycle": recovery_seconds,
