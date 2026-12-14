@@ -17,6 +17,14 @@ TEST_SERIES = 4
 
 
 class HistoryFixtureTest(unittest.TestCase):
+    def test_rollup_cache_is_enabled_only_after_backfill_with_startup_reset(self):
+        import_args = ["victoria-metrics", "-search.disableCache", "-retentionPeriod=2y"]
+        self.assertEqual(PROBE.query_vm_args(import_args, False), import_args)
+        cached_args = PROBE.query_vm_args(import_args, True)
+        self.assertNotIn("-search.disableCache", cached_args)
+        self.assertIn("-search.resetRollupResultCacheOnStartup", cached_args)
+        self.assertIn("-retentionPeriod=2y", cached_args)
+
     def test_graph_profiles_cover_main_day_and_year_acceptance_shapes(self):
         profiles = PROBE.graph_query_profiles(100, 100 + PROBE.DAILY_HISTORY_DAYS)
         self.assertEqual(set(profiles), {"main", "day", "year"})

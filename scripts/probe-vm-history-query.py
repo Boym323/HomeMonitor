@@ -90,6 +90,15 @@ def find_go_binary() -> str:
     return binary
 
 
+def query_vm_args(import_args: list[str], enable_query_cache: bool) -> list[str]:
+    """Enable query caching only after backfill, and reset it at startup."""
+    if not enable_query_cache:
+        return import_args
+    return [arg for arg in import_args if arg != "-search.disableCache"] + [
+        "-search.resetRollupResultCacheOnStartup",
+    ]
+
+
 def percentile(values: list[float], p: float) -> float:
     ordered = sorted(values)
     return ordered[min(len(ordered) - 1, math.ceil(len(ordered) * p) - 1)]
@@ -360,6 +369,28 @@ def run(args) -> dict:
             series_summary = verify_active_series(vm_url, end_seconds - 86400, end_seconds)
             print(f"active series verified={series_summary['series']}", file=sys.stderr, flush=True)
 
+            if args.enable_query_cache:
+                # VictoriaMetrics recommends disabling its rollup cache during
+                # historical backfill. Restart on the same disposable data
+                # path with a reset cache before measuring cached queries.
+                stop(vm)
+                cached_vm_args = query_vm_args(vm_args, True)
+                log_file.close()
+                log_file = (work / "vm.log").open("ab")
+                vm = subprocess.Popen(cached_vm_args, stdout=log_file, stderr=subprocess.STDOUT,
+                                      start_new_session=True)
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    if vm.poll() is not None:
+                        raise RuntimeError("cache-enabled disposable VictoriaMetrics exited before readiness")
+                    try:
+                        request_bytes(vm_url + "/health")
+                        break
+                    except Exception:
+                        time.sleep(0.25)
+                else:
+                    raise TimeoutError("cache-enabled disposable VictoriaMetrics did not become ready")
+
             binary = work / "homemonitor"
             go_binary = find_go_binary()
             go_env = os.environ.copy()
@@ -443,6 +474,8 @@ def run(args) -> dict:
                                 "homemonitor_commit": revision, "homemonitor_sha256": hm_hash,
                                 "homemonitor_build_metadata": hm_version.strip(),
                                 "historical_backfill_cache_disabled": True,
+                                "query_rollup_cache_enabled": args.enable_query_cache,
+                                "rollup_cache_reset_after_backfill": args.enable_query_cache,
                                 "cgroup": cgroup_stats(), "free_bytes_before": disk_before,
                                 "free_bytes_after": free_bytes(root)},
                 "limitations": ["All 9,600 series are loaded, but each API request selects one device and one metric; this is not a full A/B/C performance comparison.",
@@ -465,6 +498,8 @@ def main() -> None:
     parser.add_argument("--vm-binary", default="/usr/local/bin/victoria-metrics-prod")
     parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[1]))
     parser.add_argument("--temp-root", default="/var/tmp")
+    parser.add_argument("--enable-query-cache", action="store_true",
+                        help="restart after historical backfill with VictoriaMetrics rollup cache enabled and reset")
     args = parser.parse_args()
     try:
         print(json.dumps(run(args), sort_keys=True))
