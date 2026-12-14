@@ -18,11 +18,12 @@ Production execution needs neither Node.js nor npm. Copy the example units
 and environment files to the locations named in the units only after a local
 administrator review.
 
-For the VictoriaMetrics example unit, copy
-`deploy/aggregation.yaml.example` to `/etc/homemonitor/aggregation.yaml` as
-well as the matching example environment file. The file must be readable by
-the `victoriametrics` account and must not be writable by the HomeMonitor
-service account.
+The base DEV example stores raw samples only and does not require a stream
+aggregation configuration. `deploy/aggregation.yaml.example` is an optional
+experiment, not part of pilot acceptance; leave it disabled until complete
+gauge/counter parity and bounded replay behavior have been proven. If running
+that isolated experiment, keep its config readable by the `victoriametrics`
+account and unwritable by the HomeMonitor service account.
 
 The unit expects the `homemonitor` service account to exist and uses
 `StateDirectory=homemonitor` for `/var/lib/homemonitor`. It limits this process
@@ -237,7 +238,8 @@ endpoint reachability, or systemd environment parsing. It does not create accoun
 install units, copy artifacts, change configuration, release software, or
 touch VictoriaMetrics data.
 
-`deploy/aggregation.yaml.example` configures 5-minute, 1-hour, and 1-day gauge
+`deploy/aggregation.yaml.example` is an optional, non-authoritative experiment
+that configures 5-minute, 1-hour, and 1-day gauge
 levels (`min`, `max`, `sum_samples`, `count_samples`) and reset-aware counter
 increases, grouped by device, kind, and unit so output identities survive
 aggregation. VictoriaMetrics appends
@@ -248,8 +250,10 @@ caused excessive dedup flushes, and a per-rule interval collapsed distinct
 samples in the disposable check. Storage-level dedup remains enabled for exact
 raw timestamps. It does not provide exactly-once semantics to stream rollups.
 `-streamAggr.keepInput` retains raw samples as well. The Go writer adds bounded
-`homemonitor_kind` and `homemonitor_unit` labels. The graph API
-selects a level from the requested range and can fall back to raw samples.
+`homemonitor_kind` and `homemonitor_unit` labels. When this optional config is
+enabled, the graph API selects a level from the requested range and verifies it
+against raw samples, falling back to raw on incomplete coverage or numeric
+disagreement.
 Aggregation state is held in memory and is lost on VictoriaMetrics restart; a
 restart may leave an incomplete bucket or a counter delta gap. The raw series
 remain available.
@@ -257,9 +261,11 @@ All raw and derived series share the same Community retention setting, and the
 extra aggregate writes need a longer resource benchmark before accepting their
 storage cost.
 
-This uses Community single-node streaming aggregation for downsampling, not
-independent retention tiers. Upstream documents that one stream aggregation
-config may contain multiple rules and that Community has one global retention;
+This optional experiment uses Community single-node streaming aggregation for
+downsampling, not independent retention tiers. The base DEV pilot leaves it
+disabled and uses raw data with MetricsQL and the native query cache. Upstream
+documents that one stream aggregation config may contain multiple rules and
+that Community has one global retention;
 stream state is held in process memory and lost on restart: [aggregation configuration](https://docs.victoriametrics.com/victoriametrics/stream-aggregation/configuration/),
 [single-node retention](https://docs.victoriametrics.com/single-server-victoriametrics/#multiple-retentions).
 
@@ -293,17 +299,17 @@ Use a shorter interval and wait only with a separate throwaway instance whose
 config is adjusted to that interval. This check does not alter a production
 instance or prove long-term resource sizing.
 
-Remote CI does not currently run this acceptance harness. Unit tests cover
+Remote CI does not currently run this optional harness. Unit tests cover
 argument safety, parsers, scheduling and configuration contracts, but do not
 start VictoriaMetrics. The baseline runtime check has passed on a disposable
 VictoriaMetrics v1.158.0 instance for a synthetic gauge, a counter reset, and
 the startup-window behavior. Separate probes found that samples replayed after
-a closed window do not repair that rollup; the API must verify retained values
-against raw data or return unavailable when raw data has expired. Counter
+a closed window do not repair that rollup; the API verifies retained values
+against raw data or returns unavailable when raw data has expired. Counter
 continuity across a known gap also depends on `staleness_interval`; see the
 counter-gap probe below. These findings do not establish full rollup
-correctness for A/B/C, so the stream-aggregation acceptance gate remains
-PARTIAL.
+correctness for A/B/C. Rollup correctness remains `PARTIAL` and outside the
+raw-only pilot acceptance gate.
 
 ### Counter continuity across a bounded gap
 

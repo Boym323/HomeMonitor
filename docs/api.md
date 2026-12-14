@@ -17,20 +17,17 @@ Required query parameters:
 - `width`: optional desired graph width from 2 to 1500; defaults to 1000.
 - `kind`: optional `gauge`, `counter`, or `state`; defaults to `gauge`.
 
-New samples carry an internal `homemonitor_kind` label. Gauge queries use
-precomputed 5-minute, 1-hour, or 1-day minima, maxima, sums, and counts when
-present; the API selects a level from the requested graph step and weights
-averages by sample count. It also checks that every displayed interval has the
-expected number of source buckets and that gauge min, average, and max are all
-present. A bounded validation query also compares raw sample counts with the
-sum of rollup `count_samples` for each output interval; missing or unequal
-counts make the API fall back to query-time rollups over raw samples. Counter
-rollup rules must emit both `increase_prometheus` and `count_samples` for this
-check. This detects a sample omitted from a rollup while the corresponding raw
-sample is retained; it cannot detect incomplete rollups after raw data expires.
-Counter queries require at
-least five minutes of history and use reset-aware increases from precomputed
-buckets when available; raw `increase_prometheus()` is the fallback.
+New samples carry an internal `homemonitor_kind` label. The base DEV
+configuration stores raw samples only; gauge min/average/max and reset-aware
+counter increases use MetricsQL at query time. The API also supports optional
+precomputed 5-minute, 1-hour, or 1-day rollups for existing or experimental
+configurations. When present, it checks expected bucket coverage, raw sample
+counts versus rollup `count_samples`, and numeric values against raw data; it
+falls back to MetricsQL over raw samples on missing counts or disagreement.
+This detects incomplete rollups while their raw samples are retained; it cannot
+verify completeness after raw data expires. The base pilot does not depend on
+stream rollup correctness.
+Counter queries require at least five minutes of history.
 The counter chart is a single delta line; a min/max range is not meaningful for
 a cumulative counter. Empty intervals remain absent, so the browser renders
 gaps. The API limits the
@@ -42,8 +39,9 @@ follows the observed sample interval and gaps do not appear between normal
 polls. They return the last observed state at each displayed point without
 averaging state values or using gauge rollups.
 
-The development aggregation config emits three downsampling levels, but all
-raw and aggregate series share VictoriaMetrics' single global retention. This
+The optional development aggregation example emits three downsampling levels,
+but it is disabled in the selected DEV pilot. All raw and aggregate series
+would share VictoriaMetrics' single global retention if it were enabled; this
 does not provide independent raw/5m/hour/day retention periods. Streaming
 aggregation state is held in memory and restarts may leave an incomplete
 bucket. New writes carry a bounded `homemonitor_unit` label, which the API

@@ -2,33 +2,48 @@
 
 ## Current state
 
-This summary describes the development pilot at the current repository revision. It is not an accepted production deployment. The Go poller/API, collectors, queue, journal, static Svelte client, systemd templates, and release/backup helpers are present in source. Their presence does not establish operational acceptance. Benchmark A4 ended with an overall `PARTIAL` result. The first long comparison round and corrected-build diagnostics are also `PARTIAL`; their evidence and limitations are recorded in the ACL-protected DokuWiki history and plan pages.
+The functional DEV pilot architecture is selected and running: HomeMonitor candidate A collects metrics and sends them through its bounded persistent queue to VictoriaMetrics Community single-node. The DEV binary was updated from verified commit `6a1f1ffd91e03b7abf68cca9358488442e027c82` using the guarded atomic update helper; post-update health, queue delivery, and collection readiness passed. This is not a production migration or release.
 
-VictoriaMetrics Community single-node is the preferred time-series candidate, but no final architecture has passed acceptance. The example has 5-minute, 1-hour, and 1-day stream rollups. Isolated live checks have not established complete gauge and counter rollup parity, and late replay can miss closed aggregate windows. A separate disposable check showed that `staleness_interval: 40s` preserved a counter delta across one 32-second gap with a 10-second aggregation interval; the operational maximum tolerated gap has not been selected. A clean 76-cycle probe matched all 729,600 raw samples through HomeMonitor's queue, including exact labels, timestamps, and values; short raw-only outage/replay checks also passed for A and B. These do not resolve the historical 755-insert difference or prove stream rollup correctness. The API compares retained rollups against raw values and falls back to raw queries on disagreement. If retained rollups exist but raw samples are unavailable for verification, it returns HTTP 503 and the web client explains that the history cannot be verified; this protects against a successful empty graph but does not restore old values. A single global retention period applies to raw and aggregate series. Long-term retention, physical host writes, and runtime recovery semantics are unresolved. Keep automation control separate from monitoring. Do not introduce RRD, a container platform, Redis, MariaDB, or Grafana without a separately approved architecture decision.
+Raw samples are authoritative. Graph queries use MetricsQL over raw data and VictoriaMetrics' native query cache. Stream rollups are optional acceleration only: the API verifies them against raw data, falls back to raw values on disagreement or incomplete coverage, and reports unavailable history when raw samples have expired. The full A/B/C comparison used this raw-only query path without stream aggregation.
 
-On process startup, the poller now drains its persisted metric queue before starting scheduled collections. This avoids starting a new collection cycle while an old full queue is replaying; when storage is unavailable, collectors remain paused and queue state stays visible through runtime status. This startup ordering does not increase queue capacity or prevent saturation during ordinary operation.
+The final comparison used one sequential round with 5 minutes of warm-up and 30 minutes measured per candidate: 24 synthetic devices, 9,600 active series, 160 samples/second, 17.328 million historical samples, and 30 requests per main/day/year graph profile. Each request queried one selected metric/device, matching the current UI graph flow. All candidates achieved exact parity for 9,600 series and 345,600 exported samples with no duplicates. A and B are architecture candidates; C is a performance reference only.
+
+| Candidate | Mean CPU (% of one vCPU) | Peak cgroup RAM | Main/day/year p95 | Result |
+| --- | ---: | ---: | ---: | --- |
+| A: HomeMonitor queue | 2.04% | 500,015,104 B (477 MiB) | 92 / 50 / 117 ms | Pass; selected |
+| B: vmagent | 1.06% | 481,120,256 B (459 MiB) | 75 / 60 / 104 ms | Pass; not selected |
+| C: native scrape | 1.00% | 477,720,576 B (456 MiB) | 50 / 61 / 178 ms | Pass; reference only |
+
+All p95 results are within the 500/200/300 ms targets. A's measured average CPU and peak RAM are within the 5% and 512 MiB limits. A retains the existing 64 MiB HomeMonitor queue, recovers buffered batches without duplicates, and explicitly rejects new batches at saturation. B's requested 64 MiB vmagent queue cap is rounded to 512 MiB; its prior saturation test explicitly dropped 257,380 of 65,894,400 samples (0.3906%) as old blocks, with queue drop counters visible. B has more outage capacity and uses less CPU, but A already has ample measured CPU headroom, satisfies latency limits, and keeps the selected DEV path simpler with clear backpressure. C has no persistent scrape queue and is not eligible for selection.
+
+The synthetic comparison's pre-merge data-path file sizes were 124,371,947 B for A, 132,502,020 B for B, and 132,124,246 B for C. These disposable fixtures are not a long-term capacity estimate. Host physical writes remain unverified because cgroup `io.stat` was unavailable; long-term retention is a separate open design decision. Neither blocks the basic functional DEV pilot, and neither has been represented as verified.
+
+Benchmark A4 remains `PARTIAL`; the historical 755-insert difference remains unexplained. The new clean parity export is a separate reproducible result and does not retroactively resolve that old discrepancy. The project remains distinct from production and LibreNMS. Home automation control stays outside HomeMonitor. The project license and any production release require owner approval.
 
 ## Architecture
 
-- Go service, modular pull-oriented collectors, bounded scheduler, and a loopback-only read API.
+- Go service with modular, agentless pull collectors, a bounded scheduler, and a loopback-only read API.
+- A persistent HomeMonitor metric queue with a 64 MiB bound, explicit saturation status, and replay before new scheduled collection.
+- VictoriaMetrics Community single-node for raw storage, MetricsQL queries, and native cache.
 - Static Svelte/TypeScript/Vite assets; no production Node.js service.
-- VictoriaMetrics Community as the preferred time-series backend, subject to architecture comparison and retention/recovery acceptance.
-- YAML collection definitions. SQLite remains optional and is not required by the current pilot.
-- DokuWiki is authoritative for internal inventories, deployment procedures, machine-specific settings, and operational evidence. The public repository contains generic source, synthetic fixtures, and sanitized development documentation only.
+- YAML collection definitions. SQLite remains optional and is not required by the pilot.
+- DokuWiki is authoritative for internal inventories, deployment procedures, machine-specific settings, and detailed operational evidence. The public repository contains generic source, synthetic fixtures, and sanitized development documentation only.
 
-The monitoring path is read only with respect to the monitored systems. Home automation control remains outside HomeMonitor.
+The monitoring path is read only with respect to monitored systems. Home automation control remains outside HomeMonitor.
 
 ## Documentation map
 
 | Purpose | Document |
 | --- | --- |
 | Project status and design boundaries | This page |
-| Benchmark preparation, candidate configurations, evaluation format, retention and license review | [Benchmark preparation](benchmark-preparation.md) |
+| Benchmark method, result, candidate configurations, retention and license review | [Benchmark preparation](benchmark-preparation.md) |
 | Existing collector contracts | [Collector runtime](collector-runtime.md), [Data contract](data-contract.md) |
 | API contract | [API](api.md) |
 | Development artifact and offline backup procedure | [Development deployment](dev-deployment.md) |
-| Historical benchmark and operational evidence | ACL-protected DokuWiki history pages; the current decision summary is maintained separately from the audit ledger |
+| Detailed run reports and operational evidence | ACL-protected DokuWiki plan and history |
 
 ## Decision status
 
-No backend migration, license change, production deployment, or release is approved. A4 has ended; its result remains `PARTIAL`. A has a clean 76-cycle raw parity pass, but the historical 755-insert difference remains unexplained. B has a short raw-only vmagent outage/replay pass; its persistent queue rounds a requested 64 MiB cap to 512 MiB and drops older blocks at saturation, with the exact total attempted/lost count unavailable. C remains a minimum-overhead reference without a current accepted comparison. The previous long A/C comparisons used an incorrect build, and the corrected-build short query probe met latency targets with a 50% CPU quota and about 1.1% average CPU but is not a representative long run. A clean 9,600-series query fixture with VictoriaMetrics' rollup cache enabled after backfill measured single-series main/day/year p95 at 90/87/122 ms (targets 500/200/300 ms); one cold year query took 1.90 s. The same fixture without the cache narrowly missed the year p95 target. This does not measure a full dashboard or compare A/B/C. Numeric disagreement and expired-raw behavior are covered by explicit API fallback/503 evidence; genuine stream aggregation parity, bounded-gap policy, retention capacity, and representative candidate comparisons remain open. Keep every result `PARTIAL` until each required data, resource, recovery, and retention gate has direct evidence. See the protected DokuWiki plan and history for current operational details; do not copy inventories or deployment information here.
+Architecture A is selected for the functional DEV pilot. The one-round A/B comparison is complete, with C retained only as a performance reference. Raw data and MetricsQL remain the correctness path; stream aggregation and rollup repair are not pilot acceptance requirements. Existing collector, SNMP exporter, alert/incident, backup/restore, restart/replay, saturation, and guarded update/rollback checks are retained as previously passed evidence and are not repeated without a named gap.
+
+The basic functional DEV gates pass. Release readiness remains `PARTIAL` pending owner decisions and follow-up evidence: the project license is undecided; long-term retention capacity and physical host writes versus LibreNMS remain unverified. No production migration, merge, or release has been performed.

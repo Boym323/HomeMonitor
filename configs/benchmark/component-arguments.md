@@ -1,6 +1,6 @@
 # Isolated benchmark component argument templates
 
-Argument examples only. Use binaries from the same verified VictoriaMetrics Community release. Replace paths with fresh directories after A4 has ended. Do not copy these commands to a live service or reuse any existing data path. These templates bind to loopback and use synthetic scrape targets.
+Argument examples only. Use binaries from the same verified VictoriaMetrics Community release. Replace paths with fresh directories after A4 has ended. Do not copy these commands to a live service or reuse any existing data path. These templates bind to loopback and use synthetic scrape targets. Stream aggregation below is an optional isolated experiment; the selected DEV pilot stores raw samples and leaves stream aggregation disabled.
 
 ## VictoriaMetrics with native scraping
 

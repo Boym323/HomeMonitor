@@ -1,6 +1,8 @@
-# Community vmsingle creates precomputed buckets at three resolutions.
-# Raw inputs are retained separately with -streamAggr.keepInput. All series use
-# the same global retention period; this is downsampling, not tiered retention.
+# Optional experiment only; not enabled by the raw-authoritative DEV pilot.
+# Validate full gauge/counter parity and bounded replay before enabling.
+# Community vmsingle creates precomputed buckets at three resolutions. Raw
+# inputs must also be retained. All series use the same global retention period;
+# this is downsampling, not tiered retention.
 - match: '{homemonitor_kind="gauge"}'
   interval: 5m
   enable_windows: true
