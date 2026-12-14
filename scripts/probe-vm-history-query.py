@@ -280,10 +280,13 @@ def run(args) -> dict:
 
             binary = work / "homemonitor"
             go_binary = find_go_binary()
-            build = subprocess.run([go_binary, "build", "-o", str(binary), "./cmd/homemonitor"], cwd=repo,
-                                   capture_output=True, text=True, timeout=120, check=False)
+            go_env = os.environ.copy()
+            go_env.setdefault("HOME", str(Path.home()))
+            build = subprocess.run([go_binary, "build", "-p", "2", "-o", str(binary), "./cmd/homemonitor"], cwd=repo,
+                                   env=go_env, capture_output=True, text=True, timeout=120, check=False)
             if build.returncode:
-                raise RuntimeError("HomeMonitor API build failed")
+                detail = (build.stderr or build.stdout).strip().splitlines()[-8:]
+                raise RuntimeError("HomeMonitor API build failed: " + "\n".join(detail))
             hm_hash = digest(binary)
             hm_version = subprocess.run([go_binary, "version", "-m", str(binary)], capture_output=True, text=True,
                                         timeout=15, check=True).stdout

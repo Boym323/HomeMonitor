@@ -80,6 +80,11 @@ class HistoryFixtureTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Go compiler is not available"):
                 PROBE.find_go_binary()
 
+    def test_build_uses_bounded_parallelism_and_restores_home_for_transient_units(self):
+        source = SCRIPT.read_text()
+        self.assertIn('[go_binary, "build", "-p", "2",', source)
+        self.assertIn('go_env.setdefault("HOME", str(Path.home()))', source)
+
     def test_graph_validation_requires_each_stat_to_have_aligned_points(self):
         rows = []
         for series in range(TEST_SERIES):
