@@ -70,6 +70,16 @@ class HistoryFixtureTest(unittest.TestCase):
         self.assertIn('"-search.disableCache"', source)
         self.assertIn('"-search.disableAutoCacheReset"', source)
 
+    def test_go_compiler_lookup_includes_the_standard_toolchain_location(self):
+        with patch.object(PROBE.shutil, "which", return_value="/toolchain/go") as which:
+            self.assertEqual(PROBE.find_go_binary(), "/toolchain/go")
+        self.assertIn("/usr/local/go/bin", which.call_args.kwargs["path"])
+
+    def test_go_compiler_lookup_fails_explicitly_when_missing(self):
+        with patch.object(PROBE.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "Go compiler is not available"):
+                PROBE.find_go_binary()
+
     def test_graph_validation_requires_each_stat_to_have_aligned_points(self):
         rows = []
         for series in range(TEST_SERIES):

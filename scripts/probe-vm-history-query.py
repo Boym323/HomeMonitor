@@ -77,6 +77,14 @@ def digest(path: Path) -> str:
     return hasher.hexdigest()
 
 
+def find_go_binary() -> str:
+    search_path = os.pathsep.join(filter(None, (os.environ.get("PATH", ""), "/usr/local/go/bin", "/usr/bin")))
+    binary = shutil.which("go", path=search_path)
+    if binary is None:
+        raise RuntimeError("Go compiler is not available in PATH or /usr/local/go/bin")
+    return binary
+
+
 def percentile(values: list[float], p: float) -> float:
     ordered = sorted(values)
     return ordered[min(len(ordered) - 1, math.ceil(len(ordered) * p) - 1)]
@@ -271,12 +279,13 @@ def run(args) -> dict:
             print(f"active series verified={series_summary['series']}", file=sys.stderr, flush=True)
 
             binary = work / "homemonitor"
-            build = subprocess.run(["go", "build", "-o", str(binary), "./cmd/homemonitor"], cwd=repo,
+            go_binary = find_go_binary()
+            build = subprocess.run([go_binary, "build", "-o", str(binary), "./cmd/homemonitor"], cwd=repo,
                                    capture_output=True, text=True, timeout=120, check=False)
             if build.returncode:
                 raise RuntimeError("HomeMonitor API build failed")
             hm_hash = digest(binary)
-            hm_version = subprocess.run(["go", "version", "-m", str(binary)], capture_output=True, text=True,
+            hm_version = subprocess.run([go_binary, "version", "-m", str(binary)], capture_output=True, text=True,
                                         timeout=15, check=True).stdout
             revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True,
                                       timeout=10, check=True).stdout.strip()
