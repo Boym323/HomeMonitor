@@ -77,6 +77,54 @@ func TestUnixControlRoundTripAndSocketPermissions(t *testing.T) {
 	}
 }
 
+func TestAdminConfigurationOperationsUsePollerControlSocket(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(dir, "control.sock")
+	var validated, saved, tested, savedVersion string
+	server, listener, err := NewServerWithConfig(socket, nil, nil, ConfigFunctions{
+		Read:     func(context.Context) ([]byte, error) { return []byte("collectors: []\n"), nil },
+		Validate: func(_ context.Context, data []byte) error { validated = string(data); return nil },
+		Save: func(_ context.Context, data []byte, version string) error {
+			saved, savedVersion = string(data), version
+			return nil
+		},
+		Test: func(_ context.Context, data []byte, id string) error { tested = string(data) + ":" + id; return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = server.Shutdown(ctx)
+		<-serveDone
+	})
+	client := Client{SocketPath: socket}
+	ctx := context.Background()
+	config, err := client.ReadConfig(ctx)
+	if err != nil || string(config) != "collectors: []\n" {
+		t.Fatalf("read config: %q, %v", config, err)
+	}
+	if err := client.ValidateConfig(ctx, []byte("candidate")); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.TestConfig(ctx, []byte("candidate"), "synthetic-http"); err != nil {
+		t.Fatal(err)
+	}
+	version := strings.Repeat("a", 64)
+	if err := client.SaveConfig(ctx, []byte("candidate"), version); err != nil {
+		t.Fatal(err)
+	}
+	if validated != "candidate" || tested != "candidate:synthetic-http" || saved != "candidate" || savedVersion != version {
+		t.Fatalf("configuration operations were not forwarded: %q %q %q %q", validated, tested, saved, savedVersion)
+	}
+}
+
 func TestClientAcceptsAdditiveFieldsFromNewerPoller(t *testing.T) {
 	body := `{"collectors":{"synthetic":{"running":false,"future_field":"accepted"}},"devices":{},"incidents":[],"metric_queue":{"pending_batches":0},"incident_journal_error":false,"future_status_field":{"schema":2}}`
 	status, err := testControlClient(t, body).RuntimeStatus(context.Background())

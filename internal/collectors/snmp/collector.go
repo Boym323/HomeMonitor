@@ -15,6 +15,7 @@ import (
 
 	"github.com/Boym323/HomeMonitor/internal/config"
 	"github.com/Boym323/HomeMonitor/internal/series"
+	"github.com/Boym323/HomeMonitor/internal/targetpolicy"
 	"github.com/gosnmp/gosnmp"
 )
 
@@ -27,6 +28,7 @@ type Source struct {
 type Collector struct {
 	Sources map[string]Source
 	Now     func() time.Time
+	Policy  *targetpolicy.Policy
 }
 
 func FromInventory(entries []config.Collector) (*Collector, error) {
@@ -44,7 +46,16 @@ func FromInventory(entries []config.Collector) (*Collector, error) {
 		}
 		sources[entry.Target] = source
 	}
-	return New(sources)
+	collector, err := New(sources)
+	if err != nil {
+		return nil, err
+	}
+	policy, err := targetpolicy.FromEnvironment()
+	if err != nil {
+		return nil, err
+	}
+	collector.Policy = policy
+	return collector, nil
 }
 
 func New(sources map[string]Source) (*Collector, error) {
@@ -82,6 +93,13 @@ func (c *Collector) Collect(ctx context.Context, target string) ([]series.Sample
 	host, portText, err := net.SplitHostPort(u.Host)
 	if err != nil {
 		return nil, errors.New("invalid SNMP endpoint")
+	}
+	if c.Policy != nil {
+		ip, err := c.Policy.Resolve(ctx, host)
+		if err != nil {
+			return nil, errors.New("SNMP destination is not allowlisted")
+		}
+		host = ip.String()
 	}
 	port, err := strconv.ParseUint(portText, 10, 16)
 	if err != nil {

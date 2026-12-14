@@ -633,6 +633,17 @@ func TestLoadInventorySnapshotReturnsWatcherBaseline(t *testing.T) {
 	}
 }
 
+func TestLoadInventorySnapshotUsesSelfCollectorWhenManagedFileIsNotCreatedYet(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "collectors.yaml")
+	inventory, version, err := loadInventorySnapshot(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inventory.Collectors) != 1 || inventory.Collectors[0].Module != "self" || version == ([32]byte{}) {
+		t.Fatalf("unexpected bootstrap inventory: %+v version=%x", inventory, version)
+	}
+}
+
 func TestConfigWatcherDetectsChangeAfterInventoryWasLoaded(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "inventory.yaml")
 	if err := os.WriteFile(path, []byte("loaded configuration"), 0600); err != nil {

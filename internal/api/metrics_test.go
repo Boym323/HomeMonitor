@@ -106,6 +106,95 @@ func TestCatalogRejectsQueryParameters(t *testing.T) {
 	}
 }
 
+type fakeAdmin struct {
+	calls   int
+	version string
+	saveErr error
+}
+
+func (a *fakeAdmin) ReadConfig(context.Context) ([]byte, error) {
+	return []byte("collectors: []\n"), nil
+}
+func (a *fakeAdmin) ValidateConfig(context.Context, []byte) error { a.calls++; return nil }
+func (a *fakeAdmin) SaveConfig(_ context.Context, _ []byte, version string) error {
+	a.calls++
+	a.version = version
+	return a.saveErr
+}
+func (a *fakeAdmin) TestConfig(context.Context, []byte, string) error { a.calls++; return nil }
+
+func testAdminToken() string { return strings.Repeat("1", 32) }
+
+func TestAdminConfigurationRequiresBearerAndCSRFChecks(t *testing.T) {
+	service := &fakeAdmin{}
+	handler := Handler{Admin: service, AdminToken: testAdminToken()}.Routes()
+	body := `{"yaml":"collectors: []"}`
+
+	unauthorized := httptest.NewRequest(http.MethodPost, "/api/v1/admin/config/validate", strings.NewReader(body))
+	unauthorized.Header.Set("Content-Type", "application/json")
+	unauthorized.Header.Set("Origin", "http://example.test")
+	unauthorized.Header.Set("X-HomeMonitor-Request", "1")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, unauthorized)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated mutation returned %d", w.Code)
+	}
+
+	csrf := httptest.NewRequest(http.MethodPost, "/api/v1/admin/config/validate", strings.NewReader(body))
+	csrf.Header.Set("Content-Type", "application/json")
+	csrf.Header.Set("Authorization", "Bearer "+testAdminToken())
+	csrf.Header.Set("X-HomeMonitor-Request", "1")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, csrf)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("mutation without matching Origin returned %d", w.Code)
+	}
+
+	valid := httptest.NewRequest(http.MethodPost, "/api/v1/admin/config/validate", strings.NewReader(body))
+	valid.Host = "example.test"
+	valid.Header.Set("Content-Type", "application/json")
+	valid.Header.Set("Authorization", "Bearer "+testAdminToken())
+	valid.Header.Set("Origin", "http://example.test")
+	valid.Header.Set("X-HomeMonitor-Request", "1")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, valid)
+	if w.Code != http.StatusOK || service.calls != 1 || !strings.Contains(w.Body.String(), `"validated"`) {
+		t.Fatalf("authorized validation failed: status=%d calls=%d body=%s", w.Code, service.calls, w.Body.String())
+	}
+}
+
+func TestAdminConfigurationRejectsTrailingJSON(t *testing.T) {
+	handler := Handler{Admin: &fakeAdmin{}, AdminToken: testAdminToken()}.Routes()
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/admin/config/validate", strings.NewReader(`{"yaml":"collectors: []"} {}`))
+	request.Host = "example.test"
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+testAdminToken())
+	request.Header.Set("Origin", "http://example.test")
+	request.Header.Set("X-HomeMonitor-Request", "1")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, request)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON returned %d", w.Code)
+	}
+}
+
+func TestAdminSaveRequiresVersionAndReportsConcurrentChange(t *testing.T) {
+	service := &fakeAdmin{saveErr: ErrConfigConflict}
+	handler := Handler{Admin: service, AdminToken: testAdminToken()}.Routes()
+	body := `{"yaml":"collectors: []","version":"` + strings.Repeat("a", 64) + `"}`
+	request := httptest.NewRequest(http.MethodPut, "/api/v1/admin/config", strings.NewReader(body))
+	request.Host = "example.test"
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+testAdminToken())
+	request.Header.Set("Origin", "http://example.test")
+	request.Header.Set("X-HomeMonitor-Request", "1")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, request)
+	if w.Code != http.StatusConflict || service.version != strings.Repeat("a", 64) {
+		t.Fatalf("stale config save status=%d version=%q body=%s", w.Code, service.version, w.Body.String())
+	}
+}
+
 func (f *coverageQuery) QueryRange(_ context.Context, q string, from, to time.Time, step time.Duration) ([]byte, error) {
 	f.mu.Lock()
 	f.queries = append(f.queries, q)

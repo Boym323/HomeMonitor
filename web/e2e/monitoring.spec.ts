@@ -9,6 +9,7 @@ const fixture = {
     devices: { 'synthetic-lab': { state: 'available', collectors: 1, failed: 0, last_success: now }, 'synthetic-offline': { state: 'unavailable', collectors: 1, failed: 1 } },
     incidents: [{ id: 'synthetic-incident-1', rule_id: 'synthetic-high', device: 'synthetic-lab', metric: 'synthetic_temperature_celsius', unit: 'celsius', severity: 'warning', state: 'active', started_at: now, value: 31.5 }],
     metric_queue: { pending_batches: 2, pending_bytes: 4096, capacity_bytes: 67108864, retries: 1, dropped_batches: 0, delivery_error: false, uncertain: false },
+    system: { version: '0.1.0', cpu_percent: 0.7, heap_alloc_bytes: 10485760, heap_sys_bytes: 33554432, goroutines: 8, data_directory_free_bytes: 5368709120, data_directory_total_bytes: 10737418240 },
     incident_journal_error: false,
   },
   metrics: [
@@ -17,10 +18,24 @@ const fixture = {
   ],
   incidents: [{ action: 'opened', at: now, incident: { id: 'synthetic-incident-1', rule_id: 'synthetic-high', device: 'synthetic-lab', metric: 'synthetic_temperature_celsius', unit: 'celsius', severity: 'warning', state: 'active', started_at: now, value: 31.5 } }],
 };
+const syntheticConfig = `collectors:
+  - id: synthetic-http
+    module: http_json
+    target: synthetic-device
+    endpoint: http://127.0.0.1:9999/metrics.json
+    metrics:
+      - name: synthetic_value
+        unit: count
+        kind: gauge
+        path: value
+    interval: 30s
+    timeout: 5s
+`;
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('homemonitor-theme', 'light'));
   await page.route('**/api/v1/status', (route) => route.fulfill({ json: fixture.status }));
+  await page.route('**/api/v1/readyz', (route) => route.fulfill({ status: 200, body: 'ready\n' }));
   await page.route('**/api/v1/catalog', (route) => route.fulfill({ json: { metrics: fixture.metrics, truncated: false } }));
   await page.route('**/api/v1/incidents?*', (route) => route.fulfill({ json: { incidents: fixture.incidents } }));
   await page.route('**/api/v1/metrics?*', (route) => route.fulfill({ json: {
@@ -31,6 +46,10 @@ test.beforeEach(async ({ page }) => {
       max: [[Date.parse(start) / 1000, '22'], [Date.parse(now) / 1000, '23']],
     }] },
   } }));
+  await page.route('**/api/v1/admin/config**', async (route) => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: { yaml: syntheticConfig, version: 'a'.repeat(64) } });
+    return route.fulfill({ json: { status: route.request().method() === 'PUT' ? 'saved' : route.request().url().includes('/test') ? 'tested' : 'validated', ...(route.request().method() === 'PUT' ? { version: 'b'.repeat(64) } : {}) } });
+  });
 });
 
 test('overview, device inventory, metric graph and incidents work with synthetic data', async ({ page, isMobile }) => {
@@ -75,4 +94,20 @@ test('theme switch is available and the page has no horizontal overflow on mobil
     const overflowing = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
     expect(overflowing).toBe(false);
   }
+});
+
+test('configuration management keeps the token in memory and validates, tests, and saves', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('navigation', { name: 'Hlavní navigace' }).getByRole('button', { name: /Nastavení/ }).click();
+  await page.getByLabel('Administrační token').fill('synthetic-admin-token-0123456789abcdef');
+  await page.getByRole('button', { name: 'Načíst konfiguraci' }).click();
+  await expect(page.getByLabel('Inventář YAML')).toHaveValue(/synthetic-http/);
+  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('synthetic-admin-token');
+  await page.getByLabel('Testovat kolektor ID').fill('synthetic-http');
+  await page.getByRole('button', { name: 'Validovat' }).click();
+  await expect(page.getByRole('status')).toContainText('Konfigurace je platná');
+  await page.getByRole('button', { name: 'Test připojení' }).click();
+  await expect(page.getByRole('status')).toContainText('Test připojení kolektoru prošel');
+  await page.getByRole('button', { name: 'Uložit a reloadovat' }).click();
+  await expect(page.getByRole('status')).toContainText('atomicky načtena pollerem');
 });

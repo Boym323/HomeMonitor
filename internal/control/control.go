@@ -14,11 +14,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Boym323/HomeMonitor/internal/api"
+	"github.com/Boym323/HomeMonitor/internal/config"
 )
 
 const (
@@ -26,10 +28,23 @@ const (
 	maxResponseBytes  = 2 << 20
 )
 
+var apiCollectorID = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
+var apiConfigVersion = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
 type StatusFunc func() (api.RuntimeStatus, error)
 type HistoryFunc func(limit int) (any, error)
+type ConfigFunctions struct {
+	Read     func(context.Context) ([]byte, error)
+	Validate func(context.Context, []byte) error
+	Save     func(context.Context, []byte, string) error
+	Test     func(context.Context, []byte, string) error
+}
 
 func NewServer(socketPath string, status StatusFunc, history HistoryFunc) (*http.Server, net.Listener, error) {
+	return NewServerWithConfig(socketPath, status, history, ConfigFunctions{})
+}
+
+func NewServerWithConfig(socketPath string, status StatusFunc, history HistoryFunc, configOps ConfigFunctions) (*http.Server, net.Listener, error) {
 	if socketPath == "" {
 		socketPath = defaultSocketPath
 	}
@@ -105,6 +120,62 @@ func NewServer(socketPath string, status StatusFunc, history HistoryFunc) (*http
 		}
 		writeJSON(w, map[string]any{"incidents": items})
 	})
+	mux.HandleFunc("GET /v1/config", func(w http.ResponseWriter, r *http.Request) {
+		if configOps.Read == nil || r.URL.RawQuery != "" {
+			http.Error(w, "configuration unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		data, err := configOps.Read(r.Context())
+		if err != nil || len(data) > 1<<20 {
+			http.Error(w, "configuration unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(data)
+	})
+	configAction := func(fn func(context.Context, []byte, string) error, queryName string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if fn == nil || (queryName == "" && r.URL.RawQuery != "") {
+				http.Error(w, "configuration operation unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			collectorID := ""
+			if queryName != "" {
+				values := r.URL.Query()
+				value := values.Get(queryName)
+				valid := (queryName == "collector_id" && apiCollectorID.MatchString(value)) || (queryName == "expected_version" && apiConfigVersion.MatchString(value))
+				if len(values) != 1 || len(values[queryName]) != 1 || !valid {
+					http.Error(w, "configuration query value is required", http.StatusBadRequest)
+					return
+				}
+				collectorID = value
+			}
+			data, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
+			if err != nil || len(data) > 1<<20 {
+				http.Error(w, "configuration exceeds size limit", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if err := fn(r.Context(), data, collectorID); err != nil {
+				status := http.StatusUnprocessableEntity
+				if queryName == "collector_id" {
+					status = http.StatusBadGateway
+				} else if errors.Is(err, config.ErrVersionConflict) {
+					status = http.StatusConflict
+				}
+				http.Error(w, "configuration operation rejected", status)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}
+	mux.HandleFunc("POST /v1/config/validate", configAction(func(ctx context.Context, data []byte, _ string) error {
+		return configOps.Validate(ctx, data)
+	}, ""))
+	mux.HandleFunc("POST /v1/config/test", configAction(configOps.Test, "collector_id"))
+	mux.HandleFunc("PUT /v1/config", configAction(func(ctx context.Context, data []byte, version string) error {
+		return configOps.Save(ctx, data, version)
+	}, "expected_version"))
 	return &http.Server{Handler: mux, ReadHeaderTimeout: time.Second, MaxHeaderBytes: 4096}, listener, nil
 }
 
@@ -123,6 +194,12 @@ func writeJSON(w http.ResponseWriter, value any) {
 
 type Client struct {
 	SocketPath string
+}
+
+type statusError struct{ status int }
+
+func (e statusError) Error() string {
+	return fmt.Sprintf("poller control request returned status %d", e.status)
 }
 
 func (c Client) RuntimeStatus(ctx context.Context) (api.RuntimeStatus, error) {
@@ -175,51 +252,44 @@ func (c Client) CheckHealth(ctx context.Context) error {
 	return c.get(ctx, "/v1/healthz", nil)
 }
 
+func (c Client) ReadConfig(ctx context.Context) ([]byte, error) {
+	return c.requestTimeout(ctx, http.MethodGet, "/v1/config", nil, "application/yaml", 2*time.Second)
+}
+
+func (c Client) ValidateConfig(ctx context.Context, data []byte) error {
+	_, err := c.requestTimeout(ctx, http.MethodPost, "/v1/config/validate", data, "application/yaml", 8*time.Second)
+	return err
+}
+
+func (c Client) SaveConfig(ctx context.Context, data []byte, version string) error {
+	if !apiConfigVersion.MatchString(version) {
+		return errors.New("configuration version is invalid")
+	}
+	path := "/v1/config?expected_version=" + url.QueryEscape(version)
+	_, err := c.requestTimeout(ctx, http.MethodPut, path, data, "application/yaml", 12*time.Second)
+	var status statusError
+	if errors.As(err, &status) && status.status == http.StatusConflict {
+		return api.ErrConfigConflict
+	}
+	return err
+}
+
+func (c Client) TestConfig(ctx context.Context, data []byte, collectorID string) error {
+	if !apiCollectorID.MatchString(collectorID) {
+		return errors.New("collector id is invalid")
+	}
+	path := "/v1/config/test?collector_id=" + url.QueryEscape(collectorID)
+	_, err := c.requestTimeout(ctx, http.MethodPost, path, data, "application/yaml", 12*time.Second)
+	return err
+}
+
 func (c Client) get(ctx context.Context, path string, out any) error {
-	socketPath := c.SocketPath
-	if socketPath == "" {
-		socketPath = defaultSocketPath
-	}
-	if !filepath.IsAbs(socketPath) || len(socketPath) > 100 || strings.ContainsRune(socketPath, '\x00') {
-		return errors.New("control socket path is invalid")
-	}
-	transport := &http.Transport{
-		DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{Timeout: 500 * time.Millisecond}).DialContext(ctx, "unix", socketPath)
-		},
-	}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: time.Second}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://homemonitor"+path, nil)
+	data, err := c.request(ctx, http.MethodGet, path, nil, "")
 	if err != nil {
-		return errors.New("control request could not be created")
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		return errors.New("poller control socket is unavailable")
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("poller control request returned status %d", response.StatusCode)
+		return err
 	}
 	if out == nil {
-		n, err := io.Copy(io.Discard, io.LimitReader(response.Body, maxResponseBytes+1))
-		if err != nil {
-			return errors.New("poller control response is invalid")
-		}
-		if n > maxResponseBytes {
-			return errors.New("poller control response exceeds size limit")
-		}
 		return nil
-	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
-	if err != nil || len(data) > maxResponseBytes {
-		return errors.New("poller control response exceeds size limit or cannot be read")
-	}
-	data = bytes.TrimSpace(data)
-	if len(data) == 0 || data[0] != '{' {
-		return errors.New("poller control response is invalid")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	if err := decoder.Decode(out); err != nil {
@@ -232,4 +302,50 @@ func (c Client) get(ctx context.Context, path string, out any) error {
 	return nil
 }
 
+func (c Client) request(ctx context.Context, method, path string, body []byte, contentType string) ([]byte, error) {
+	return c.requestTimeout(ctx, method, path, body, contentType, time.Second)
+}
+
+func (c Client) requestTimeout(ctx context.Context, method, path string, body []byte, contentType string, timeout time.Duration) ([]byte, error) {
+	socketPath := c.SocketPath
+	if socketPath == "" {
+		socketPath = defaultSocketPath
+	}
+	if !filepath.IsAbs(socketPath) || len(socketPath) > 100 || strings.ContainsRune(socketPath, '\x00') {
+		return nil, errors.New("control socket path is invalid")
+	}
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 500 * time.Millisecond}).DialContext(ctx, "unix", socketPath)
+		},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: timeout}
+	request, err := http.NewRequestWithContext(ctx, method, "http://homemonitor"+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, errors.New("control request could not be created")
+	}
+	if contentType != "" {
+		request.Header.Set("Content-Type", contentType)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, errors.New("poller control socket is unavailable")
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		if response.StatusCode == http.StatusNoContent {
+			return nil, nil
+		}
+		return nil, statusError{status: response.StatusCode}
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
+	if err != nil || len(data) > maxResponseBytes {
+		return nil, errors.New("poller control response exceeds size limit or cannot be read")
+	}
+	return data, nil
+}
+
 var _ api.StatusProvider = Client{}
+var _ api.AdminService = Client{}

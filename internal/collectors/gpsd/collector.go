@@ -15,6 +15,7 @@ import (
 
 	"github.com/Boym323/HomeMonitor/internal/config"
 	"github.com/Boym323/HomeMonitor/internal/series"
+	"github.com/Boym323/HomeMonitor/internal/targetpolicy"
 )
 
 const (
@@ -29,6 +30,7 @@ type Collector struct {
 	Sources map[string]string
 	Now     func() time.Time
 	Dialer  *net.Dialer
+	Policy  *targetpolicy.Policy
 }
 
 func FromInventory(entries []config.Collector) (*Collector, error) {
@@ -42,7 +44,16 @@ func FromInventory(entries []config.Collector) (*Collector, error) {
 		}
 		sources[entry.Target] = entry.Endpoint
 	}
-	return New(sources)
+	collector, err := New(sources)
+	if err != nil {
+		return nil, err
+	}
+	policy, err := targetpolicy.FromEnvironment()
+	if err != nil {
+		return nil, err
+	}
+	collector.Policy = policy
+	return collector, nil
 }
 
 func New(sources map[string]string) (*Collector, error) {
@@ -90,11 +101,16 @@ func (c *Collector) Collect(ctx context.Context, target string) ([]series.Sample
 	}
 	readCtx, cancel := context.WithTimeout(ctx, ioTimeout)
 	defer cancel()
-	dialer := c.Dialer
-	if dialer == nil {
-		dialer = &net.Dialer{Timeout: ioTimeout}
+	var conn net.Conn
+	if c.Policy != nil {
+		conn, err = c.Policy.DialContext(readCtx, "tcp", address)
+	} else {
+		dialer := c.Dialer
+		if dialer == nil {
+			dialer = &net.Dialer{Timeout: ioTimeout}
+		}
+		conn, err = dialer.DialContext(readCtx, "tcp", address)
 	}
-	conn, err := dialer.DialContext(readCtx, "tcp", address)
 	if err != nil {
 		return nil, errors.New("GPSD connection failed")
 	}

@@ -1,10 +1,15 @@
-// Package api exposes bounded, read-only metric queries for the web client.
+// Package api exposes bounded monitoring queries and authenticated configuration operations.
 package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -32,6 +37,7 @@ type RuntimeStatus struct {
 	Devices              any  `json:"devices"`
 	Incidents            any  `json:"incidents"`
 	MetricQueue          any  `json:"metric_queue,omitempty"`
+	System               any  `json:"system,omitempty"`
 	IncidentJournalError bool `json:"incident_journal_error"`
 }
 
@@ -40,21 +46,37 @@ type StatusProvider interface {
 	IncidentHistory(context.Context, int) (any, error)
 }
 
+// AdminService delegates configuration access to the poller, which owns the
+// inventory file and scheduler. Secret values are never part of this contract.
+type AdminService interface {
+	ReadConfig(context.Context) ([]byte, error)
+	ValidateConfig(context.Context, []byte) error
+	SaveConfig(context.Context, []byte, string) error
+	TestConfig(context.Context, []byte, string) error
+}
+
 type Handler struct {
 	Store                Querier
 	Now                  func() time.Time
 	StatusProvider       StatusProvider
+	Admin                AdminService
+	AdminToken           string
 	CollectorStatus      func() any
 	DeviceStatus         func() any
 	IncidentStatus       func() any
 	IncidentHistory      func(int) (any, error)
 	IncidentJournalError func() bool
 	MetricQueueStatus    func() any
+	SystemStatus         func() any
 	querySem             chan struct{}
 }
 
 var metricName = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]{0,127}$`)
 var deviceName = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,128}$`)
+var collectorIDPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
+var configVersionPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
+var ErrConfigConflict = errors.New("configuration changed since it was read")
 
 func (h Handler) Routes() http.Handler {
 	h.querySem = make(chan struct{}, 1)
@@ -122,6 +144,9 @@ func (h Handler) Routes() http.Handler {
 		if h.MetricQueueStatus != nil {
 			payload["metric_queue"] = h.MetricQueueStatus()
 		}
+		if h.SystemStatus != nil {
+			payload["system"] = h.SystemStatus()
+		}
 		writeJSON(w, http.StatusOK, payload)
 	})
 	mux.HandleFunc("GET /api/v1/incidents", func(w http.ResponseWriter, r *http.Request) {
@@ -162,7 +187,142 @@ func (h Handler) Routes() http.Handler {
 	})
 	mux.HandleFunc("GET /api/v1/metrics", h.metrics)
 	mux.HandleFunc("GET /api/v1/catalog", h.catalog)
-	return securityHeaders(mux)
+	mux.HandleFunc("GET /api/v1/admin/config", h.adminReadConfig)
+	mux.HandleFunc("POST /api/v1/admin/config/validate", h.adminConfigAction("validate"))
+	mux.HandleFunc("POST /api/v1/admin/config/test", h.adminConfigAction("test"))
+	mux.HandleFunc("PUT /api/v1/admin/config", h.adminConfigAction("save"))
+	return SecureHeaders(mux)
+}
+
+type configRequest struct {
+	YAML        string `json:"yaml"`
+	CollectorID string `json:"collector_id,omitempty"`
+	Version     string `json:"version,omitempty"`
+}
+
+func (h Handler) adminReadConfig(w http.ResponseWriter, r *http.Request) {
+	if !h.authorizeAdmin(w, r, false) {
+		return
+	}
+	if h.Admin == nil {
+		http.Error(w, "configuration management unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	data, err := h.Admin.ReadConfig(r.Context())
+	if err != nil {
+		http.Error(w, "configuration unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	digest := sha256.Sum256(data)
+	writeJSON(w, http.StatusOK, configRequest{YAML: string(data), Version: hex.EncodeToString(digest[:])})
+}
+
+func (h Handler) adminConfigAction(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !h.authorizeAdmin(w, r, true) {
+			return
+		}
+		if h.Admin == nil {
+			http.Error(w, "configuration management unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if r.URL.RawQuery != "" || r.Header.Get("Content-Type") != "application/json" {
+			http.Error(w, "invalid configuration request", http.StatusBadRequest)
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
+		if err != nil || len(body) > 1<<20 {
+			http.Error(w, "configuration exceeds size limit", http.StatusRequestEntityTooLarge)
+			return
+		}
+		var request configRequest
+		decoder := json.NewDecoder(strings.NewReader(string(body)))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&request) != nil || strings.TrimSpace(request.YAML) == "" {
+			http.Error(w, "invalid configuration request", http.StatusBadRequest)
+			return
+		}
+		var extra any
+		if decoder.Decode(&extra) != io.EOF {
+			http.Error(w, "invalid configuration request", http.StatusBadRequest)
+			return
+		}
+		if action != "test" && request.CollectorID != "" {
+			http.Error(w, "collector id is only valid for a connection test", http.StatusBadRequest)
+			return
+		}
+		if action != "save" && request.Version != "" {
+			http.Error(w, "configuration version is only valid for a save", http.StatusBadRequest)
+			return
+		}
+		var result error
+		switch action {
+		case "validate":
+			result = h.Admin.ValidateConfig(r.Context(), []byte(request.YAML))
+		case "test":
+			if !collectorIDPattern.MatchString(request.CollectorID) {
+				http.Error(w, "collector id is required for a connection test", http.StatusBadRequest)
+				return
+			}
+			result = h.Admin.TestConfig(r.Context(), []byte(request.YAML), request.CollectorID)
+		case "save":
+			if !configVersionPattern.MatchString(request.Version) {
+				http.Error(w, "configuration version is required", http.StatusPreconditionRequired)
+				return
+			}
+			result = h.Admin.SaveConfig(r.Context(), []byte(request.YAML), request.Version)
+		}
+		if result != nil {
+			status := http.StatusUnprocessableEntity
+			if action == "test" {
+				status = http.StatusBadGateway
+			} else if errors.Is(result, ErrConfigConflict) {
+				status = http.StatusConflict
+			}
+			http.Error(w, "configuration operation rejected", status)
+			return
+		}
+		states := map[string]string{"validate": "validated", "test": "tested", "save": "saved"}
+		response := map[string]string{"status": states[action]}
+		if action == "save" {
+			data, err := h.Admin.ReadConfig(r.Context())
+			if err != nil {
+				http.Error(w, "saved configuration could not be read back", http.StatusServiceUnavailable)
+				return
+			}
+			digest := sha256.Sum256(data)
+			response["version"] = hex.EncodeToString(digest[:])
+		}
+		writeJSON(w, http.StatusOK, response)
+	}
+}
+
+func (h Handler) authorizeAdmin(w http.ResponseWriter, r *http.Request, change bool) bool {
+	if len(h.AdminToken) < 32 {
+		http.Error(w, "administration is disabled", http.StatusServiceUnavailable)
+		return false
+	}
+	authorization := r.Header.Get("Authorization")
+	provided := ""
+	if strings.HasPrefix(authorization, "Bearer ") {
+		provided = strings.TrimPrefix(authorization, "Bearer ")
+	}
+	if len(provided) != len(h.AdminToken) || subtle.ConstantTimeCompare([]byte(provided), []byte(h.AdminToken)) != 1 {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return false
+	}
+	if change {
+		origin, err := url.Parse(r.Header.Get("Origin"))
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		if err != nil || origin.Scheme != scheme || !strings.EqualFold(origin.Host, r.Host) || origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" || r.Header.Get("X-HomeMonitor-Request") != "1" {
+			http.Error(w, "request origin rejected", http.StatusForbidden)
+			return false
+		}
+	}
+	return true
 }
 
 type catalogMetric struct {
@@ -779,10 +939,12 @@ type graphResponse struct {
 	Data   graphData `json:"data"`
 }
 
-func securityHeaders(next http.Handler) http.Handler {
+func SecureHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
 		w.Header().Set("Cache-Control", "no-store")
 		next.ServeHTTP(w, r)
 	})

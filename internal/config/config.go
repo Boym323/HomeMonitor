@@ -24,11 +24,17 @@ var metricPath = regexp.MustCompile(`^(?:[a-zA-Z_][a-zA-Z0-9_]*|[0-9]{1,4})(?:\.
 var htmlElementID = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.:-]{0,127}$`)
 var environmentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
 
+var ErrVersionConflict = errors.New("configuration changed since it was read")
+
 type Inventory struct {
 	Collectors []Collector   `yaml:"collectors"`
 	AlertRules []alerts.Rule `yaml:"alert_rules,omitempty"`
 }
 type Duration time.Duration
+
+func (d Duration) MarshalYAML() (any, error) {
+	return time.Duration(d).String(), nil
+}
 
 func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
 	if node.Kind != yaml.ScalarNode {
@@ -46,6 +52,7 @@ type Collector struct {
 	ID           string   `yaml:"id"`
 	Module       string   `yaml:"module"`
 	Target       string   `yaml:"target"`
+	Enabled      *bool    `yaml:"enabled,omitempty"`
 	Endpoint     string   `yaml:"endpoint,omitempty"`
 	TokenEnv     string   `yaml:"token_env,omitempty"`
 	CommunityEnv string   `yaml:"community_env,omitempty"`
@@ -53,6 +60,9 @@ type Collector struct {
 	Interval     Duration `yaml:"interval"`
 	Timeout      Duration `yaml:"timeout"`
 }
+
+func (c Collector) IsEnabled() bool { return c.Enabled == nil || *c.Enabled }
+
 type Metric struct {
 	Name     string `yaml:"name"`
 	Unit     string `yaml:"unit"`
@@ -148,6 +158,9 @@ func (i Inventory) Validate() error {
 			}
 			snmpTargets[c.Target] = struct{}{}
 		case "self":
+			if !c.IsEnabled() {
+				return errors.New("self-process collector cannot be disabled")
+			}
 			if c.Endpoint != "" || c.TokenEnv != "" || c.CommunityEnv != "" || len(c.Metrics) > 0 {
 				return errors.New("self collector cannot have endpoint mappings")
 			}
@@ -210,6 +223,9 @@ func ValidateChronyEndpoint(raw string) error {
 		if part == ".." || part == "." {
 			return errors.New("Chrony socket path cannot traverse directories")
 		}
+	}
+	if !strings.HasPrefix(u.Path, "/run/chrony/") {
+		return errors.New("Chrony socket must be below /run/chrony")
 	}
 	return nil
 }

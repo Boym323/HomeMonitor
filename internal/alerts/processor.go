@@ -100,6 +100,24 @@ func (p *Processor) reloadRules(rules []Rule, nonBlocking bool) error {
 		p.mu.Lock()
 	}
 	defer p.mu.Unlock()
+	return p.reloadRulesLocked(rules, nil)
+}
+
+// TryReloadRulesWith runs commit while holding the processor configuration
+// lock, then publishes the validated rule set. It lets the poller commit the
+// inventory file and alert rules at the same scheduler boundary.
+func (p *Processor) TryReloadRulesWith(rules []Rule, commit func() error) error {
+	if err := validateRules(rules); err != nil {
+		return err
+	}
+	if !p.mu.TryLock() {
+		return ErrProcessorBusy
+	}
+	defer p.mu.Unlock()
+	return p.reloadRulesLocked(rules, commit)
+}
+
+func (p *Processor) reloadRulesLocked(rules []Rule, commit func() error) error {
 	oldByID := make(map[string]Rule, len(p.rules))
 	newIDs := make(map[string]bool, len(rules))
 	for _, r := range p.rules {
@@ -111,6 +129,11 @@ func (p *Processor) reloadRules(rules []Rule, nonBlocking bool) error {
 	for _, incident := range p.active {
 		if _, wasConfigured := oldByID[incident.RuleID]; wasConfigured && !newIDs[incident.RuleID] {
 			return errors.New("cannot remove alert rule with an active incident")
+		}
+	}
+	if commit != nil {
+		if err := commit(); err != nil {
+			return err
 		}
 	}
 	for id := range oldByID {

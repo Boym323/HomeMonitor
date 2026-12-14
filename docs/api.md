@@ -1,4 +1,4 @@
-# Read-only range API
+# Browser API
 
 The Go service exposes a small API for the browser graph. It accepts metric
 names and device filters, never caller supplied PromQL. The service and
@@ -13,6 +13,42 @@ from VictoriaMetrics are not exposed. `last_value` and `last_at` are included
 when the instant query finds a fresh sample. A missing current value is
 reported as `null`; historical presence does not imply current availability.
 The endpoint accepts no query parameters and uses a fixed selector.
+
+## Authenticated configuration API
+
+Administration is disabled unless the API process has
+``HOMEMONITOR_ADMIN_TOKEN`` set to at least 32 characters. The browser sends
+it as a Bearer token held only in page memory. Mutations also require a
+same-origin ``Origin`` and ``X-HomeMonitor-Request: 1`` header. The API process
+does not have write access to the inventory; it delegates through the
+permission-restricted poller control socket.
+
+- ``GET /api/v1/admin/config`` reads the validated inventory. It contains only
+  secret environment variable names, never the values stored in the poller
+  environment.
+- ``POST /api/v1/admin/config/validate`` validates the complete YAML inventory
+  and builds the configured collectors without saving it.
+- ``POST /api/v1/admin/config/test`` validates the inventory and performs one
+  bounded collection for the selected ``collector_id``. This sends a real
+  read-only request to that configured destination.
+- ``PUT /api/v1/admin/config`` stages a mode-0600 file, then atomically replaces
+  the inventory at the scheduler reload boundary. Invalid config, active
+  incidents, or a failed reload keep the last valid file and runtime config.
+
+Only ``token_env`` and ``community_env`` references are accepted for collector
+credentials. HTTP URLs cannot contain user information or query values.
+HTTP, GPSD, and SNMP destinations must resolve wholly inside the explicit
+``HOMEMONITOR_ALLOWED_TARGET_CIDRS`` list. Every new connection is resolved
+again and pinned to an address from that list, so DNS changes cannot redirect
+an established configuration outside the allowlist. Broad CIDRs are rejected;
+loopback and link-local destinations are denied by default. Loopback can only
+be enabled with the explicit development override
+``HOMEMONITOR_ALLOW_LOOPBACK_TARGETS=true`` and a matching CIDR.
+
+The API validates write requests by authentication, same-origin checks, bounded
+JSON/YAML input, strict YAML fields, and collector-specific configuration
+validation. It never logs request bodies, authorization headers, secret values,
+or upstream collector responses.
 
 ## `GET /api/v1/metrics`
 
@@ -81,10 +117,10 @@ returns for axis labeling; older series may not have unit metadata.
 - Static client files are served from `web/dist` or `HOMEMONITOR_WEB_DIR`.
 
 The Svelte client provides overview, device and collector status, graph, incident,
-and diagnostic views. Device and collector configuration remains in the external
-owner-readable inventory. The current API is read only; authenticated web
-configuration changes, connection tests, and monitoring activation controls are
-not implemented in this version.
+and diagnostic views. Its configuration editor supports validation, a selected
+collector connection test, authenticated atomic inventory save/reload, alert-rule
+editing, and collector enable/disable using ``enabled: false``. The mandatory
+self-process collector cannot be disabled.
 
 When the poller has the persistent metric queue configured, `/api/v1/status`
 also includes `metric_queue` with pending batch/byte counts, queue capacity,
