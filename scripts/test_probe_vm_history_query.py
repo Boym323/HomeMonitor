@@ -94,6 +94,18 @@ class HistoryFixtureTest(unittest.TestCase):
         self.assertEqual(summary["max_seconds"], 30.0)
         self.assertEqual(summary["latency_seconds"], durations)
 
+    def test_victoria_storage_metric_parser_reads_series_types_and_skips_comments(self):
+        metrics = """# HELP vm_data_size_bytes storage size
+# TYPE vm_data_size_bytes gauge
+vm_data_size_bytes{type="storage/small"} 123.5
+vm_data_size_bytes{type="indexdb/file"} 45
+vm_rows{type="storage/small"} 100
+unrelated_metric 99
+"""
+        self.assertEqual(PROBE.parse_victoria_metric_samples(metrics, "vm_data_size_bytes"),
+                         [("storage/small", 123.5), ("indexdb/file", 45.0)])
+        self.assertEqual(PROBE.parse_victoria_metric_samples(metrics, "vm_rows"), [("storage/small", 100.0)])
+
     def test_graph_validation_requires_each_stat_to_have_aligned_points(self):
         rows = []
         for series in range(TEST_SERIES):

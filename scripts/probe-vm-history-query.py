@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -97,6 +98,40 @@ def summarize_latencies(values: list[float]) -> dict:
     return {"p50_seconds": ordered[len(ordered) // 2], "p95_seconds": percentile(values, 0.95),
             "max_seconds": ordered[-1], "requests": len(values), "p95_method": "nearest_rank",
             "latency_seconds": values}
+
+
+def parse_victoria_metric_samples(text: str, metric_name: str) -> list[tuple[str, float]]:
+    samples = []
+    pattern = re.compile(rf"^{re.escape(metric_name)}(?:\{{([^}}]*)\}})?\s+([-+0-9.eE]+)(?:\s+.*)?$")
+    for line in text.splitlines():
+        match = pattern.match(line)
+        if not match:
+            continue
+        labels = match.group(1) or ""
+        type_match = re.search(r'(?:^|,)type="([^"\\]*(?:\\.[^"\\]*)*)"', labels)
+        series_type = type_match.group(1) if type_match else ""
+        value = float(match.group(2))
+        if math.isfinite(value):
+            samples.append((series_type, value))
+    return samples
+
+
+def victoria_storage_stats(vm_url: str, data_dir: Path) -> dict:
+    metrics = request_bytes(vm_url + "/metrics").decode("utf-8", errors="replace")
+    sizes = parse_victoria_metric_samples(metrics, "vm_data_size_bytes")
+    rows = parse_victoria_metric_samples(metrics, "vm_rows")
+    storage_bytes = sum(value for series_type, value in sizes if series_type.startswith("storage/"))
+    indexdb_bytes = sum(value for series_type, value in sizes if series_type.startswith("indexdb/"))
+    storage_rows = sum(value for series_type, value in rows if series_type.startswith("storage/"))
+    if storage_bytes <= 0 or storage_rows <= 0:
+        raise ValueError("VictoriaMetrics storage size/row metrics are unavailable")
+    path_bytes = sum(path.stat().st_size for path in data_dir.rglob("*") if path.is_file())
+    return {"storage_bytes": int(storage_bytes), "indexdb_bytes": int(indexdb_bytes),
+            "storage_rows": int(storage_rows), "storage_bytes_per_row": storage_bytes / storage_rows,
+            "storage_and_indexdb_bytes_per_row": (storage_bytes + indexdb_bytes) / storage_rows,
+            "data_path_file_bytes": path_bytes,
+            "data_path_file_count": sum(1 for path in data_dir.rglob("*") if path.is_file()),
+            "method": "VictoriaMetrics vm_data_size_bytes/vm_rows scrape plus recursive file-size sum; before disposable cleanup"}
 
 
 def stop(process: subprocess.Popen | None) -> None:
@@ -351,6 +386,7 @@ def run(args) -> dict:
                 "year_p95_target_seconds": YEAR_P95_TARGET_SECONDS,
                 "year_p95_pass": query_summaries["year"]["p95_seconds"] <= YEAR_P95_TARGET_SECONDS,
             }
+            storage = victoria_storage_stats(vm_url, data_dir)
             return {
                 "status": "pass", "latency_acceptance": latency_acceptance,
                 "synthetic": True, "stream_aggregation": False,
@@ -366,6 +402,7 @@ def run(args) -> dict:
                              "year_points_per_series_minimum": DAILY_HISTORY_DAYS,
                              "repetitions_per_query": REPETITIONS},
                 "queries": query_summaries,
+                "storage": storage,
                 "environment": {"victoria_metrics_version": version, "victoria_metrics_sha256": digest(vm_binary),
                                 "homemonitor_commit": revision, "homemonitor_sha256": hm_hash,
                                 "homemonitor_build_metadata": hm_version.strip(),
