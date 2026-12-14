@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure day/year HomeMonitor graph queries over a disposable raw history fixture."""
+"""Measure main/day/year HomeMonitor graph queries over a disposable raw history fixture."""
 
 import argparse
 from datetime import datetime, timezone
@@ -32,6 +32,8 @@ IMPORT_BATCH_SAMPLES = 20000
 REPETITIONS = 30
 MAX_RESPONSE_BYTES = 8 << 20
 QUERY_SERIES = 1
+MAIN_GRAPH_WIDTH = 500
+MAIN_P95_TARGET_SECONDS = 0.5
 DAY_P95_TARGET_SECONDS = 0.2
 YEAR_P95_TARGET_SECONDS = 0.3
 
@@ -225,6 +227,23 @@ def incorrect_daily_rollups(metric: str, device: str, unit: str, start_day: int,
     return "".join(lines).encode()
 
 
+def graph_query_profiles(start_day: int, end_day: int) -> dict[str, tuple[datetime, datetime, int, int]]:
+    """Return main, daily, and yearly graph ranges, widths, and minimum points."""
+    end = datetime.fromtimestamp(end_day * 86400, timezone.utc)
+    day_start = datetime.fromtimestamp((end_day - 1) * 86400, timezone.utc)
+    year_start = datetime.fromtimestamp(start_day * 86400, timezone.utc)
+    return {
+        # The UI derives width from half the rendered chart width. This is a
+        # conservative desktop main-view case.
+        # The API enforces a five-minute minimum step for range graphs, so a
+        # 24-hour main view returns at most 289 aligned points at this width.
+        "main": (day_start, end, MAIN_GRAPH_WIDTH, DAY_GRAPH_POINTS),
+        "day": (day_start, end, DAY_SAMPLES + 1, DAY_GRAPH_POINTS),
+        # 366 points yield an exact 24-hour step over 365 days.
+        "year": (year_start, end, DAILY_HISTORY_DAYS + 1, DAILY_HISTORY_DAYS),
+    }
+
+
 def validate_graph(body: bytes, expected_series: int, min_points: int) -> dict:
     data = json.loads(body)
     rows = data.get("data", {}).get("result")
@@ -375,15 +394,7 @@ def run(args) -> dict:
 
             # The dataset is historical backfill; wait beyond VM's query visibility offset.
             time.sleep(31)
-            end = datetime.fromtimestamp(end_seconds, timezone.utc)
-            year_start = datetime.fromtimestamp(start_day * 86400, timezone.utc)
-            day_start = datetime.fromtimestamp((end_day - 1) * 86400, timezone.utc)
-            queries = {
-                "day": (day_start, end, DAY_SAMPLES + 1, DAY_GRAPH_POINTS),
-                # 366 points yield an exact 24-hour step over 365 days and
-                # exercise the daily rollup path without partial-day buckets.
-                "year": (year_start, end, DAILY_HISTORY_DAYS + 1, DAILY_HISTORY_DAYS),
-            }
+            queries = graph_query_profiles(start_day, end_day)
             latencies: dict[str, list[float]] = {name: [] for name in queries}
             summaries = {}
             for name, (start, stop_at, width, minimum_points) in queries.items():
@@ -402,6 +413,8 @@ def run(args) -> dict:
             query_summaries = {name: {**summarize_latencies(values), **summaries[name]}
                                for name, values in latencies.items()}
             latency_acceptance = {
+                "main_p95_target_seconds": MAIN_P95_TARGET_SECONDS,
+                "main_p95_pass": query_summaries["main"]["p95_seconds"] <= MAIN_P95_TARGET_SECONDS,
                 "day_p95_target_seconds": DAY_P95_TARGET_SECONDS,
                 "day_p95_pass": query_summaries["day"]["p95_seconds"] <= DAY_P95_TARGET_SECONDS,
                 "year_p95_target_seconds": YEAR_P95_TARGET_SECONDS,

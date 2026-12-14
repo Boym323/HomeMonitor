@@ -17,6 +17,14 @@ TEST_SERIES = 4
 
 
 class HistoryFixtureTest(unittest.TestCase):
+    def test_graph_profiles_cover_main_day_and_year_acceptance_shapes(self):
+        profiles = PROBE.graph_query_profiles(100, 100 + PROBE.DAILY_HISTORY_DAYS)
+        self.assertEqual(set(profiles), {"main", "day", "year"})
+        self.assertEqual(profiles["main"][2:], (500, PROBE.DAY_GRAPH_POINTS))
+        self.assertEqual(profiles["day"][2:], (PROBE.DAY_SAMPLES + 1, PROBE.DAY_GRAPH_POINTS))
+        self.assertEqual(profiles["year"][2:], (PROBE.DAILY_HISTORY_DAYS + 1, PROBE.DAILY_HISTORY_DAYS))
+        self.assertEqual(PROBE.MAIN_P95_TARGET_SECONDS, 0.5)
+
     def test_fixture_has_one_daily_year_and_dense_complete_latest_day(self):
         start_day = 100
         end_day = start_day + PROBE.DAILY_HISTORY_DAYS
