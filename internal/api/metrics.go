@@ -31,6 +31,9 @@ type SeriesCatalog interface {
 type CurrentSamples interface {
 	CurrentSamples(ctx context.Context, at time.Time) ([]byte, error)
 }
+type LastSampleTimes interface {
+	LastSampleTimes(ctx context.Context, at time.Time) ([]byte, error)
+}
 
 type RuntimeStatus struct {
 	Collectors           any  `json:"collectors"`
@@ -326,12 +329,13 @@ func (h Handler) authorizeAdmin(w http.ResponseWriter, r *http.Request, change b
 }
 
 type catalogMetric struct {
-	Name      string   `json:"name"`
-	Device    string   `json:"device"`
-	Unit      string   `json:"unit"`
-	Kind      string   `json:"kind"`
-	LastValue *float64 `json:"last_value"`
-	LastAt    string   `json:"last_at,omitempty"`
+	Name         string   `json:"name"`
+	Device       string   `json:"device"`
+	Unit         string   `json:"unit"`
+	Kind         string   `json:"kind"`
+	LastValue    *float64 `json:"last_value"`
+	LastAt       string   `json:"last_at,omitempty"`
+	LastSampleAt string   `json:"last_sample_at,omitempty"`
 }
 
 func (h Handler) catalog(w http.ResponseWriter, r *http.Request) {
@@ -398,6 +402,33 @@ func (h Handler) catalog(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	lastSampleAt := make(map[string]string)
+	if sampleTimes, ok := h.Store.(LastSampleTimes); ok {
+		if data, queryErr := sampleTimes.LastSampleTimes(ctx, now); queryErr == nil {
+			var vector struct {
+				Status string `json:"status"`
+				Data   struct {
+					Result []struct {
+						Metric map[string]string `json:"metric"`
+						Value  []json.RawMessage `json:"value"`
+					} `json:"result"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(data, &vector) == nil && vector.Status == "success" {
+				unique := uniqueMetricLabelSets(rows)
+				for _, row := range vector.Data.Result {
+					if len(row.Value) != 2 {
+						continue
+					}
+					seconds, valid := graphPointNumber(row.Value[1])
+					if !valid || seconds <= 0 || !unique[metricLabelSetKey(row.Metric)] {
+						continue
+					}
+					lastSampleAt[metricLabelSetKey(row.Metric)] = time.Unix(int64(seconds), int64((seconds-float64(int64(seconds)))*1e9)).UTC().Format(time.RFC3339)
+				}
+			}
+		}
+	}
 	seen := make(map[catalogMetric]struct{}, len(rows))
 	items := make([]catalogMetric, 0, len(rows))
 	for _, labels := range rows {
@@ -412,6 +443,9 @@ func (h Handler) catalog(w http.ResponseWriter, r *http.Request) {
 		if value, ok := latest[item.Name+"\x00"+item.Device]; ok {
 			item.LastValue = &value.value
 			item.LastAt = value.at
+			item.LastSampleAt = value.at
+		} else if sampleAt, ok := lastSampleAt[metricLabelSetKey(labels)]; ok {
+			item.LastSampleAt = sampleAt
 		}
 		items = append(items, item)
 		if len(items) >= 2000 {
@@ -425,6 +459,42 @@ func (h Handler) catalog(w http.ResponseWriter, r *http.Request) {
 		return items[i].Name < items[j].Name
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"metrics": items, "truncated": len(rows) >= 2000})
+}
+
+func uniqueMetricLabelSets(rows []map[string]string) map[string]bool {
+	names := make(map[string]map[string]struct{}, len(rows))
+	for _, row := range rows {
+		key := metricLabelSetKey(row)
+		if names[key] == nil {
+			names[key] = make(map[string]struct{})
+		}
+		names[key][row["__name__"]] = struct{}{}
+	}
+	unique := make(map[string]bool, len(names))
+	for key, metricNames := range names {
+		unique[key] = len(metricNames) == 1
+	}
+	return unique
+}
+
+func metricLabelSetKey(labels map[string]string) string {
+	keys := make([]string, 0, len(labels))
+	for key := range labels {
+		if key != "__name__" {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	var key strings.Builder
+	for _, label := range keys {
+		key.WriteString(strconv.Itoa(len(label)))
+		key.WriteByte(':')
+		key.WriteString(label)
+		key.WriteString(strconv.Itoa(len(labels[label])))
+		key.WriteByte(':')
+		key.WriteString(labels[label])
+	}
+	return key.String()
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

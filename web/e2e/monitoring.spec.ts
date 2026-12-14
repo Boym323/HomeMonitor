@@ -15,6 +15,7 @@ const fixture = {
   metrics: [
     { name: 'synthetic_temperature_celsius', device: 'synthetic-lab', unit: 'celsius', kind: 'gauge', last_value: 21.5, last_at: now },
     { name: 'synthetic_homemonitor_go_goroutines', device: 'synthetic-lab', unit: 'goroutines', kind: 'gauge', last_value: 7, last_at: now },
+    { name: 'synthetic_stale_metric', device: 'synthetic-offline', unit: 'count', kind: 'gauge', last_value: null, last_sample_at: new Date(Date.now() - 3_600_000).toISOString() },
   ],
   incidents: [{ action: 'opened', at: now, incident: { id: 'synthetic-incident-1', rule_id: 'synthetic-high', device: 'synthetic-lab', metric: 'synthetic_temperature_celsius', unit: 'celsius', severity: 'warning', state: 'active', started_at: now, value: 31.5 } }],
 };
@@ -64,8 +65,12 @@ test('overview, device inventory, metric graph and incidents work with synthetic
   await expect(page.getByRole('table').getByText('Nedostupné', { exact: true })).toBeVisible();
   await page.getByRole('textbox', { name: 'Hledat zařízení' }).fill('offline');
   await expect(page.getByRole('button', { name: /synthetic-offline/ })).toBeVisible();
+  await page.locator('.device-link').getByText('synthetic-offline').click();
+  await expect(page.getByText('Bez čerstvé hodnoty')).toBeVisible();
+  await expect(page.getByText(/poslední vzorek/)).toBeVisible();
 
   await page.getByRole('navigation', { name: 'Hlavní navigace' }).getByRole('button', { name: /Grafy/ }).click();
+  await page.getByLabel('Zařízení').selectOption({ label: 'synthetic-lab' });
   await page.getByRole('button', { name: /Zobrazit graf/ }).click();
   await expect(page.locator('.uplot')).toBeVisible();
   await expect(page.getByRole('heading', { name: 'synthetic_temperature_celsius' })).toBeVisible();

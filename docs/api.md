@@ -12,7 +12,10 @@ Each row contains only `name`, `device`, `unit`, and `kind`; arbitrary labels
 from VictoriaMetrics are not exposed. `last_value` and `last_at` are included
 when the instant query finds a fresh sample. A missing current value is
 reported as `null`; historical presence does not imply current availability.
-The endpoint accepts no query parameters and uses a fixed selector.
+`last_sample_at` shows the timestamp of the most recently retained sample when
+it can be matched unambiguously to the public metric/device pair. The browser
+uses it to distinguish a metric with no fresh value from one with no recorded
+sample. The endpoint accepts no query parameters and uses fixed selectors.
 
 ## Authenticated configuration API
 

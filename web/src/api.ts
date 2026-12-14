@@ -12,7 +12,7 @@ export type CollectorRun = {
 };
 export type DeviceState = { state: 'unknown' | 'available' | 'degraded' | 'unavailable'; collectors: number; failed: number; last_success?: string };
 export type Incident = { id?: string; rule_id?: string; collector?: string; device?: string; metric?: string; unit?: string; severity?: string; state?: string; started_at?: string; resolved_at?: string | null; value?: number };
-export type MetricInfo = { name: string; device: string; unit: string; kind: 'gauge' | 'counter' | 'state'; last_value: number | null; last_at?: string };
+export type MetricInfo = { name: string; device: string; unit: string; kind: 'gauge' | 'counter' | 'state'; last_value: number | null; last_at?: string; last_sample_at?: string };
 export type RuntimeStatus = {
   data_source?: 'live' | 'synthetic';
   collectors?: Record<string, CollectorRun>;

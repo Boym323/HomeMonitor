@@ -59,7 +59,10 @@ type coverageQuery struct {
 	queries []string
 }
 
-type catalogQuery struct{ rows []map[string]string }
+type catalogQuery struct {
+	rows  []map[string]string
+	stale bool
+}
 
 func (c catalogQuery) QueryRange(context.Context, string, time.Time, time.Time, time.Duration) ([]byte, error) {
 	return []byte(`{"status":"success","data":{"resultType":"matrix","result":[]}}`), nil
@@ -68,15 +71,21 @@ func (c catalogQuery) Series(context.Context, time.Time, time.Time) ([]map[strin
 	return c.rows, nil
 }
 func (c catalogQuery) CurrentSamples(context.Context, time.Time) ([]byte, error) {
+	if c.stale {
+		return []byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`), nil
+	}
 	return []byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"temperature_celsius","device":"room-1"},"value":[1790000000,"21.5"]}]}}`), nil
+}
+func (c catalogQuery) LastSampleTimes(context.Context, time.Time) ([]byte, error) {
+	return []byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"device":"room-1","collector":"http_json","homemonitor_unit":"celsius","homemonitor_kind":"gauge","community":"private-label"},"value":[1790000000,"1789990000"]}]}}`), nil
 }
 
 func TestCatalogReturnsOnlyValidatedMetricMetadata(t *testing.T) {
 	h := Handler{Store: catalogQuery{rows: []map[string]string{
-		{"__name__": "temperature_celsius", "device": "room-1", "homemonitor_unit": "celsius", "homemonitor_kind": "gauge", "community": "must-not-leak"},
-		{"__name__": "bad metric", "device": "room-1", "homemonitor_unit": "celsius", "homemonitor_kind": "gauge"},
-		{"__name__": "temperature_celsius", "device": "room-1", "homemonitor_unit": "celsius", "homemonitor_kind": "gauge"},
-		{"__name__": "temperature_celsius", "device": "room-1", "homemonitor_unit": "celsius", "homemonitor_kind": "unknown"},
+		{"__name__": "temperature_celsius", "device": "room-1", "collector": "http_json", "homemonitor_unit": "celsius", "homemonitor_kind": "gauge", "community": "must-not-leak"},
+		{"__name__": "bad metric", "device": "room-1", "collector": "http_json", "homemonitor_unit": "celsius", "homemonitor_kind": "gauge"},
+		{"__name__": "temperature_celsius", "device": "room-1", "collector": "http_json", "homemonitor_unit": "celsius", "homemonitor_kind": "gauge"},
+		{"__name__": "temperature_celsius", "device": "room-1", "collector": "http_json", "homemonitor_unit": "celsius", "homemonitor_kind": "unknown"},
 	}}}
 	w := httptest.NewRecorder()
 	h.Routes().ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/catalog", nil))
@@ -94,6 +103,29 @@ func TestCatalogReturnsOnlyValidatedMetricMetadata(t *testing.T) {
 	}
 	if len(got.Metrics) != 1 || got.Metrics[0].Name != "temperature_celsius" || got.Metrics[0].LastValue == nil || *got.Metrics[0].LastValue != 21.5 || got.Metrics[0].LastAt == "" {
 		t.Fatalf("unexpected catalog: %+v", got.Metrics)
+	}
+}
+
+func TestCatalogExposesLastObservedTimeForStaleMetricWithoutLeakingLabels(t *testing.T) {
+	h := Handler{Store: catalogQuery{stale: true, rows: []map[string]string{{
+		"__name__": "temperature_celsius", "device": "room-1", "collector": "http_json", "homemonitor_unit": "celsius", "homemonitor_kind": "gauge", "community": "private-label",
+	}}}}
+	w := httptest.NewRecorder()
+	h.Routes().ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/catalog", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("catalog failed: %d %s", w.Code, w.Body.String())
+	}
+	var got struct {
+		Metrics []catalogMetric `json:"metrics"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Metrics) != 1 || got.Metrics[0].LastValue != nil || got.Metrics[0].LastSampleAt != "2026-09-21T11:26:40Z" {
+		t.Fatalf("unexpected stale metric entry: %+v", got.Metrics)
+	}
+	if strings.Contains(w.Body.String(), "private-label") {
+		t.Fatalf("private labels leaked: %s", w.Body.String())
 	}
 }
 

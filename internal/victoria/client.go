@@ -218,3 +218,34 @@ func (c Client) CurrentSamples(ctx context.Context, at time.Time) ([]byte, error
 	}
 	return data, nil
 }
+
+// LastSampleTimes returns each series' timestamp of its latest retained sample.
+// The selector and retention window are fixed so callers cannot issue arbitrary
+// MetricsQL through this helper.
+func (c Client) LastSampleTimes(ctx context.Context, at time.Time) ([]byte, error) {
+	u, err := url.Parse(strings.TrimRight(c.BaseURL, "/") + "/api/v1/query")
+	if err != nil {
+		return nil, err
+	}
+	q := u.Query()
+	q.Set("query", `tlast_over_time({homemonitor_unit!=""}[366d])`)
+	q.Set("time", at.UTC().Format(time.RFC3339Nano))
+	u.RawQuery = q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.client().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
+	if err != nil || len(data) > 2<<20 {
+		return nil, fmt.Errorf("last-sample-time response exceeds limit or cannot be read")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("VictoriaMetrics last-sample-time query returned HTTP %d", resp.StatusCode)
+	}
+	return data, nil
+}

@@ -73,3 +73,20 @@ func TestSeriesUsesBoundedHomemonitorSelector(t *testing.T) {
 		t.Fatalf("unexpected rows: %#v", rows)
 	}
 }
+
+func TestLastSampleTimesUsesFixedBoundedQuery(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/query" || r.URL.Query().Get("query") != `tlast_over_time({homemonitor_unit!=""}[366d])` || r.URL.Query().Get("time") == "" {
+			t.Errorf("unexpected last-sample-time query: %s", r.URL.String())
+		}
+		_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"device":"synthetic","collector":"test","homemonitor_unit":"count","homemonitor_kind":"gauge"},"value":[1797258830,"1797256800"]}]}}`)
+	}))
+	defer server.Close()
+	data, err := (Client{BaseURL: server.URL}).LastSampleTimes(context.Background(), time.Unix(1797258830, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"1797256800"`) {
+		t.Fatalf("unexpected result %s", data)
+	}
+}
