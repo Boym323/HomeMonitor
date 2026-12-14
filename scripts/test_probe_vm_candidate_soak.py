@@ -12,6 +12,11 @@ SPEC.loader.exec_module(probe)
 
 
 class CandidateHistoryTests(unittest.TestCase):
+    def test_only_the_requested_single_round_profile_is_full(self):
+        self.assertTrue(probe.is_full_profile(5, 30, 30))
+        self.assertFalse(probe.is_full_profile(15, 60, 30))
+        self.assertFalse(probe.is_full_profile(5, 30, 15))
+
     def test_candidate_history_reuses_exact_live_series_identity(self):
         originals = (probe.DEVICES, probe.GAUGES, probe.COUNTERS,
                      probe.HISTORY_DAYS, probe.DAY_SAMPLES, probe.IMPORT_BATCH_SAMPLES)

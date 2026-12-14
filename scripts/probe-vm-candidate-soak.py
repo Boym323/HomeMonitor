@@ -3,8 +3,8 @@
 
 Each run builds the checked-out HomeMonitor API and synthetic fixture, loads a
 365-day synthetic history into a disposable VictoriaMetrics instance, enables
-the query cache after backfill, and then runs one candidate for a 15-minute
-warmup plus a 60-minute measurement window. Run candidates sequentially in
+the query cache after backfill, and then runs one candidate for a 5-minute
+warmup plus a 30-minute measurement window. Run candidates sequentially in
 separate systemd units with the same limits and pinned binaries.
 """
 
@@ -300,6 +300,10 @@ def summarize_queries(records: list[dict], repetitions: int) -> dict:
             "validated_responses": sum(1 for row in records if row["profile"] == name),
         }
     return result
+
+
+def is_full_profile(warmup_cycles: int, measure_cycles: int, repetitions: int) -> bool:
+    return warmup_cycles == 5 and measure_cycles == 30 and repetitions == 30
 
 
 def parse_fixture_events(log_path: Path) -> list[int]:
@@ -695,7 +699,7 @@ def run(args) -> dict:
             cpu_percent = (cpu_delta_usec / (measured_seconds * 1_000_000)) * 100
             vm_storage = history.victoria_storage_stats(vm_url, vm_data)
             free_after = ensure_disk_reserve(root)
-            full_profile = (args.warmup_cycles == 15 and args.measure_cycles == 60 and repetitions == 30)
+            full_profile = is_full_profile(args.warmup_cycles, args.measure_cycles, repetitions)
             ingest_health_pass = all(value == 0 for key, value in component_metrics.items()
                                      if "dropped" in key or "failed" in key or "push_failures" in key
                                      or "missed_runs" in key or "pending_batches" in key
@@ -717,6 +721,7 @@ def run(args) -> dict:
                 "status": "pass" if measured_pass else "partial",
                 "scope": "full_long_comparison_round" if full_profile else "short_harness_smoke",
                 "candidate": args.candidate,
+                "role": "performance_reference" if args.candidate == "C" else "architecture_candidate",
                 "profile": {"devices": DEVICES, "active_series": ACTIVE_SERIES,
                             "gauges_per_device": GAUGES, "counters_per_device": COUNTERS,
                             "input_interval_seconds": 60, "samples_per_cycle": ACTIVE_SERIES,
@@ -802,8 +807,8 @@ def main() -> None:
     parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[1]))
     parser.add_argument("--temp-root", default="/var/tmp")
     parser.add_argument("--output", help="durable JSON report path outside the repository")
-    parser.add_argument("--warmup-cycles", type=int, default=15)
-    parser.add_argument("--measure-cycles", type=int, default=60)
+    parser.add_argument("--warmup-cycles", type=int, default=5)
+    parser.add_argument("--measure-cycles", type=int, default=30)
     parser.add_argument("--repetitions-per-profile", type=int, default=30)
     args = parser.parse_args()
     try:
