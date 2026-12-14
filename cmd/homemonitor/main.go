@@ -457,7 +457,7 @@ func quiesceScheduler(scheduler *engine.Scheduler) error {
 func runSchedulerAfterQueueDrain(ctx context.Context, queue *metricqueue.Queue, scheduler *engine.Scheduler, started chan<- struct{}) error {
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
-	for queue.Status().PendingBatches > 0 {
+	for status := queue.Status(); status.PendingBatches > 0 || status.Uncertain; status = queue.Status() {
 		select {
 		case <-ctx.Done():
 			return nil
